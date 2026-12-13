@@ -39,6 +39,8 @@ renames **Unreleased** to the version and date, and starts a new empty
 
 ### Breaking changes
 
+- gpui: The fork extends scene records and platform traits. Build core, platform and renderer crates from the same revision.
+
 - gpui: Remove `BackgroundExecutor::scoped`, `BackgroundExecutor::scoped_priority` and `Scope`. Forgetting the scope future could let tasks outlive borrowed data. Move owned inputs into `spawn` or `spawn_with_priority` and await the task handles with `futures::future::join_all`. Dropping those handles requests cancellation but does not wait for the tasks to stop. ([#482](https://github.com/zed-industries/gpui/pull/482))
 - gpui: `BackgroundExecutor::timer` returns `gpui::Timer` instead of `Task<()>` and no longer queues a background task. `.await` is unchanged. Use `Timer` for stored delays or `executor.spawn(executor.timer(duration))` if you need a task handle. ([#475](https://github.com/zed-industries/gpui/pull/475))
 - gpui: `TouchEvent` has a new `timestamp: Option<Instant>` field, the time the platform sampled the touch, and `gpui` re-exports `Instant`. Fling velocity is estimated from it when set. Code that builds a `TouchEvent` should set `timestamp`, or `None` to keep using dispatch time. ([#366](https://github.com/zed-industries/gpui/pull/366))
@@ -53,6 +55,9 @@ renames **Unreleased** to the version and date, and starts a new empty
 - gpui: `WindowParams::bounds` is replaced by `window_bounds: WindowBounds`, so a platform backend knows when it creates a window whether it opens windowed, maximized or fullscreen. Backends now apply that state themselves; `Window::new` no longer calls `zoom` or `toggle_fullscreen` after `Platform::open_window`. A backend outside this repository should read the bounds with `window_bounds.get_bounds()` and call its own `zoom` or `toggle_fullscreen` when opening a maximized or fullscreen window. ([#350](https://github.com/zed-industries/gpui/pull/350))
 
 ### Added
+
+- gpui: Add retained views and list rows, scene transitions, rounded clips, backdrop blur and presentation tracing.
+- gpui_platform: Add desktop PDF printing and platform window integration for overlays and drag operations.
 
 - gpui: `BackgroundExecutor::dedicated_executor()` starts a persistent session for running multiple tasks on the same dedicated thread. ([#480](https://github.com/zed-industries/gpui/pull/480))
 - gpui: `BackgroundExecutor::dedicated()` configures dedicated work directly. GPUI re-exports `DedicatedBuilder`. ([#475](https://github.com/zed-industries/gpui/pull/475))
@@ -69,6 +74,10 @@ renames **Unreleased** to the version and date, and starts a new empty
 - gpui_scheduler: Add `dedicated()` to `BackgroundExecutor` and `LocalExecutor`, returning a `DedicatedBuilder` that names the thread dedicated work runs on: `executor.dedicated().name("worker").spawn(f)`. `Scheduler` implementations that create threads can override the new `Scheduler::spawn_dedicated_with` to honor the name. ([#352](https://github.com/zed-industries/gpui/pull/352))
 
 ### Changed
+
+- gpui_platform_macos: Keep high-rate input pacing armed while skipping optional presents of unchanged frames.
+- gpui_platform_apple: Reuse unchanged pixels during scene animations in the render pass on supported GPUs.
+- gpui_platform_windows: Retain the DirectWrite family lookup fallback when font set lookup fails.
 
 - gpui: `BackgroundExecutor` and `ForegroundExecutor` support `AsRef` and `From` for libraries that use `gpui_scheduler`. Use `.as_ref()` to borrow the inner executor or `.into()` to get an owned handle. Both executors also offer `scheduler_executor()` to explicitly clone the handle. ([#480](https://github.com/zed-industries/gpui/pull/480))
 - gpui_scheduler: Zero-duration timers on `BackgroundExecutor` and `LocalExecutor` are immediately ready without registering a deadline. ([#475](https://github.com/zed-industries/gpui/pull/475))

@@ -1,5 +1,7 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use gpui::*;
@@ -26,10 +28,18 @@ pub(crate) struct DirectManipulationHandler {
     window: HWND,
     scale_factor: Rc<Cell<f32>>,
     pending_events: Rc<RefCell<Vec<PlatformInput>>>,
+    /// Until when updates continue after a touchpad contact was handed to
+    /// Direct Manipulation, covering the gap before its viewport reports
+    /// the gesture as running.
+    contact_grace_until: Cell<Option<Instant>>,
 }
 
+/// How long after a touchpad contact `needs_updates` reports true even
+/// though the viewport has not (yet) reported a running gesture.
+const CONTACT_GRACE_PERIOD: Duration = Duration::from_millis(500);
+
 impl DirectManipulationHandler {
-    pub(crate) fn new(window: HWND, scale_factor: f32) -> Result<Self> {
+    pub(crate) fn new(window: HWND, scale_factor: f32, frame_request: Arc<FrameRequest>) -> Result<Self> {
         unsafe {
             let manager: IDirectManipulationManager =
                 CoCreateInstance(&DirectManipulationManager, None, CLSCTX_INPROC_SERVER)?;
@@ -71,6 +81,7 @@ impl DirectManipulationHandler {
                     window,
                     Rc::clone(&scale_factor),
                     Rc::clone(&pending_events),
+                    frame_request,
                 )
                 .into();
 
@@ -86,6 +97,7 @@ impl DirectManipulationHandler {
                 window,
                 scale_factor,
                 pending_events,
+                contact_grace_until: Cell::new(None),
             })
         }
     }
@@ -94,20 +106,55 @@ impl DirectManipulationHandler {
         self.scale_factor.set(scale_factor);
     }
 
-    pub(crate) fn on_pointer_hit_test(&self, wparam: WPARAM) {
+    /// Returns whether a touchpad contact was handed to Direct Manipulation,
+    /// so a gesture may be starting.
+    pub(crate) fn on_pointer_hit_test(&self, wparam: WPARAM) -> bool {
         unsafe {
             let pointer_id = wparam.loword() as u32;
             let mut pointer_type = POINTER_INPUT_TYPE::default();
             if GetPointerType(pointer_id, &mut pointer_type).is_ok() && pointer_type == PT_TOUCHPAD
             {
                 self.viewport.SetContact(pointer_id).log_err();
+                self.contact_grace_until
+                    .set(Some(Instant::now() + CONTACT_GRACE_PERIOD));
+                return true;
             }
         }
+        false
     }
 
     pub(crate) fn update(&self) {
         unsafe {
             self.update_manager.Update(None).log_err();
+        }
+    }
+
+    /// Whether a gesture may be in progress, so `update` must keep being
+    /// called each frame for it (and its inertia) to advance.
+    pub(crate) fn needs_updates(&self) -> bool {
+        let in_grace = match self.contact_grace_until.get() {
+            Some(grace_until) if Instant::now() < grace_until => true,
+            Some(_) => {
+                self.contact_grace_until.set(None);
+                false
+            }
+            None => false,
+        };
+        // The grace only covers a gesture that has not started yet: once one
+        // is seen running, its own status decides, so a short flick that is
+        // already back to ready stops asking for frames. An unreadable status
+        // polls only within the grace, so a persistent error cannot redraw
+        // the window every vsync forever.
+        match unsafe { self.viewport.GetStatus() } {
+            Ok(status) => {
+                let active =
+                    status == DIRECTMANIPULATION_RUNNING || status == DIRECTMANIPULATION_INERTIA;
+                if active {
+                    self.contact_grace_until.set(None);
+                }
+                active || in_grace
+            }
+            Err(_) => in_grace,
         }
     }
 
@@ -142,7 +189,9 @@ struct DirectManipulationEventHandler {
     last_x_offset: Cell<f32>,
     last_y_offset: Cell<f32>,
     scroll_phase: Cell<TouchPhase>,
+    is_momentum: Cell<bool>,
     pending_events: Rc<RefCell<Vec<PlatformInput>>>,
+    frame_request: Arc<FrameRequest>,
 }
 
 impl DirectManipulationEventHandler {
@@ -150,6 +199,7 @@ impl DirectManipulationEventHandler {
         window: HWND,
         scale_factor: Rc<Cell<f32>>,
         pending_events: Rc<RefCell<Vec<PlatformInput>>>,
+        frame_request: Arc<FrameRequest>,
     ) -> Self {
         Self {
             window,
@@ -159,7 +209,9 @@ impl DirectManipulationEventHandler {
             last_x_offset: Cell::new(0.0),
             last_y_offset: Cell::new(0.0),
             scroll_phase: Cell::new(TouchPhase::Started),
+            is_momentum: Cell::new(false),
             pending_events,
+            frame_request,
         }
     }
 
@@ -175,7 +227,9 @@ impl DirectManipulationEventHandler {
                         delta: ScrollDelta::Pixels(point(px(0.0), px(0.0))),
                         modifiers,
                         touch_phase: TouchPhase::Ended,
+                        is_momentum: self.is_momentum.get(),
                         source: ScrollSource::Pointer,
+                        wheel_notches: None,
                     }));
             }
             GestureKind::Pinch => {
@@ -214,6 +268,14 @@ impl IDirectManipulationViewportEventHandler_Impl for DirectManipulationEventHan
         if current == previous {
             return Ok(());
         }
+        self.is_momentum.set(current == DIRECTMANIPULATION_INERTIA);
+
+        // A gesture can start long after the contact's grace period, for
+        // example when fingers rest before panning. Ask for frames here so
+        // `draw_window` resumes calling `update`, which the gesture needs to
+        // advance in manual-update mode. Ending one queues a phase-ended
+        // event below, which only a frame drains, so every change asks.
+        self.frame_request.request();
 
         // A new gesture interrupted inertia, so end the old sequence.
         if current == DIRECTMANIPULATION_RUNNING && previous == DIRECTMANIPULATION_INERTIA {
@@ -330,7 +392,9 @@ impl IDirectManipulationViewportEventHandler_Impl for DirectManipulationEventHan
                         delta: ScrollDelta::Pixels(point(px(dx), px(dy))),
                         modifiers,
                         touch_phase,
+                        is_momentum: self.is_momentum.get(),
                         source: ScrollSource::Pointer,
+                        wheel_notches: None,
                     }));
             }
             GestureKind::Pinch => {

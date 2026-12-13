@@ -4,6 +4,9 @@ use crate::{
     LayoutId, PaintIndex, Pixels, PrepaintStateIndex, Render, RenderOnce, Size, Style,
     StyleRefinement, TextStyle, WeakEntity,
 };
+use crate::window::view_retention::{
+    ViewLayout, ViewLayoutState, ViewPrepaint, ViewPrepaintState,
+};
 use crate::{Empty, Window};
 use anyhow::Result;
 use gpui_util::collections::FxHashSet;
@@ -107,6 +110,30 @@ impl View for AnyView {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         subsecond::HotFn::current(self.render).call((&self, window, cx))
     }
+
+    #[cfg(feature = "profiler")]
+    fn view_type_name(&self) -> &'static str {
+        self.view_type_name
+    }
+
+    fn any_view(&self) -> Option<AnyView> {
+        Some(self.clone())
+    }
+}
+
+impl AnyView {
+    /// Renders the view, as drawing it as an element does.
+    #[cfg(not(gpui_hot_reload))]
+    pub(crate) fn render_any(&self, window: &mut Window, cx: &mut App) -> AnyElement {
+        (self.render)(self, window, cx)
+    }
+
+    /// Renders the view through the jump table, as `render` does, so a
+    /// retained rebuild runs the patched render after a hot reload.
+    #[cfg(gpui_hot_reload)]
+    pub(crate) fn render_any(&self, window: &mut Window, cx: &mut App) -> AnyElement {
+        subsecond::HotFn::current(self.render).call((self, window, cx))
+    }
 }
 
 impl<V: 'static + Render> IntoElement for Entity<V> {
@@ -190,6 +217,7 @@ mod any_view {
             .a11y
             .view_type_names
             .insert(view.entity_id(), std::any::type_name::<V>());
+        crate::window::view_retention::dependencies::render_next(&mut cx.entities, view.entity_id());
         view.update(cx, |view, cx| view.render(window, cx).into_any_element())
     }
 }
@@ -218,6 +246,21 @@ pub trait View: 'static + Sized {
 
     /// Render this view into an element tree, consuming `self`.
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement;
+
+    /// The name the profiler gives this view in a slow draw.
+    #[doc(hidden)]
+    #[cfg(feature = "profiler")]
+    fn view_type_name(&self) -> &'static str {
+        type_name::<Self>()
+    }
+
+    /// The view as an [`AnyView`], for it to be built on its own inside a
+    /// view drawn again from the last frame around it, with view retention
+    /// on. `None` for a view that can only be built by what it is in.
+    #[doc(hidden)]
+    fn any_view(&self) -> Option<AnyView> {
+        None
+    }
 }
 
 /// A stateless component (`RenderOnce`) is a `View` with no identity.
@@ -240,9 +283,19 @@ impl<T: Render> View for Entity<T> {
 
     #[inline]
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        crate::window::view_retention::dependencies::render_next(&mut cx.entities, self.entity_id());
         self.update(cx, |this, cx| {
             Render::render(this, window, cx).into_any_element()
         })
+    }
+
+    #[cfg(feature = "profiler")]
+    fn view_type_name(&self) -> &'static str {
+        type_name::<T>()
+    }
+
+    fn any_view(&self) -> Option<AnyView> {
+        Some(AnyView::from(self.clone()))
     }
 }
 
@@ -267,10 +320,29 @@ pub struct ViewElement<V: View> {
     view: Option<V>,
     entity_id: Option<EntityId>,
     cached_style: Option<StyleRefinement>,
+    view_name: ViewName,
+    /// The view, kept as it is rendered with view retention on, for its
+    /// record to build it on its own later.
+    any_view: Option<AnyView>,
     #[cfg(feature = "profiler")]
     view_type_name: &'static str,
     #[cfg(debug_assertions)]
     source: &'static core::panic::Location<'static>,
+}
+
+/// A view's name for the profiler, carried to each of its phases because a
+/// view can be timed in prepaint or paint without rendering in that draw.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ViewName(#[cfg(feature = "profiler")] pub(crate) Option<&'static str>);
+
+impl ViewName {
+    #[cfg_attr(not(feature = "profiler"), allow(unused_variables))]
+    fn of<V: View>(view: &V) -> Self {
+        #[cfg(feature = "profiler")]
+        return Self(Some(view.view_type_name()));
+        #[cfg(not(feature = "profiler"))]
+        Self()
+    }
 }
 
 impl<V: View> ViewElement<V> {
@@ -289,6 +361,8 @@ impl<V: View> ViewElement<V> {
         ViewElement {
             entity_id,
             cached_style: None,
+            view_name: ViewName::of(&view),
+            any_view: None,
             #[cfg(feature = "profiler")]
             view_type_name,
             view: Some(view),
@@ -319,33 +393,18 @@ struct ViewElementState {
     /// The entities the view accessed while it was last drawn, in any phase,
     /// restored when its prepaint is reused so the window stays subscribed.
     accessed_entities: FxHashSet<EntityId>,
+    /// The layout nodes the view's content claimed when it was last laid
+    /// out, kept while the view is reused so that laying it out again finds
+    /// them.
+    layout_keys: Vec<u64>,
 }
 
 struct ViewElementCacheKey {
     bounds: Bounds<Pixels>,
     content_mask: ContentMask<Pixels>,
+    rounded_clip: Option<std::sync::Arc<crate::window::RoundedClipRegion>>,
     text_style: TextStyle,
-    rem_size: Pixels,
     opacity: f32,
-}
-
-impl ViewElementCacheKey {
-    /// Opacity is compared by bits so that a NaN opacity still matches itself and the view keeps
-    /// using its cache.
-    fn matches(&self, other: &Self) -> bool {
-        let Self {
-            bounds,
-            content_mask,
-            text_style,
-            rem_size,
-            opacity,
-        } = self;
-        *bounds == other.bounds
-            && *content_mask == other.content_mask
-            && *text_style == other.text_style
-            && *rem_size == other.rem_size
-            && opacity.to_bits() == other.opacity.to_bits()
-    }
 }
 
 #[cfg(not(gpui_hot_reload))]
@@ -367,8 +426,8 @@ fn render_view<V: View>(view: V, window: &mut Window, cx: &mut App) -> AnyElemen
 }
 
 impl<V: View> Element for ViewElement<V> {
-    type RequestLayoutState = Option<AnyElement>;
-    type PrepaintState = Option<AnyElement>;
+    type RequestLayoutState = ViewLayoutState;
+    type PrepaintState = ViewPrepaintState;
 
     fn id(&self) -> Option<ElementId> {
         self.entity_id.map(ElementId::View)
@@ -384,7 +443,7 @@ impl<V: View> Element for ViewElement<V> {
 
     fn request_layout(
         &mut self,
-        _id: Option<&GlobalElementId>,
+        id: Option<&GlobalElementId>,
         _inspector_id: Option<&InspectorElementId>,
         window: &mut Window,
         cx: &mut App,
@@ -393,26 +452,47 @@ impl<V: View> Element for ViewElement<V> {
             // Stateful path: create a reactive boundary.
             #[cfg(feature = "profiler")]
             let start = window.window_profiler.begin_view();
+            let layout = (|| {
+            if cx.view_retention() {
+                self.any_view = self.view.as_ref().and_then(View::any_view);
+            }
             let view = &mut self.view;
-            let layout = request_layout_view(
+            let mut render = |window: &mut Window, cx: &mut App| {
+                render_view(view.take().unwrap(), window, cx)
+            };
+            if cx.view_retention()
+                && let Some(id) = id
+            {
+                let (layout_id, layout) = window.request_retained_view_layout(
+                    entity_id,
+                    self.view_name,
+                    self.cached_style.as_ref(),
+                    id,
+                    &mut render,
+                    cx,
+                );
+                return (layout_id, ViewLayoutState(layout));
+            }
+            let (layout_id, element) = request_layout_view(
                 entity_id,
+                self.view_name,
                 self.cached_style.as_ref(),
                 window,
                 cx,
-                &mut |window, cx| render_view(view.take().unwrap(), window, cx),
+                &mut render,
             );
+            (layout_id, ViewLayoutState(ViewLayout::Unretained(element)))
+            })();
             #[cfg(feature = "profiler")]
-            window.window_profiler.end_view(
-                start,
-                self.view_type_name,
-                crate::profiler::ViewPhase::RequestLayout,
-            );
+            window.window_profiler.end_view(start, self.view_type_name, crate::profiler::ViewPhase::RequestLayout);
             layout
         } else {
             // Stateless path: isolate subtree via type name (no entity identity).
-            request_layout_component(type_name::<V>(), window, cx, &mut |window, cx| {
-                render_view(self.view.take().unwrap(), window, cx)
-            })
+            let (layout_id, element) =
+                request_layout_component(type_name::<V>(), window, cx, &mut |window, cx| {
+                    render_view(self.view.take().unwrap(), window, cx)
+                });
+            (layout_id, ViewLayoutState(ViewLayout::Unretained(element)))
         }
     }
 
@@ -421,34 +501,61 @@ impl<V: View> Element for ViewElement<V> {
         global_id: Option<&GlobalElementId>,
         _inspector_id: Option<&InspectorElementId>,
         bounds: Bounds<Pixels>,
-        element: &mut Self::RequestLayoutState,
+        layout: &mut Self::RequestLayoutState,
         window: &mut Window,
         cx: &mut App,
-    ) -> Option<AnyElement> {
-        if let Some(entity_id) = self.entity_id {
-            // Stateful path.
-            #[cfg(feature = "profiler")]
-            let start = window.window_profiler.begin_view();
-            let prepainted = prepaint_view(
-                entity_id,
-                global_id,
-                bounds,
-                element,
+    ) -> ViewPrepaintState {
+        let layout = mem::replace(&mut layout.0, ViewLayout::Unretained(None));
+        let Some(entity_id) = self.entity_id else {
+            // Stateless path: just prepaint the element.
+            let ViewLayout::Unretained(mut element) = layout else {
+                return ViewPrepaintState(ViewPrepaint::Unretained(None));
+            };
+            return ViewPrepaintState(ViewPrepaint::Unretained(prepaint_component(
+                type_name::<V>(),
+                &mut element,
                 window,
                 cx,
-                &mut |window, cx| render_view(self.view.take().unwrap(), window, cx),
-            );
-            #[cfg(feature = "profiler")]
-            window.window_profiler.end_view(
-                start,
-                self.view_type_name,
-                crate::profiler::ViewPhase::Prepaint,
-            );
-            prepainted
-        } else {
-            // Stateless path: just prepaint the element.
-            prepaint_component(type_name::<V>(), element, window, cx)
-        }
+            )));
+        };
+        #[cfg(feature = "profiler")]
+        let start = window.window_profiler.begin_view();
+        let view = &mut self.view;
+        let mut render = |window: &mut Window, cx: &mut App| {
+            render_view(view.take().unwrap(), window, cx)
+        };
+        let prepainted = match (layout, global_id) {
+            (ViewLayout::Unretained(mut element), _) => ViewPrepaintState(
+                ViewPrepaint::Unretained(prepaint_view(
+                    entity_id,
+                    self.view_name,
+                    global_id,
+                    bounds,
+                    &mut element,
+                    window,
+                    cx,
+                    &mut render,
+                )),
+            ),
+            (layout, Some(global_id)) => ViewPrepaintState(window.prepaint_retained_view(
+                entity_id,
+                self.view_name,
+                global_id,
+                bounds,
+                layout,
+                crate::window::view_retention::ViewSource {
+                    any_view: self.any_view.take(),
+                    cached: self.cached_style.is_some(),
+                },
+                &mut render,
+                cx,
+            )),
+            // A retained layout is only made for a view with an id.
+            (_, None) => ViewPrepaintState(ViewPrepaint::Unretained(None)),
+        };
+        #[cfg(feature = "profiler")]
+        window.window_profiler.end_view(start, self.view_type_name, crate::profiler::ViewPhase::Prepaint);
+        prepainted
     }
 
     fn paint(
@@ -457,32 +564,36 @@ impl<V: View> Element for ViewElement<V> {
         _inspector_id: Option<&InspectorElementId>,
         _bounds: Bounds<Pixels>,
         _request_layout: &mut Self::RequestLayoutState,
-        element: &mut Self::PrepaintState,
+        prepaint: &mut Self::PrepaintState,
         window: &mut Window,
         cx: &mut App,
     ) {
-        if let Some(entity_id) = self.entity_id {
-            // Stateful path.
-            #[cfg(feature = "profiler")]
-            let start = window.window_profiler.begin_view();
-            paint_view(
+        let Some(entity_id) = self.entity_id else {
+            // Stateless path: just paint the element.
+            if let ViewPrepaint::Unretained(element) = &mut prepaint.0 {
+                paint_component(std::any::type_name::<V>(), element, window, cx);
+            }
+            return;
+        };
+        #[cfg(feature = "profiler")]
+        let start = window.window_profiler.begin_view();
+        match (&mut prepaint.0, global_id) {
+            (ViewPrepaint::Unretained(element), _) => paint_view(
                 entity_id,
+                self.view_name,
                 self.cached_style.is_some(),
                 global_id,
                 element,
                 window,
                 cx,
-            );
-            #[cfg(feature = "profiler")]
-            window.window_profiler.end_view(
-                start,
-                self.view_type_name,
-                crate::profiler::ViewPhase::Paint,
-            );
-        } else {
-            // Stateless path: just paint the element.
-            paint_component(std::any::type_name::<V>(), element, window, cx);
+            ),
+            (prepaint, Some(global_id)) => {
+                window.paint_retained_view(entity_id, self.view_name, global_id, prepaint, cx)
+            }
+            (_, None) => {}
         }
+        #[cfg(feature = "profiler")]
+        window.window_profiler.end_view(start, self.view_type_name, crate::profiler::ViewPhase::Paint);
     }
 }
 
@@ -498,12 +609,13 @@ impl Render for EmptyView {
 #[inline(never)]
 fn request_layout_view(
     entity_id: EntityId,
+    view_name: ViewName,
     cached_style: Option<&StyleRefinement>,
     window: &mut Window,
     cx: &mut App,
     render: &mut dyn FnMut(&mut Window, &mut App) -> AnyElement,
 ) -> (LayoutId, Option<AnyElement>) {
-    window.with_rendered_view(entity_id, |window| {
+    window.with_named_view(entity_id, view_name, |window| {
         let caching_disabled = window.is_inspector_picking(cx);
         match cached_style {
             Some(style) if !caching_disabled => {
@@ -513,6 +625,9 @@ fn request_layout_view(
                 (layout_id, None)
             }
             _ => {
+                #[cfg(feature = "profiler")]
+                window.record_view_render(entity_id, view_name);
+                window.frame_work.stats.views_rendered += 1;
                 let mut element = render(window, cx);
                 let layout_id = element.request_layout(window, cx);
                 (layout_id, Some(element))
@@ -538,6 +653,7 @@ fn request_layout_component(
 #[inline(never)]
 fn prepaint_view(
     entity_id: EntityId,
+    view_name: ViewName,
     global_id: Option<&GlobalElementId>,
     bounds: Bounds<Pixels>,
     element: &mut Option<AnyElement>,
@@ -546,7 +662,7 @@ fn prepaint_view(
     render: &mut dyn FnMut(&mut Window, &mut App) -> AnyElement,
 ) -> Option<AnyElement> {
     window.set_view_id(entity_id);
-    window.with_rendered_view(entity_id, |window| {
+    window.with_named_view(entity_id, view_name, |window| {
         if let Some(mut element) = element.take() {
             element.prepaint(window, cx);
             return Some(element);
@@ -555,19 +671,26 @@ fn prepaint_view(
         window.with_element_state::<ViewElementState, _>(
             global_id.unwrap(),
             |element_state, window| {
-                let cache_key = ViewElementCacheKey {
-                    bounds,
-                    content_mask: window.content_mask(),
-                    text_style: window.text_style(),
-                    rem_size: window.rem_size(),
-                    opacity: window.element_opacity(),
-                };
+                let content_mask = window.current_content_mask();
+                let text_style = window.text_style();
+                let opacity = window.element_opacity();
 
+                // Opacity is compared by bits so that a NaN opacity still matches itself
+                // and the view keeps using its cache.
                 if let Some(mut element_state) = element_state
-                    && element_state.cache_key.matches(&cache_key)
+                    && element_state.cache_key.bounds == bounds
+                    && element_state.cache_key.content_mask == content_mask
+                    && element_state.cache_key.rounded_clip == window.rounded_clip
+                    && element_state.cache_key.text_style == text_style
+                    && element_state.cache_key.opacity.to_bits() == opacity.to_bits()
                     && !window.dirty_views.contains(&entity_id)
                     && !window.refreshing
+                    && !window.a11y.replay_unavailable()
                 {
+                    #[cfg(feature = "profiler")]
+                    window.draw_clock.count_reuse();
+                    window.frame_work.stats.views_reused += 1;
+                    window.keep_layout_keys(&element_state.layout_keys);
                     let prepaint_start = window.prepaint_index();
                     window.reuse_prepaint(element_state.prepaint_range.clone());
                     cx.entities
@@ -578,14 +701,19 @@ fn prepaint_view(
                     return (None, element_state);
                 }
 
+                #[cfg(feature = "profiler")]
+                window.record_view_render(entity_id, view_name);
+                window.frame_work.stats.views_rendered += 1;
                 let refreshing = mem::replace(&mut window.refreshing, true);
                 let prepaint_start = window.prepaint_index();
+                let layout_keys = window.record_claimed_layout_keys();
                 let (element, accessed_entities) = cx.detect_accessed_entities(|cx| {
                     let mut element = render(window, cx);
                     element.layout_as_root(Size::<AvailableSpace>::from(bounds.size), window, cx);
                     element.prepaint_at(bounds.origin, window, cx);
                     element
                 });
+                let layout_keys = window.finish_recording_claimed_layout_keys(layout_keys);
 
                 let prepaint_end = window.prepaint_index();
                 window.refreshing = refreshing;
@@ -594,9 +722,16 @@ fn prepaint_view(
                     Some(element),
                     ViewElementState {
                         accessed_entities,
+                        layout_keys,
                         prepaint_range: prepaint_start..prepaint_end,
                         paint_range: PaintIndex::default()..PaintIndex::default(),
-                        cache_key,
+                        cache_key: ViewElementCacheKey {
+                            bounds,
+                            content_mask,
+                            rounded_clip: window.rounded_clip.clone(),
+                            text_style,
+                            opacity,
+                        },
                     },
                 )
             },
@@ -620,13 +755,14 @@ fn prepaint_component(
 #[inline(never)]
 fn paint_view(
     entity_id: EntityId,
+    view_name: ViewName,
     cached: bool,
     global_id: Option<&GlobalElementId>,
     element: &mut Option<AnyElement>,
     window: &mut Window,
     cx: &mut App,
 ) {
-    window.with_rendered_view(entity_id, |window| {
+    window.with_named_view(entity_id, view_name, |window| {
         let caching_disabled = window.is_inspector_picking(cx);
         if cached && !caching_disabled {
             window.with_element_state::<ViewElementState, _>(

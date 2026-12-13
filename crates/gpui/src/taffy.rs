@@ -1,15 +1,13 @@
 use crate::{
-    AbsoluteLength, App, Bounds, DefiniteLength, Edges, GridTemplate, Length, PathHash, Pixels,
-    Point, Size, Style, Window, size,
+    AbsoluteLength, App, Bounds, DefiniteLength, Edges, GridTemplate, Length, Pixels, Point, Size,
+    Style, Window, size,
     util::{
-        ceil_to_device_pixel, round_half_toward_zero, round_stroke_to_device_pixel,
-        round_to_device_pixel,
+        CapacityShrink, MIN_RETAINED_CAPACITY, ceil_to_device_pixel, round_half_toward_zero,
+        round_stroke_to_device_pixel, round_to_device_pixel,
     },
 };
 use gpui_util::collections::{FxHashMap, FxHashSet};
-use slotmap::{DefaultKey, KeyData, SecondaryMap};
-use smallvec::SmallVec;
-use std::{any::Any, fmt::Debug, ops::Range};
+use std::{fmt::Debug, ops::Range};
 use taffy::{
     TaffyTree, TraversePartialTree as _,
     geometry::{Point as TaffyPoint, Rect as TaffyRect, Size as TaffySize},
@@ -18,177 +16,45 @@ use taffy::{
     tree::NodeId,
 };
 
+mod retained_nodes;
+
+pub(crate) use retained_nodes::{Adopted, RetentionCounts};
+#[cfg(test)]
+pub(crate) use retained_nodes::LINGERING_NODES;
+
 #[cfg(feature = "stacker")]
 type StackSafe<T> = stacksafe::StackSafe<T>;
 #[cfg(not(feature = "stacker"))]
 type StackSafe<T> = T;
 
-type NodeContext = StackSafe<Box<dyn Measure>>;
+type MeasureFn =
+    dyn FnMut(Size<Option<Pixels>>, Size<AvailableSpace>, &mut Window, &mut App) -> Size<Pixels>;
+type NodeMeasureFn = StackSafe<Box<MeasureFn>>;
 
-/// Lets a node hold any [`KeyedMeasure`] in a single allocation.
-trait Measure: Any {
-    /// `final_layout` is false when Taffy is only probing the node's size.
-    fn measure(
-        &mut self,
-        known_dimensions: Size<Option<Pixels>>,
-        available_space: Size<AvailableSpace>,
-        final_layout: bool,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> Size<Pixels>;
+struct NodeContext {
+    measure: NodeMeasureFn,
 }
-
-/// Replaces `previous` in place when it already holds a `KeyedMeasure<K, F>`, returning
-/// whether `reuse` said its cached sizes still apply. Returns `Err((key, measure))` when
-/// the node held a measure of a different type and needs a fresh allocation.
-///
-/// Unlike the rest of a layout request, this reads the node's context, which with the
-/// `stacker` feature may only be done from a stack-safe function.
-#[cfg_attr(feature = "stacker", stacksafe::stacksafe)]
-fn replace_measure_in_place<K, F>(
-    previous: &mut NodeContext,
-    mut key: K,
-    reuse: fn(&mut K, &mut K) -> bool,
-    measure: F,
-) -> Result<bool, (K, F)>
-where
-    K: 'static,
-    F: FnMut(
-            &K,
-            Size<Option<Pixels>>,
-            Size<AvailableSpace>,
-            bool,
-            &mut Window,
-            &mut App,
-        ) -> Size<Pixels>
-        + 'static,
-{
-    let previous: &mut Box<dyn Measure> = previous;
-    let Some(previous) = (&mut **previous as &mut dyn Any).downcast_mut::<KeyedMeasure<K, F>>()
-    else {
-        return Err((key, measure));
-    };
-    let reused = reuse(&mut key, &mut previous.key);
-    previous.key = key;
-    previous.measure = measure;
-    Ok(reused)
-}
-
-fn box_measure<K, F>(key: K, measure: F) -> NodeContext
-where
-    K: 'static,
-    F: FnMut(
-            &K,
-            Size<Option<Pixels>>,
-            Size<AvailableSpace>,
-            bool,
-            &mut Window,
-            &mut App,
-        ) -> Size<Pixels>
-        + 'static,
-{
-    let measure: Box<dyn Measure> = Box::new(KeyedMeasure { key, measure });
-    #[cfg(feature = "stacker")]
-    let measure = StackSafe::new(measure);
-    measure
-}
-
-/// A measure function and the key describing what its measured size depends on.
-struct KeyedMeasure<K, F> {
-    key: K,
-    measure: F,
-}
-
-impl<K, F> Measure for KeyedMeasure<K, F>
-where
-    K: 'static,
-    F: FnMut(
-            &K,
-            Size<Option<Pixels>>,
-            Size<AvailableSpace>,
-            bool,
-            &mut Window,
-            &mut App,
-        ) -> Size<Pixels>
-        + 'static,
-{
-    fn measure(
-        &mut self,
-        known_dimensions: Size<Option<Pixels>>,
-        available_space: Size<AvailableSpace>,
-        final_layout: bool,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> Size<Pixels> {
-        (self.measure)(
-            &self.key,
-            known_dimensions,
-            available_space,
-            final_layout,
-            window,
-            cx,
-        )
-    }
-}
-
 pub(crate) struct TaffyLayoutEngine {
-    taffy: TaffyTree,
-    /// Kept outside of Taffy, whose context map hashes every access and marks a node dirty
-    /// whenever its context is replaced.
-    contexts: SecondaryMap<DefaultKey, NodeContext>,
-    /// Keeps layout nodes alive from one frame to the next, so Taffy's layout cache can
-    /// skip subtrees whose styles and children didn't change.
-    cache: LayoutCache,
-    absolute_layouts: FxHashMap<LayoutId, AbsoluteLayout>,
+    taffy: TaffyTree<NodeContext>,
+    retention: retained_nodes::LayoutRetention,
+    absolute_layout_bounds: FxHashMap<LayoutId, Bounds<Pixels>>,
+    /// Unrounded absolute border-box top-left per-node coordinate in device pixels.
+    absolute_outer_origins: FxHashMap<LayoutId, Point<f32>>,
     computed_layouts: FxHashSet<LayoutId>,
+    /// Nodes laid out this frame as the root of a tree while they are a
+    /// child in another, as a view built at its bounds is: Taffy placed
+    /// them at the origin, and the element offset they are prepainted at
+    /// places them, so their bounds do not add their parents' origins.
+    detached_layouts: FxHashSet<LayoutId>,
     layout_bounds_scratch_space: Vec<LayoutId>,
-}
-
-/// Where a node ended up in window coordinates, computed from its ancestors' layouts.
-#[derive(Clone, Copy)]
-struct AbsoluteLayout {
-    /// Pixel-snapped bounds in logical pixels.
-    bounds: Bounds<Pixels>,
-    /// Unrounded border-box top-left in device pixels, which children are placed from.
-    outer_origin: Point<f32>,
-}
-
-/// Layout nodes requested by elements under one element ID path, in request order.
-///
-/// Elements without IDs are distinguished only by their order within the nearest ancestor
-/// with one. Which node a request reuses only affects how much of Taffy's cache survives:
-/// a reused node's style, children and measure function are always brought up to date.
-#[derive(Default)]
-struct LayoutScope {
-    /// How many of `nodes` were requested this frame.
-    requested: usize,
-    nodes: SmallVec<[NodeId; 4]>,
-}
-
-struct CachedNode {
-    /// What the node's Taffy style was converted from, compared before converting again.
-    style: LayoutStyle,
-    /// The last frame the node was requested in.
-    frame: u64,
-    /// Whether `stretch_auto_size_to_fill` changed the Taffy style since it was converted.
-    stretched: bool,
-}
-
-#[derive(Default)]
-struct LayoutCache {
-    scopes: FxHashMap<PathHash, LayoutScope>,
-    nodes: SecondaryMap<DefaultKey, CachedNode>,
-    /// Nodes no element requested last frame, detached from the tree. A request that
-    /// misses reuses one before allocating, and those still unused at the end of this
-    /// frame are removed.
-    free_nodes: Vec<NodeId>,
-    frame: u64,
-    /// Scale factor Taffy's cached device-pixel styles and measurements were computed at.
-    scale_factor: Option<f32>,
-}
-
-fn node_key(id: NodeId) -> DefaultKey {
-    KeyData::from_ffi(id.into()).into()
+    /// Nodes the last cleared frame held, and the most any frame has held
+    /// since the tree was last built. `TaffyTree::clear` empties its node
+    /// slotmaps but keeps their capacity, which is at least the high-water
+    /// mark, so one elaborate frame sizes them for the life of the window
+    /// unless [`Self::reclaim_idle_capacity`] rebuilds the tree.
+    last_frame_node_count: usize,
+    node_high_water: usize,
+    low_use: CapacityShrink,
 }
 
 const EXPECT_MESSAGE: &str = "we should avoid taffy layout errors by construction if possible";
@@ -199,176 +65,123 @@ impl TaffyLayoutEngine {
         taffy.disable_rounding();
         TaffyLayoutEngine {
             taffy,
-            contexts: SecondaryMap::new(),
-            cache: LayoutCache::default(),
-            absolute_layouts: FxHashMap::default(),
+            retention: retained_nodes::LayoutRetention::default(),
+            absolute_layout_bounds: FxHashMap::default(),
+            absolute_outer_origins: FxHashMap::default(),
             computed_layouts: FxHashSet::default(),
+            detached_layouts: FxHashSet::default(),
             layout_bounds_scratch_space: Vec::new(),
+            last_frame_node_count: 0,
+            node_high_water: 0,
+            low_use: CapacityShrink::default(),
         }
     }
 
-    /// Drops every layout node kept from earlier frames, so the next frame builds its
-    /// tree from scratch.
-    pub(crate) fn clear_layout_cache(&mut self) {
-        self.taffy.clear();
-        self.contexts.clear();
-        self.cache = LayoutCache::default();
-        self.absolute_layouts.clear();
+    pub(crate) fn clear(&mut self) {
+        self.node_high_water = self.node_high_water.max(self.taffy.total_node_count());
+        let transient = self.transient_count();
+        self.release_unclaimed_nodes();
+        // The tree also held kept nodes this frame did not claim, which were
+        // just released; the frame itself used what is left plus its
+        // transient nodes.
+        self.last_frame_node_count = self.taffy.total_node_count() + transient;
+        self.absolute_layout_bounds.clear();
+        self.absolute_outer_origins.clear();
         self.computed_layouts.clear();
+        self.detached_layouts.clear();
     }
 
-    /// Clears the layout cache when the window's scale factor changes. Taffy stores styles
-    /// and measured leaf sizes in device pixels, so none of the cached layouts apply at a
-    /// different scale factor.
-    pub(crate) fn clear_if_scale_factor_changed(&mut self, scale_factor: f32) {
-        if self
-            .cache
-            .scale_factor
-            .is_some_and(|previous| previous != scale_factor)
+    /// Rebuilds the cleared tree at twice the last frame's node count, for a
+    /// window that has stopped drawing, when it has held more than that.
+    ///
+    /// Layout ids are handed out while a draw requests layout and consumed by
+    /// that same draw's prepaint, and only the retained nodes' records keep
+    /// one across draws; they are dropped with the tree, so between draws no
+    /// id names a node in the new tree and replacing it is safe. The next
+    /// frame lays out afresh, as every frame did before nodes were kept. The
+    /// doubled capacity is the headroom the per-frame collections keep, so
+    /// the frame still on screen redraws without reallocating. Returns
+    /// whether it rebuilt.
+    pub(crate) fn reclaim_idle_capacity(&mut self) -> bool {
+        let target = self
+            .last_frame_node_count
+            .saturating_mul(2)
+            .max(MIN_RETAINED_CAPACITY);
+        self.rebuild(target)
+    }
+
+    /// Rebuilds the cleared tree like [`Self::reclaim_idle_capacity`] once
+    /// `SHRINK_AFTER_FRAMES` frames in a row have used at most half of it,
+    /// sized to twice the most any of them used.
+    ///
+    /// A window that never stops drawing, such as one with a blinking caret
+    /// or a spinner, is never quiet for long enough to reclaim, so the tree
+    /// would keep the largest frame it ever laid out. The next frame lays
+    /// out afresh, which is one full layout per shrink. Returns whether it
+    /// rebuilt.
+    pub(crate) fn shrink_after_low_use(&mut self) -> bool {
+        match self
+            .low_use
+            .record(self.last_frame_node_count, self.node_high_water)
         {
-            self.clear_layout_cache();
+            Some(target) => self.rebuild(target),
+            None => false,
         }
-        self.cache.scale_factor = Some(scale_factor);
+    }
+
+    fn rebuild(&mut self, target: usize) -> bool {
+        if self.node_high_water <= target {
+            return false;
+        }
+        self.low_use = CapacityShrink::default();
+        let mut taffy = TaffyTree::with_capacity(target);
+        taffy.disable_rounding();
+        self.taffy = taffy;
+        self.retention.forget_all();
+        self.node_high_water = target;
+        self.absolute_layout_bounds.shrink_to(target);
+        self.absolute_outer_origins.shrink_to(target);
+        self.computed_layouts.shrink_to(target);
+        self.detached_layouts.shrink_to(target);
+        // Emptied by every recompute that fills it, so between draws it holds
+        // only the capacity of the largest subtree ever walked.
+        self.layout_bounds_scratch_space.shrink_to(target);
+        true
+    }
+
+    /// Drops every kept node so the next frame lays out from scratch, which
+    /// tests use to compare a retained layout with a fresh one. Safe between
+    /// draws for the reason [`Self::reclaim_idle_capacity`] gives.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn clear_layout_cache(&mut self) {
+        let mut taffy = TaffyTree::new();
+        taffy.disable_rounding();
+        self.taffy = taffy;
+        self.retention.forget_all();
     }
 
     #[cfg(test)]
+    fn node_high_water(&self) -> usize {
+        self.node_high_water
+    }
+
+    /// The retained layout work done since the last [`Self::reset_retention_counts`].
+    pub(crate) fn retention_counts(&self) -> RetentionCounts {
+        self.retention.counts
+    }
+
+    pub(crate) fn restore_retention_counts(&mut self, counts: RetentionCounts) {
+        self.retention.counts = counts;
+    }
+
+    pub(crate) fn reset_retention_counts(&mut self) {
+        self.retention.counts = RetentionCounts::default();
+    }
+
+    /// How many nodes the tree holds, retained and transient alike.
+    #[cfg(test)]
     pub(crate) fn node_count(&self) -> usize {
         self.taffy.total_node_count()
-    }
-
-    /// Ends the frame: nodes that weren't requested during it are evicted.
-    pub(crate) fn clear(&mut self) {
-        self.cache
-            .evict_unrequested(&mut self.taffy, &mut self.contexts);
-        self.absolute_layouts.clear();
-        self.computed_layouts.clear();
-    }
-
-    pub(crate) fn request_layout(
-        &mut self,
-        scope: PathHash,
-        style: &Style,
-        rem_size: Pixels,
-        scale_factor: f32,
-        children: &[LayoutId],
-    ) -> LayoutId {
-        let id = self.acquire_node(scope, style, rem_size, scale_factor, children);
-        if self.contexts.remove(node_key(id)).is_some() {
-            self.taffy.mark_dirty(id).expect(EXPECT_MESSAGE);
-        }
-        id.into()
-    }
-
-    /// See [`Window::request_keyed_measure`].
-    pub(crate) fn request_keyed_measure<K, F>(
-        &mut self,
-        scope: PathHash,
-        style: &Style,
-        rem_size: Pixels,
-        scale_factor: f32,
-        key: K,
-        reuse: fn(&mut K, &mut K) -> bool,
-        measure: F,
-    ) -> LayoutId
-    where
-        K: 'static,
-        F: FnMut(
-                &K,
-                Size<Option<Pixels>>,
-                Size<AvailableSpace>,
-                bool,
-                &mut Window,
-                &mut App,
-            ) -> Size<Pixels>
-            + 'static,
-    {
-        let id = self.acquire_node(scope, style, rem_size, scale_factor, &[]);
-        let key_id = node_key(id);
-        // A measure that measures the same as the node's previous one keeps the sizes
-        // Taffy cached from it; any other must invalidate them. Updating a same-type
-        // context in place avoids allocating and freeing a Box on steady-state frames.
-        let reused = if let Some(previous) = self.contexts.get_mut(key_id) {
-            match replace_measure_in_place(previous, key, reuse, measure) {
-                Ok(reused) => reused,
-                Err((key, measure)) => {
-                    *previous = box_measure(key, measure);
-                    false
-                }
-            }
-        } else {
-            self.contexts.insert(key_id, box_measure(key, measure));
-            false
-        };
-        if !reused {
-            self.taffy.mark_dirty(id).expect(EXPECT_MESSAGE);
-        }
-        id.into()
-    }
-
-    fn acquire_node(
-        &mut self,
-        scope: PathHash,
-        style: &Style,
-        rem_size: Pixels,
-        scale_factor: f32,
-        children: &[LayoutId],
-    ) -> NodeId {
-        // This is safe because LayoutId is repr(transparent) to taffy::tree::NodeId.
-        let children = LayoutId::to_taffy_slice(children);
-        let taffy = &mut self.taffy;
-        let cache = &mut self.cache;
-
-        let frame = cache.frame;
-        let scope = cache.scopes.entry(scope).or_default();
-        let ordinal = scope.requested;
-        scope.requested += 1;
-        let id = if let Some(&id) = scope.nodes.get(ordinal) {
-            let node = &mut cache.nodes[node_key(id)];
-            debug_assert_ne!(
-                node.frame, frame,
-                "layout node requested twice in one frame"
-            );
-            if node.stretched || !node.style.matches(style, rem_size, scale_factor) {
-                node.style = LayoutStyle::new(style, rem_size, scale_factor);
-                node.stretched = false;
-                let taffy_style = node.style.to_taffy();
-                if taffy.style(id).expect(EXPECT_MESSAGE) != &taffy_style {
-                    taffy.set_style(id, taffy_style).expect(EXPECT_MESSAGE);
-                }
-            }
-            if !taffy.child_ids(id).eq(children.iter().copied()) {
-                taffy.set_children(id, children).expect(EXPECT_MESSAGE);
-            }
-            id
-        } else {
-            let style = LayoutStyle::new(style, rem_size, scale_factor);
-            let taffy_style = style.to_taffy();
-            let id = if let Some(id) = cache.free_nodes.pop() {
-                taffy.set_style(id, taffy_style).expect(EXPECT_MESSAGE);
-                let node = &mut cache.nodes[node_key(id)];
-                node.style = style;
-                node.stretched = false;
-                id
-            } else {
-                let id = taffy.new_leaf(taffy_style).expect(EXPECT_MESSAGE);
-                let node = CachedNode {
-                    style,
-                    frame,
-                    stretched: false,
-                };
-                cache.nodes.insert(node_key(id), node);
-                id
-            };
-            if !children.is_empty() {
-                // Unlike `new_with_children`, this detaches children from their previous parents.
-                taffy.set_children(id, children).expect(EXPECT_MESSAGE);
-            }
-            scope.nodes.push(id);
-            id
-        };
-
-        cache.nodes[node_key(id)].frame = frame;
-        id
     }
 
     /// Treats any `auto` dimension of the given node's style as filling `size`.
@@ -383,27 +196,7 @@ impl TaffyLayoutEngine {
         size: Size<Pixels>,
         scale_factor: f32,
     ) {
-        let style = self.taffy.style(id.0).expect(EXPECT_MESSAGE);
-        let stretch_width = style.size.width.is_auto();
-        let stretch_height = style.size.height.is_auto();
-        if !stretch_width && !stretch_height {
-            return;
-        }
-        // The next request for this node must restore its style, unless it is stretched
-        // again; it may not be a root by then.
-        if let Some(node) = self.cache.nodes.get_mut(node_key(id.0)) {
-            node.stretched = true;
-        }
-        let mut style = style.clone();
-        if stretch_width {
-            style.size.width =
-                taffy::style::Dimension::length(round_to_device_pixel(size.width.0, scale_factor));
-        }
-        if stretch_height {
-            style.size.height =
-                taffy::style::Dimension::length(round_to_device_pixel(size.height.0, scale_factor));
-        }
-        self.taffy.set_style(id.0, style).expect(EXPECT_MESSAGE);
+        self.stretch_retained_auto_size_to_fill(id, size, scale_factor);
     }
 
     // Used to understand performance
@@ -472,24 +265,19 @@ impl TaffyLayoutEngine {
         // }
         //
 
-        // A node computed as a root may still be attached to a parent from an earlier
-        // frame that no element requested in this one. Its layout must not be relative to
-        // that parent.
-        let cache = &self.cache;
-        if let Some(parent) = self.taffy.parent(id.0)
-            && cache
-                .nodes
-                .get(node_key(parent))
-                .is_none_or(|node| node.frame != cache.frame)
-        {
-            self.taffy.remove_child(parent, id.0).expect(EXPECT_MESSAGE);
+        // A node laid out on its own while it is a child in another tree
+        // was, or will be, placed in that tree too: what was worked out of
+        // its bounds there no longer holds, nor do its descendants'.
+        let detached = self.taffy.parent(id.0).is_some();
+        if detached {
+            self.detached_layouts.insert(id);
         }
-
-        if !self.computed_layouts.insert(id) {
+        if !self.computed_layouts.insert(id) || detached {
             let stack = &mut self.layout_bounds_scratch_space;
             stack.push(id);
             while let Some(id) = stack.pop() {
-                self.absolute_layouts.remove(&id);
+                self.absolute_layout_bounds.remove(&id);
+                self.absolute_outer_origins.remove(&id);
                 stack.extend(
                     self.taffy
                         .children(id.into())
@@ -500,6 +288,33 @@ impl TaffyLayoutEngine {
             }
         }
 
+        self.run_layout(id, available_space, window, cx);
+    }
+
+    /// Lays the tree rooted at `id` out again in `available_space`, after
+    /// something in it was written to, forgetting every absolute bounds
+    /// worked out this frame rather than walking the tree for its own.
+    pub(crate) fn lay_out_again(
+        &mut self,
+        id: LayoutId,
+        available_space: Size<AvailableSpace>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.computed_layouts.insert(id);
+        self.forget_layout_bounds();
+        self.run_layout(id, available_space, window, cx);
+    }
+
+    #[cfg_attr(feature = "stacker", stacksafe::stacksafe)]
+    fn run_layout(
+        &mut self,
+        id: LayoutId,
+        available_space: Size<AvailableSpace>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.check_remeasured_leaves(window, cx);
         let scale_factor = window.scale_factor();
 
         let transform = |v: AvailableSpace| match v {
@@ -514,13 +329,23 @@ impl TaffyLayoutEngine {
             transform(available_space.height),
         );
 
-        let contexts = &mut self.contexts;
+        // Taffy lays an absolutely positioned root out as a box positioned
+        // against the available space: sized to fit its content and moved by
+        // its insets. A root here is placed by the element offset it is
+        // prepainted at, as an anchored overlay drawn on its own is, so it is
+        // laid out in flow, filling the space it is given, and keeps the
+        // position it asked for afterwards.
+        let absolute_root = self.taffy.style(id.into()).expect(EXPECT_MESSAGE).position
+            == taffy::style::Position::Absolute;
+        if absolute_root {
+            self.set_root_position(id, taffy::style::Position::Relative);
+        }
+
         self.taffy
             .compute_layout_with_measure(
                 id.into(),
                 available_space.into(),
-                |input, id, _, style| {
-                    let node_context = contexts.get_mut(node_key(id));
+                |input, _id, node_context, style| {
                     taffy::compute_leaf_layout(
                         input,
                         style,
@@ -548,19 +373,35 @@ impl TaffyLayoutEngine {
                                 untransform(available_space.height),
                             );
 
-                            let final_layout = input.run_mode == taffy::RunMode::PerformLayout;
-                            let measured_size = node_context.measure(
+                            let started_at = window.frame_work.clock();
+                            let measured_size: Size<Pixels> = (node_context.measure)(
                                 known_dimensions,
                                 available_space,
-                                final_layout,
                                 window,
                                 cx,
+                            );
+                            window.frame_work.stats.measure_calls += 1;
+                            crate::window::add_elapsed(
+                                &mut window.frame_work.stats.measure_time,
+                                started_at,
                             );
                             snap_measured_size_to_device_pixels(measured_size, scale_factor).into()
                         },
                     )
                 },
             )
+            .expect(EXPECT_MESSAGE);
+
+        if absolute_root {
+            self.set_root_position(id, taffy::style::Position::Absolute);
+        }
+    }
+
+    fn set_root_position(&mut self, id: LayoutId, position: taffy::style::Position) {
+        let mut style = self.taffy.style(id.into()).expect(EXPECT_MESSAGE).clone();
+        style.position = position;
+        self.taffy
+            .set_style(id.into(), style)
             .expect(EXPECT_MESSAGE);
     }
 
@@ -639,72 +480,78 @@ impl TaffyLayoutEngine {
     // snapped independently, but the raw content-box origin can carry a
     // 1dp residual into descendants.
 
-    pub(crate) fn layout_bounds(&mut self, id: LayoutId, scale_factor: f32) -> Bounds<Pixels> {
-        self.absolute_layout(id, scale_factor).bounds
+    /// Forgets the absolute bounds worked out this frame. A node laid out
+    /// again as a root (a list item) for the first time in a frame keeps
+    /// what was worked out for it before, which is out of date once layout
+    /// requests made since were rolled back and asked again.
+    pub(crate) fn forget_layout_bounds(&mut self) {
+        self.absolute_layout_bounds.clear();
+        self.absolute_outer_origins.clear();
     }
 
-    fn absolute_layout(&mut self, id: LayoutId, scale_factor: f32) -> AbsoluteLayout {
-        if let Some(layout) = self.absolute_layouts.get(&id) {
-            return *layout;
+    /// Whether the node's layout is out of date: something in it changed
+    /// since its layout was last computed, as for a tree laid out on its own
+    /// (a list item) that nothing laid out again since.
+    pub(crate) fn needs_layout(&self, id: LayoutId) -> bool {
+        self.taffy.dirty(id.into()).unwrap_or(true)
+    }
+
+    /// Where Taffy last placed the node, in device pixels and unrounded:
+    /// its location and size.
+    pub(crate) fn laid_out_at(&self, id: LayoutId) -> [f32; 4] {
+        let layout = self.taffy.layout(id.into()).expect(EXPECT_MESSAGE);
+        [
+            layout.location.x,
+            layout.location.y,
+            layout.size.width,
+            layout.size.height,
+        ]
+    }
+
+    pub(crate) fn layout_bounds(&mut self, id: LayoutId, scale_factor: f32) -> Bounds<Pixels> {
+        if let Some(layout) = self.absolute_layout_bounds.get(&id).cloned() {
+            return layout;
         }
 
         let layout = self.taffy.layout(id.into()).expect(EXPECT_MESSAGE);
-        let layout_location = Point::from(layout.location);
-        let layout_size = Size::from(layout.size);
-        let outer_origin = match self.taffy.parent(id.0) {
+        let layout_location = layout.location;
+        let layout_size = layout.size;
+        // Laid out on its own, it is placed by the element offset it is
+        // prepainted at alone; adding its parents' origins would place it
+        // twice.
+        let parent = if !self.detached_layouts.is_empty() && self.detached_layouts.contains(&id) {
+            None
+        } else {
+            self.taffy.parent(id.0)
+        };
+
+        let absolute_outer_origin = match parent {
             Some(parent_id) => {
-                self.absolute_layout(parent_id.into(), scale_factor)
-                    .outer_origin
-                    + layout_location
+                let parent_id = LayoutId::from(parent_id);
+                self.layout_bounds(parent_id, scale_factor);
+                let parent_origin = *self
+                    .absolute_outer_origins
+                    .get(&parent_id)
+                    .expect("parent absolute outer origin should be cached");
+                parent_origin + Point::from(layout_location)
             }
-            None => layout_location,
+            // Taffy places a root's margin box at the origin and moves it by
+            // its insets; a root here is placed by the element offset it is
+            // prepainted at, its margins only narrowing the space it fills.
+            None => Point::default(),
         };
+        self.absolute_outer_origins
+            .insert(id, absolute_outer_origin);
 
-        let outer_far = outer_origin + Point::from(layout_size);
+        let absolute_far = absolute_outer_origin + Point::from(Size::from(layout_size));
         let snapped_bounds = Bounds::from_corners(
-            outer_origin.map(round_half_toward_zero),
-            outer_far.map(round_half_toward_zero),
+            absolute_outer_origin.map(round_half_toward_zero),
+            absolute_far.map(round_half_toward_zero),
         );
-        let layout = AbsoluteLayout {
-            bounds: (snapped_bounds / scale_factor).map(Pixels),
-            outer_origin,
-        };
-        self.absolute_layouts.insert(id, layout);
-        layout
-    }
-}
 
-impl LayoutCache {
-    fn evict_unrequested(
-        &mut self,
-        taffy: &mut TaffyTree,
-        contexts: &mut SecondaryMap<DefaultKey, NodeContext>,
-    ) {
-        for id in self.free_nodes.drain(..) {
-            self.nodes.remove(node_key(id));
-            taffy.remove(id).expect(EXPECT_MESSAGE);
-        }
-
-        let free_nodes = &mut self.free_nodes;
-        self.scopes.retain(|_, scope| {
-            let requested = std::mem::take(&mut scope.requested);
-            free_nodes.extend(scope.nodes.drain(requested..));
-            requested > 0
-        });
-
-        // Every node an element requested this frame had its children set to nodes also
-        // requested this frame, so an unrequested node's parent is unrequested too (or it
-        // has none). Clearing their children therefore detaches all of them without
-        // touching the live tree. Measure functions can hold on to anything, so they're
-        // dropped now rather than when the node is reused or removed.
-        for &id in &self.free_nodes {
-            contexts.remove(node_key(id));
-            if taffy.child_count(id) > 0 {
-                taffy.set_children(id, &[]).expect(EXPECT_MESSAGE);
-            }
-        }
-        debug_assert!(self.free_nodes.iter().all(|&id| taffy.parent(id).is_none()));
-        self.frame += 1;
+        let bounds = (snapped_bounds / scale_factor).map(Pixels);
+        self.absolute_layout_bounds.insert(id, bounds);
+        bounds
     }
 }
 
@@ -765,71 +612,9 @@ trait ToTaffy<Output> {
     fn to_taffy(&self, rem_size: Pixels, scale_factor: f32) -> Output;
 }
 
-// Conversion reads the copied fields, not `Style`, so a field can't affect layout
-// without also being compared to decide whether to convert again.
-macro_rules! layout_style {
-    ($($field:ident: $field_type:ty),* $(,)?) => {
-        /// The fields of a [`Style`] that affect layout, and what their lengths are
-        /// resolved against.
-        #[derive(Clone, Debug)]
-        struct LayoutStyle {
-            rem_size: Pixels,
-            scale_factor: f32,
-            $($field: $field_type,)*
-        }
-
-        impl LayoutStyle {
-            fn new(style: &Style, rem_size: Pixels, scale_factor: f32) -> Self {
-                Self {
-                    rem_size,
-                    scale_factor,
-                    $($field: Clone::clone(&style.$field),)*
-                }
-            }
-
-            fn matches(&self, style: &Style, rem_size: Pixels, scale_factor: f32) -> bool {
-                self.rem_size == rem_size
-                    && self.scale_factor == scale_factor
-                    $(&& self.$field == style.$field)*
-            }
-        }
-    };
-}
-
-layout_style! {
-    display: crate::Display,
-    overflow: Point<crate::Overflow>,
-    scrollbar_width: AbsoluteLength,
-    position: crate::Position,
-    inset: Edges<Length>,
-    size: Size<Length>,
-    min_size: Size<Length>,
-    max_size: Size<Length>,
-    aspect_ratio: Option<f32>,
-    margin: Edges<Length>,
-    padding: Edges<DefiniteLength>,
-    border_widths: Edges<AbsoluteLength>,
-    align_items: Option<crate::AlignItems>,
-    align_self: Option<crate::AlignSelf>,
-    align_content: Option<crate::AlignContent>,
-    justify_content: Option<crate::JustifyContent>,
-    gap: Size<DefiniteLength>,
-    flex_direction: crate::FlexDirection,
-    flex_wrap: crate::FlexWrap,
-    flex_basis: Length,
-    flex_grow: f32,
-    flex_shrink: f32,
-    grid_rows: Option<GridTemplate>,
-    grid_cols: Option<GridTemplate>,
-    grid_location: Option<crate::GridLocation>,
-}
-
-impl LayoutStyle {
-    fn to_taffy(&self) -> taffy::style::Style {
+impl ToTaffy<taffy::style::Style> for Style {
+    fn to_taffy(&self, rem_size: Pixels, scale_factor: f32) -> taffy::style::Style {
         use taffy::style_helpers::{fr, length, minmax, repeat};
-
-        let rem_size = self.rem_size;
-        let scale_factor = self.scale_factor;
 
         fn to_grid_line(
             placement: &Range<crate::GridPlacement>,
@@ -1136,485 +921,6 @@ impl From<Size<Pixels>> for Size<AvailableSpace> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        AnyElement, AnyWindowHandle, AppContext as _, Context, Element, ElementId, GlobalElementId,
-        InspectorElementId, InteractiveElement as _, IntoElement, ParentElement as _, Render,
-        Styled as _, TestAppContext, div, px,
-        randomized_element_tree::{RandomizedElementTree, RandomizedElementTreeConfig},
-        rems,
-    };
-    use std::{cell::Cell, rc::Rc};
-
-    type Frame = Box<dyn Fn(&mut Window) -> AnyElement>;
-
-    struct FrameView {
-        frame: Rc<Cell<usize>>,
-        frames: Rc<Vec<Frame>>,
-    }
-
-    impl Render for FrameView {
-        fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-            (self.frames[self.frame.get()])(window)
-        }
-    }
-
-    /// Draws each frame in a window that keeps its layout nodes and in one that rebuilds
-    /// them, checking that every element with a debug selector has the same bounds in
-    /// both.
-    fn assert_frames_match_uncached(cx: &mut TestAppContext, frames: Vec<Frame>) {
-        assert_frames_match_uncached_with(cx, frames, |_| {}, |_| ());
-    }
-
-    /// Like [`assert_frames_match_uncached`], running `before_cached` before and
-    /// `after_cached` after each cached frame draw and returning the observations.
-    fn assert_frames_match_uncached_with<T>(
-        cx: &mut TestAppContext,
-        frames: Vec<Frame>,
-        mut before_cached: impl FnMut(&Window),
-        mut after_cached: impl FnMut(&Window) -> T,
-    ) -> Vec<T> {
-        let frames = Rc::new(frames);
-        let frame = Rc::new(Cell::new(0));
-        let windows = [false, true].map(|rebuild| {
-            let frames = frames.clone();
-            let frame = frame.clone();
-            let window = cx.open_window(size(px(800.), px(600.)), move |_, _| FrameView {
-                frame,
-                frames,
-            });
-            (AnyWindowHandle::from(window), rebuild)
-        });
-        let mut observations = Vec::new();
-        for index in 0..frames.len() {
-            frame.set(index);
-            let [cached, uncached] = windows.map(|(window, rebuild)| {
-                cx.update_window(window, |_, window, cx| {
-                    if rebuild {
-                        window.clear_layout_cache();
-                    } else {
-                        before_cached(window);
-                    }
-                    window.refresh();
-                    window.draw(cx).clear(cx);
-                    let observation = (!rebuild).then(|| after_cached(window));
-                    let mut bounds = window
-                        .rendered_frame
-                        .debug_bounds
-                        .iter()
-                        .map(|(selector, bounds)| (selector.clone(), *bounds))
-                        .collect::<Vec<_>>();
-                    bounds.sort_by(|a, b| a.0.cmp(&b.0));
-                    (bounds, observation)
-                })
-                .expect("window should remain open")
-            });
-            assert!(
-                !uncached.0.is_empty(),
-                "frame {index} has no debug selectors"
-            );
-            assert_eq!(cached.0, uncached.0, "frame {index}");
-            observations.push(cached.1.expect("cached window observation"));
-        }
-        observations
-    }
-
-    fn frame(render: impl Fn(&mut Window) -> AnyElement + 'static) -> Frame {
-        Box::new(render)
-    }
-
-    /// A leaf whose size comes from its measure function, which captures it and is keyed
-    /// by it.
-    struct MeasuredLeaf {
-        size: Size<Pixels>,
-        measurements: Option<Rc<Cell<usize>>>,
-    }
-
-    impl MeasuredLeaf {
-        fn new(size: Size<Pixels>) -> Self {
-            Self {
-                size,
-                measurements: None,
-            }
-        }
-
-        fn with_counter(size: Size<Pixels>, measurements: Rc<Cell<usize>>) -> Self {
-            Self {
-                size,
-                measurements: Some(measurements),
-            }
-        }
-    }
-
-    impl Element for MeasuredLeaf {
-        type RequestLayoutState = ();
-        type PrepaintState = ();
-
-        fn id(&self) -> Option<ElementId> {
-            None
-        }
-
-        fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
-            None
-        }
-
-        fn request_layout(
-            &mut self,
-            _: Option<&GlobalElementId>,
-            _: Option<&InspectorElementId>,
-            window: &mut Window,
-            _: &mut App,
-        ) -> (LayoutId, ()) {
-            let measured = self.size;
-            let measurements = self.measurements.clone();
-            let layout_id = window.request_keyed_measured_layout(
-                Style::default(),
-                measured,
-                move |_, _, _, _| {
-                    if let Some(measurements) = &measurements {
-                        measurements.set(measurements.get() + 1);
-                    }
-                    measured
-                },
-            );
-            (layout_id, ())
-        }
-
-        fn prepaint(
-            &mut self,
-            _: Option<&GlobalElementId>,
-            _: Option<&InspectorElementId>,
-            _: Bounds<Pixels>,
-            _: &mut (),
-            _: &mut Window,
-            _: &mut App,
-        ) {
-        }
-
-        fn paint(
-            &mut self,
-            _: Option<&GlobalElementId>,
-            _: Option<&InspectorElementId>,
-            _: Bounds<Pixels>,
-            _: &mut (),
-            _: &mut (),
-            _: &mut Window,
-            _: &mut App,
-        ) {
-        }
-    }
-
-    #[crate::test]
-    fn stretched_root_style_is_restored_when_its_node_is_reused(cx: &mut TestAppContext) {
-        // Elements without IDs are matched by request order, and children request first,
-        // so the second frame's child reuses the first frame's root node.
-        assert_frames_match_uncached(
-            cx,
-            vec![
-                frame(|_| div().debug_selector(|| "root".into()).into_any_element()),
-                frame(|_| {
-                    div()
-                        .size(px(100.))
-                        .child(div().debug_selector(|| "child".into()))
-                        .into_any_element()
-                }),
-            ],
-        );
-    }
-
-    #[crate::test]
-    fn root_is_detached_from_a_parent_no_longer_requested(cx: &mut TestAppContext) {
-        // The second frame's root reuses the first frame's innermost node, whose parent
-        // sat inside padding.
-        assert_frames_match_uncached(
-            cx,
-            vec![
-                frame(|_| {
-                    div()
-                        .p(px(10.))
-                        .child(
-                            div()
-                                .p(px(7.))
-                                .child(div().size(px(5.)).debug_selector(|| "leaf".into())),
-                        )
-                        .into_any_element()
-                }),
-                frame(|_| {
-                    div()
-                        .size(px(50.))
-                        .debug_selector(|| "root".into())
-                        .into_any_element()
-                }),
-            ],
-        );
-    }
-
-    #[crate::test]
-    fn hidden_element_is_laid_out_again_when_shown(cx: &mut TestAppContext) {
-        let with_child_shown = |shown: bool| {
-            frame(move |_| {
-                let mut child = div().size(px(20.)).debug_selector(|| "child".into());
-                if !shown {
-                    child.style().display = Some(crate::Display::None);
-                }
-                div()
-                    .flex()
-                    .child(div().debug_selector(|| "wrapper".into()).child(child))
-                    .into_any_element()
-            })
-        };
-        assert_frames_match_uncached(
-            cx,
-            vec![
-                with_child_shown(false),
-                with_child_shown(false),
-                with_child_shown(true),
-                with_child_shown(false),
-                with_child_shown(true),
-            ],
-        );
-    }
-
-    #[crate::test]
-    fn measured_leaf_is_measured_again_only_when_its_key_changes(cx: &mut TestAppContext) {
-        let counter = Rc::new(Cell::new(0));
-        let measured = |width: f32, height: f32| {
-            let counter = counter.clone();
-            frame(move |_| {
-                div()
-                    .flex()
-                    .child(div().debug_selector(|| "wrapper".into()).child(
-                        MeasuredLeaf::with_counter(size(px(width), px(height)), counter.clone()),
-                    ))
-                    .into_any_element()
-            })
-        };
-        let measurements = assert_frames_match_uncached_with(
-            cx,
-            vec![
-                measured(10., 10.),
-                measured(10., 10.),
-                measured(30., 20.),
-                measured(30., 20.),
-                measured(5., 40.),
-            ],
-            |_| counter.set(0),
-            |_| counter.get(),
-        );
-        // Opening the window draws the first frame, so drawing it again measures nothing.
-        let measured = measurements
-            .iter()
-            .map(|count| *count > 0)
-            .collect::<Vec<_>>();
-        assert_eq!(
-            measured,
-            [false, false, true, false, true],
-            "measurements per frame: {measurements:?}"
-        );
-    }
-
-    #[crate::test]
-    fn rem_size_changes_resolve_lengths_again(cx: &mut TestAppContext) {
-        let with_rem_size = |rem_size: f32| {
-            frame(move |window| {
-                window.set_rem_size(px(rem_size));
-                div()
-                    .flex()
-                    .child(
-                        div()
-                            .w(rems(2.5))
-                            .h(rems(1.25))
-                            .debug_selector(|| "sized".into()),
-                    )
-                    .into_any_element()
-            })
-        };
-        assert_frames_match_uncached(
-            cx,
-            vec![with_rem_size(16.), with_rem_size(13.), with_rem_size(13.)],
-        );
-    }
-
-    #[crate::test]
-    fn element_ids_reused_by_different_elements(cx: &mut TestAppContext) {
-        // One ID names a measured leaf, then nothing, then a container whose children
-        // have no IDs, then a measured leaf again.
-        let leaf = || {
-            frame(|_| {
-                div()
-                    .flex()
-                    .child(
-                        div()
-                            .id("reused")
-                            .debug_selector(|| "reused".into())
-                            .child(MeasuredLeaf::new(size(px(12.), px(9.)))),
-                    )
-                    .into_any_element()
-            })
-        };
-        assert_frames_match_uncached(
-            cx,
-            vec![
-                leaf(),
-                frame(|_| {
-                    div()
-                        .flex()
-                        .child(div().size(px(3.)).debug_selector(|| "other".into()))
-                        .into_any_element()
-                }),
-                frame(|_| {
-                    div()
-                        .flex()
-                        .child(
-                            div()
-                                .id("reused")
-                                .flex_col()
-                                .p(px(4.))
-                                .debug_selector(|| "reused".into())
-                                .child(div().size(px(20.)))
-                                .child(div().size(px(8.)).debug_selector(|| "inner".into())),
-                        )
-                        .into_any_element()
-                }),
-                leaf(),
-            ],
-        );
-    }
-
-    #[crate::test]
-    fn text_is_measured_again_only_when_it_changes(cx: &mut TestAppContext) {
-        let text = |width: f32, text: &'static str, font_size: f32| {
-            frame(move |_| {
-                div()
-                    .flex()
-                    .child(
-                        div()
-                            .w(px(width))
-                            .text_size(px(font_size))
-                            .debug_selector(|| "wrapper".into())
-                            .child(text),
-                    )
-                    .child(div().size(px(10.)).debug_selector(|| "sibling".into()))
-                    .into_any_element()
-            })
-        };
-        let short = "Some text";
-        let same_length = "Same text";
-        let long = "Some longer text that wraps in narrow parents";
-        // Opening the window draws the first frame, so drawing it again measures nothing.
-        let frames = [
-            (text(200., short, 14.), false),
-            (text(200., short, 14.), false),
-            (text(200., same_length, 14.), true),
-            (text(200., long, 14.), true),
-            (text(200., long, 14.), false),
-            (text(60., long, 14.), true),
-            (text(60., long, 18.), true),
-            (text(60., long, 18.), false),
-            (text(200., long, 14.), true),
-        ];
-        let expected = frames
-            .iter()
-            .map(|(_, measured)| *measured)
-            .collect::<Vec<_>>();
-        let measurements = assert_frames_match_uncached_with(
-            cx,
-            frames.into_iter().map(|(frame, _)| frame).collect(),
-            |_| {},
-            |window| window.text_system().last_frame_wrapped_line_count(),
-        );
-        let measured = measurements
-            .iter()
-            .map(|count| *count > 0)
-            .collect::<Vec<_>>();
-        assert_eq!(
-            measured, expected,
-            "text measurements per frame: {measurements:?}"
-        );
-    }
-
-    #[crate::test]
-    fn measured_leaf_updates_when_scale_factor_changes(cx: &mut TestAppContext) {
-        let at_scale = |scale_factor: f32| {
-            frame(move |window| {
-                window.set_scale_factor(scale_factor);
-                div()
-                    .flex()
-                    .child(
-                        div()
-                            .debug_selector(|| "wrapper".into())
-                            .child(MeasuredLeaf::new(size(px(100.), px(40.)))),
-                    )
-                    .into_any_element()
-            })
-        };
-        assert_frames_match_uncached(cx, vec![at_scale(1.0), at_scale(2.0), at_scale(1.0)]);
-    }
-
-    #[crate::test]
-    fn text_is_measured_again_when_fonts_are_added(cx: &mut TestAppContext) {
-        let with_text = || {
-            frame(|_| {
-                div()
-                    .flex()
-                    .child(
-                        div()
-                            .w(px(200.))
-                            .debug_selector(|| "wrapper".into())
-                            .child("Some text"),
-                    )
-                    .into_any_element()
-            })
-        };
-        let mut frame_index = 0;
-        let measurements = assert_frames_match_uncached_with(
-            cx,
-            vec![with_text(), with_text(), with_text()],
-            |window| {
-                if frame_index == 1 {
-                    window
-                        .text_system()
-                        .add_fonts(Vec::new())
-                        .expect("noop text system accepts empty font list");
-                }
-                frame_index += 1;
-            },
-            |window| window.text_system().last_frame_wrapped_line_count(),
-        );
-        let measured = measurements
-            .iter()
-            .map(|count| *count > 0)
-            .collect::<Vec<_>>();
-        assert_eq!(
-            measured,
-            [false, true, false],
-            "text measurements per frame: {measurements:?}"
-        );
-    }
-
-    #[crate::test]
-    fn evicted_nodes_do_not_accumulate_when_ids_change_every_frame(cx: &mut TestAppContext) {
-        let window = cx.open_window(size(px(800.), px(600.)), |_, cx| {
-            RandomizedElementTree::new_with_config(RandomizedElementTreeConfig::new(3, 64), cx)
-        });
-        let root = window.root(cx).expect("window should have a root");
-        let mut node_counts = Vec::new();
-        for _ in 0..20 {
-            root.update(cx, |tree, cx| tree.churn_element_ids(cx));
-            let node_count = cx
-                .update_window(window.into(), |_, window, cx| {
-                    window.draw(cx).clear(cx);
-                    window.layout_node_count()
-                })
-                .expect("window should remain open");
-            node_counts.push(node_count);
-        }
-        // Each frame's evicted nodes are kept for the next frame to reuse, and every node
-        // a frame doesn't reuse is removed, so the tree stays the size of one frame.
-        assert!(
-            node_counts.windows(2).all(|pair| pair[0] == pair[1]),
-            "{node_counts:?}"
-        );
-    }
 
     #[test]
     fn border_widths_to_taffy_use_stroke_snapping() {
@@ -1642,5 +948,328 @@ mod tests {
             taffy_border.left,
             taffy::style::LengthPercentage::length(2.0)
         );
+    }
+
+    fn request_leaves(engine: &mut TaffyLayoutEngine, count: usize) {
+        for _ in 0..count {
+            engine.request_keyed_layout(None, &Style::default(), crate::px(16.), 1.0, &[]);
+        }
+    }
+
+    /// `TaffyTree::clear` keeps its node slotmaps' capacity, so a quiet
+    /// window would hold its largest frame's layout tree; the idle rebuild
+    /// sizes it to the frame still on screen instead.
+    #[test]
+    fn idle_rebuild_sizes_the_tree_to_the_last_frame() {
+        let mut engine = TaffyLayoutEngine::new();
+        let ids: Vec<LayoutId> = (0..10_000)
+            .map(|_| engine.request_keyed_layout(None, &Style::default(), crate::px(16.), 1.0, &[]))
+            .collect();
+        // What a recompute over the whole tree leaves behind: the scratch
+        // stack has held every node and is empty again.
+        engine.layout_bounds_scratch_space.extend(ids);
+        engine.layout_bounds_scratch_space.clear();
+        engine.clear();
+        assert_eq!(engine.node_high_water(), 10_000);
+        assert!(engine.layout_bounds_scratch_space.capacity() >= 10_000);
+
+        // A frame that still fills more than half of it keeps the tree.
+        request_leaves(&mut engine, 6_000);
+        engine.clear();
+        assert!(!engine.reclaim_idle_capacity());
+        assert_eq!(engine.node_high_water(), 10_000);
+
+        request_leaves(&mut engine, 100);
+        engine.clear();
+        assert!(engine.reclaim_idle_capacity());
+        assert_eq!(engine.node_high_water(), 200);
+        assert!(engine.layout_bounds_scratch_space.capacity() <= 200);
+        assert!(!engine.reclaim_idle_capacity());
+
+        // The rebuilt tree hands out ids and grows again.
+        request_leaves(&mut engine, 300);
+        assert_eq!(engine.taffy.total_node_count(), 300);
+        engine.clear();
+        assert_eq!(engine.node_high_water(), 300);
+    }
+
+    /// Kept nodes a smaller frame did not claim are released when it ends,
+    /// and do not count toward the frame the idle rebuild sizes to.
+    #[test]
+    fn idle_rebuild_sizes_to_the_nodes_the_last_frame_claimed() {
+        let mut engine = TaffyLayoutEngine::new();
+        for key in 0..10_000u64 {
+            engine.request_keyed_layout(Some(key), &Style::default(), crate::px(16.), 1.0, &[]);
+        }
+        engine.clear();
+        for key in 0..100u64 {
+            engine.request_keyed_layout(Some(key), &Style::default(), crate::px(16.), 1.0, &[]);
+        }
+        engine.clear();
+        assert!(engine.reclaim_idle_capacity());
+        assert_eq!(engine.node_high_water(), 200);
+    }
+
+    /// A window that keeps drawing small frames, as one with a blinking
+    /// caret does, never goes quiet for the idle rebuild; after
+    /// `SHRINK_AFTER_FRAMES` frames that used at most half of the tree, it is
+    /// rebuilt at twice the most any of them used.
+    #[test]
+    fn low_use_frames_rebuild_a_window_that_keeps_drawing() {
+        let mut engine = TaffyLayoutEngine::new();
+        request_leaves(&mut engine, 10_000);
+        engine.clear();
+        assert!(!engine.shrink_after_low_use());
+
+        for frame in 1..crate::util::SHRINK_AFTER_FRAMES {
+            request_leaves(&mut engine, if frame == 7 { 150 } else { 100 });
+            engine.clear();
+            assert!(!engine.shrink_after_low_use());
+        }
+        // A frame that fills more than half of the tree starts the run over.
+        request_leaves(&mut engine, 6_000);
+        engine.clear();
+        assert!(!engine.shrink_after_low_use());
+        assert_eq!(engine.node_high_water(), 10_000);
+
+        for frame in 1..=crate::util::SHRINK_AFTER_FRAMES {
+            request_leaves(&mut engine, if frame == 7 { 150 } else { 100 });
+            engine.clear();
+            let rebuilt = engine.shrink_after_low_use();
+            assert_eq!(rebuilt, frame == crate::util::SHRINK_AFTER_FRAMES);
+        }
+        assert_eq!(engine.node_high_water(), 300);
+
+        request_leaves(&mut engine, 100);
+        assert_eq!(engine.taffy.total_node_count(), 100);
+        engine.clear();
+        assert!(!engine.shrink_after_low_use());
+    }
+
+    #[test]
+    fn idle_rebuild_never_replaces_a_tree_holding_nodes() {
+        let mut engine = TaffyLayoutEngine::new();
+        request_leaves(&mut engine, 10_000);
+        engine.clear();
+        request_leaves(&mut engine, 1);
+        assert!(!engine.reclaim_idle_capacity());
+        assert_eq!(engine.taffy.total_node_count(), 1);
+    }
+
+    /// Elements laid out on their own and prepainted at an offset, as list
+    /// rows and popovers are: an anchored overlay, absolutely and relatively
+    /// positioned boxes with insets, and a box with margins.
+    struct LaidOutRootsView;
+
+    impl crate::Render for LaidOutRootsView {
+        fn render(
+            &mut self,
+            _window: &mut Window,
+            _cx: &mut crate::Context<Self>,
+        ) -> impl crate::IntoElement {
+            use crate::{InteractiveElement as _, IntoElement as _, ParentElement as _, Styled as _, px};
+
+            let grow_row = |selector: &'static str| {
+                crate::div()
+                    .flex()
+                    .child(crate::div().w(px(60.)).h(px(10.)))
+                    .child(
+                        crate::div()
+                            .flex_1()
+                            .h(px(10.))
+                            .debug_selector(move || selector.into()),
+                    )
+            };
+            crate::div().size_full().child(
+                crate::canvas(
+                    move |bounds, window, cx| {
+                        let roots = [
+                            crate::anchored()
+                                .position(crate::point(px(10.), px(20.)))
+                                .child(grow_row("ANCHORED_GROW"))
+                                .into_any_element(),
+                            crate::div()
+                                .absolute()
+                                .top(px(40.))
+                                .left(px(30.))
+                                .w(px(50.))
+                                .h(px(20.))
+                                .debug_selector(|| "ABSOLUTE_ROOT".into())
+                                .into_any_element(),
+                            grow_row("ABSOLUTE_ROOT_GROW")
+                                .absolute()
+                                .top(px(40.))
+                                .left(px(30.))
+                                .into_any_element(),
+                            crate::div()
+                                .relative()
+                                .top(px(5.))
+                                .left(px(7.))
+                                .w(px(40.))
+                                .h(px(20.))
+                                .debug_selector(|| "RELATIVE_ROOT".into())
+                                .into_any_element(),
+                            crate::div()
+                                .m(px(12.))
+                                .w(px(40.))
+                                .h(px(20.))
+                                .debug_selector(|| "MARGIN_ROOT".into())
+                                .into_any_element(),
+                            grow_row("MARGIN_ROOT_GROW")
+                                .m(px(12.))
+                                .into_any_element(),
+                            crate::div()
+                                .absolute()
+                                .top(px(40.))
+                                .child(
+                                    crate::div()
+                                        .w_full()
+                                        .h(px(10.))
+                                        .debug_selector(|| "ABSOLUTE_ROOT_FILL".into()),
+                                )
+                                .into_any_element(),
+                            crate::div()
+                                .m(px(12.))
+                                .child(
+                                    crate::div()
+                                        .w_full()
+                                        .h(px(10.))
+                                        .debug_selector(|| "MARGIN_ROOT_FILL".into()),
+                                )
+                                .into_any_element(),
+                        ];
+                        roots.map(|mut root| {
+                            root.prepaint_as_root(
+                                bounds.origin + crate::point(px(100.), px(50.)),
+                                size(
+                                    AvailableSpace::Definite(px(300.)),
+                                    AvailableSpace::Definite(px(200.)),
+                                ),
+                                window,
+                                cx,
+                            );
+                            root
+                        })
+                    },
+                    |_, roots, window, cx| {
+                        for mut root in roots {
+                            root.paint(window, cx);
+                        }
+                    },
+                )
+                .size_full(),
+            )
+        }
+    }
+
+    /// A self-measuring root is offered the space it is laid out in less its
+    /// margins, as before: Taffy now takes the root's margins off before
+    /// laying it out, where a leaf used to take its own off.
+    #[crate::test]
+    fn a_measured_root_is_offered_the_space_inside_its_margins(cx: &mut crate::TestAppContext) {
+        use crate::{IntoElement as _, ParentElement as _, Styled as _, px};
+        use std::{cell::RefCell, rc::Rc};
+
+        struct MeasuredRootView(Rc<RefCell<Option<(AvailableSpace, Bounds<Pixels>)>>>);
+
+        impl crate::Render for MeasuredRootView {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut crate::Context<Self>,
+            ) -> impl crate::IntoElement {
+                let measured = self.0.clone();
+                crate::div().size_full().child(
+                    crate::canvas(
+                        move |_, window, cx| {
+                            let mut style = Style::default();
+                            style.margin = Edges::all(px(12.).into());
+                            let offered = Rc::new(RefCell::new(None));
+                            let id = window.request_measured_layout(style, {
+                                let offered = offered.clone();
+                                move |_, available_space, _, _| {
+                                    *offered.borrow_mut() = Some(available_space.width);
+                                    let width = match available_space.width {
+                                        AvailableSpace::Definite(width) => width,
+                                        _ => px(1000.),
+                                    };
+                                    size(width, px(10.))
+                                }
+                            });
+                            window.compute_layout(
+                                id,
+                                size(
+                                    AvailableSpace::Definite(px(300.)),
+                                    AvailableSpace::Definite(px(200.)),
+                                ),
+                                cx,
+                            );
+                            let bounds = window.layout_bounds(id);
+                            let offered = offered.borrow_mut().take();
+                            *measured.borrow_mut() = offered.map(|offered| (offered, bounds));
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .size_full()
+                    .into_any_element(),
+                )
+            }
+        }
+
+        let measured = Rc::new(RefCell::new(None));
+        cx.open_window(size(px(800.), px(600.)), {
+            let measured = measured.clone();
+            move |_, _| MeasuredRootView(measured)
+        });
+        cx.run_until_parked();
+
+        assert_eq!(
+            *measured.borrow(),
+            Some((
+                AvailableSpace::Definite(px(276.)),
+                Bounds::new(crate::point(px(0.), px(0.)), size(px(276.), px(10.)))
+            ))
+        );
+    }
+
+    #[crate::test]
+    fn roots_laid_out_on_their_own_are_placed_at_their_offset(cx: &mut crate::TestAppContext) {
+        use crate::px;
+
+        let window = cx.open_window(size(px(800.), px(600.)), |_, _| LaidOutRootsView);
+        cx.run_until_parked();
+
+        // Each root sits at its offset whatever its insets and margins, its
+        // margins only narrowing the space it fills, and an absolutely
+        // positioned root fills that space like any other.
+        let expected = [
+            ("ANCHORED_GROW", (70., 20.), (0., 10.)),
+            ("ABSOLUTE_ROOT", (100., 50.), (50., 20.)),
+            ("ABSOLUTE_ROOT_GROW", (160., 50.), (0., 10.)),
+            ("RELATIVE_ROOT", (100., 50.), (40., 20.)),
+            ("MARGIN_ROOT", (100., 50.), (40., 20.)),
+            ("MARGIN_ROOT_GROW", (160., 50.), (0., 10.)),
+            ("ABSOLUTE_ROOT_FILL", (100., 50.), (300., 10.)),
+            ("MARGIN_ROOT_FILL", (100., 50.), (276., 10.)),
+        ];
+        for frame in 0..2 {
+            window
+                .update(cx, |_, window, _| {
+                    for (selector, (x, y), (width, height)) in expected {
+                        let bounds = window.rendered_frame.debug_bounds.get(selector).copied();
+                        assert_eq!(
+                            bounds,
+                            Some(Bounds::new(
+                                crate::point(px(x), px(y)),
+                                size(px(width), px(height))
+                            )),
+                            "{selector} in frame {frame}"
+                        );
+                    }
+                })
+                .unwrap();
+            window.update(cx, |_, _, cx| cx.notify()).unwrap();
+            cx.run_until_parked();
+        }
     }
 }

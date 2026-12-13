@@ -66,3 +66,12 @@ naga = { version = "31.0.1", features = ["wgsl-in"] }
 [[bench]]
 name = "layout_line"
 harness = false
+
+[[bench]]
+name = "transcript_frame"
+harness = false
+required-features = ["test-support"]
+
+[[example]]
+name = "long_session_memory"
+required-features = ["test-support"]

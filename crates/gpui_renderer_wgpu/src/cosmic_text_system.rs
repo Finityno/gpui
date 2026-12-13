@@ -52,6 +52,11 @@ struct LoadedFontKey {
     requested_weight: u16,
 }
 
+/// Glyph images rendered for their raster bounds and not yet rasterized into
+/// an atlas. A frame paints a glyph's bounds and tile back to back, so a
+/// handful are ever waiting; more than this means some were never collected.
+const MAX_PENDING_GLYPH_IMAGES: usize = 256;
+
 struct CosmicTextSystemState {
     font_system: FontSystem,
     scratch: ShapeBuffer,
@@ -342,6 +347,12 @@ impl PlatformTextSystem for CosmicTextSystem {
 
     fn advance(&self, font_id: FontId, glyph_id: GlyphId) -> Result<Size<f32>> {
         self.0.read().advance(font_id, glyph_id)
+    }
+
+    /// `typographic_bounds` above is built from advances, which a space has
+    /// too, so it cannot answer this; the outline can.
+    fn glyph_has_ink(&self, font_id: FontId, glyph_id: GlyphId) -> Result<bool> {
+        Ok(self.0.write().glyph_has_ink(font_id, glyph_id))
     }
 
     fn glyph_for_char(&self, font_id: FontId, ch: char) -> Option<GlyphId> {
@@ -744,6 +755,21 @@ impl CosmicTextSystemState {
         charmap.and_then(|charmap| charmap.map(font, ch))
     }
 
+    fn glyph_has_ink(&mut self, font_id: FontId, glyph_id: GlyphId) -> bool {
+        let font_ref = self.loaded_fonts[font_id.0].font.as_swash();
+        let mut scaler = self.swash_scale_context.builder(font_ref).build();
+        let glyph_id = glyph_id.0 as u16;
+        match scaler.scale_outline(glyph_id) {
+            Some(outline) => {
+                let bounds = outline.bounds();
+                bounds.width() > 0.0 && bounds.height() > 0.0
+            }
+            // No outline: a bitmap or colour glyph, or a font this scaler
+            // cannot read. Either way "has ink" is the recoverable answer.
+            None => true,
+        }
+    }
+
     fn raster_bounds(&mut self, params: &RenderGlyphParams) -> Result<Bounds<DevicePixels>> {
         let Some(image) = self.render_glyph_image(params)? else {
             return Ok(Bounds::default());
@@ -753,6 +779,13 @@ impl CosmicTextSystemState {
             size: size(image.placement.width.into(), image.placement.height.into()),
         };
         if !bounds.is_zero() {
+            // Handed to the `rasterize_glyph` that normally follows, which
+            // never comes when the atlas already holds the glyph (its raster
+            // bounds were asked again after the text system let them go), so
+            // what nobody collected is dropped rather than kept for good.
+            if self.pending_glyph_images.len() >= MAX_PENDING_GLYPH_IMAGES {
+                self.pending_glyph_images.clear();
+            }
             self.pending_glyph_images.insert(params.clone(), image);
         }
         Ok(bounds)
@@ -1624,6 +1657,30 @@ mod tests {
         let text_system = CosmicTextSystem::new_without_system_fonts("IBM Plex Sans");
         text_system.add_fonts(vec![Cow::Borrowed(IBM_PLEX)])?;
         Ok(text_system)
+    }
+
+    /// A glyph's image waits from `glyph_raster_bounds` for the
+    /// `rasterize_glyph` that follows, which never comes when the atlas
+    /// already holds the tile; those must not pile up.
+    #[test]
+    fn uncollected_glyph_images_stay_bounded() -> Result<()> {
+        let text_system = text_system()?;
+        let font_id = text_system.font_id(&gpui::font("IBM Plex Sans"))?;
+        for glyph in 0..MAX_PENDING_GLYPH_IMAGES as u32 * 2 {
+            text_system.glyph_raster_bounds(&RenderGlyphParams {
+                font_id,
+                glyph_id: GlyphId(36),
+                font_size: gpui::px(8. + glyph as f32 * 0.25),
+                subpixel_variant: gpui::Point::default(),
+                scale_factor: 1.,
+                is_emoji: false,
+                subpixel_rendering: false,
+                dilation: 0,
+            })?;
+        }
+        let pending = text_system.0.read().pending_glyph_images.len();
+        assert!(pending > 0 && pending <= MAX_PENDING_GLYPH_IMAGES, "{pending} waiting");
+        Ok(())
     }
 
     #[test]

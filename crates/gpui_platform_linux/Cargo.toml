@@ -19,6 +19,7 @@ doctest = false
 default = ["wayland", "x11"]
 test-support = ["gpui/test-support"]
 wayland = [
+    "dep:tempfile",
     "dep:accesskit_unix",
     "gpui_renderer_wgpu",
     "ashpd/wayland",
@@ -38,6 +39,7 @@ wayland = [
     "uuid/v5",
 ]
 x11 = [
+    "dep:tempfile",
     "dep:accesskit_unix",
     "gpui_renderer_wgpu",
     "ashpd",
@@ -65,6 +67,7 @@ libc.workspace = true
 log.workspace = true
 parking_lot.workspace = true
 smallvec.workspace = true
+tempfile = { workspace = true, optional = true }
 strum.workspace = true
 url.workspace = true
 uuid.workspace = true

@@ -1,6 +1,9 @@
-use crate::{FontId, GlyphId, Pixels, PlatformTextSystem, Point, SharedString, Size, point, px};
+use crate::{
+    FontId, GlyphId, Pixels, PlatformTextSystem, Point, SharedString, Size, TextAlign, point, px,
+};
 use gpui_util::collections::{FxHashMap, FxHashSet};
 use itertools::Itertools;
+use parking_lot::Mutex;
 use smallvec::SmallVec;
 use std::{
     borrow::Borrow,
@@ -10,8 +13,9 @@ use std::{
     ops::Range,
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
+    time::{Duration, Instant},
 };
 
 use super::LineWrapper;
@@ -113,6 +117,16 @@ impl ShapedGlyphs {
 
     pub(crate) fn positions_mut(&mut self) -> impl Iterator<Item = &mut Point<Pixels>> {
         self.glyphs.iter_mut().map(|glyph| &mut glyph.position)
+    }
+
+    /// Moving a glyph leaves the index order intact, so a single position can be edited.
+    pub(crate) fn position_mut(&mut self, glyph_ix: usize) -> Option<&mut Point<Pixels>> {
+        self.glyphs.get_mut(glyph_ix).map(|glyph| &mut glyph.position)
+    }
+
+    /// The number of glyphs the buffer can hold without reallocating.
+    pub fn capacity(&self) -> usize {
+        self.glyphs.capacity()
     }
 
     /// Append a glyph in paint order.
@@ -540,6 +554,23 @@ impl WrappedLineLayout {
         &self.unwrapped_layout.runs
     }
 
+    /// The horizontal offset used when painting a visual row with text alignment.
+    pub fn alignment_offset(&self, row_index: usize, align: TextAlign, width: Pixels) -> Pixels {
+        let boundary_x = |boundary: &WrapBoundary| {
+            self.unwrapped_layout.runs[boundary.run_ix].glyphs[boundary.glyph_ix].position.x
+        };
+        let start = row_index.checked_sub(1)
+            .and_then(|index| self.wrap_boundaries.get(index))
+            .map_or(Pixels::ZERO, boundary_x);
+        let end = self.wrap_boundaries.get(row_index)
+            .map_or(self.unwrapped_layout.width, boundary_x);
+        match align {
+            TextAlign::Left => Pixels::ZERO,
+            TextAlign::Center => (width - (end - start)) / 2.0,
+            TextAlign::Right => width - (end - start),
+        }
+    }
+
     /// The index corresponding to a given position in this layout for the given line height.
     ///
     /// See also [`Self::closest_index_for_position`].
@@ -674,6 +705,81 @@ pub(super) struct LineLayoutCache {
     font_generation: Arc<AtomicUsize>,
     /// Records the generation represented by both frame caches.
     cached_font_generation: AtomicUsize,
+    admitted: Mutex<Option<Box<AdmittedFrameCache>>>,
+    /// Lines handed to the platform to shape, and the nanoseconds that took
+    /// while `shaping_timed`; see [`crate::FrameWorkStats::lines_shaped`].
+    lines_shaped: AtomicU64,
+    shape_nanos: AtomicU64,
+    shaping_timed: AtomicBool,
+}
+
+
+struct AdmittedCacheEntry {
+    layout: Arc<crate::AdmittedLineLayout>,
+    font_size: Pixels,
+    run: FontRun,
+    age: u8,
+}
+
+struct AdmittedFrameCache {
+    entries: [Option<AdmittedCacheEntry>; 128],
+    _allocation: crate::text_allocation::TextAllocationLease,
+}
+
+impl AdmittedFrameCache {
+    fn new(admission: &Arc<dyn crate::TextAllocationAdmission>) -> Result<Box<Self>, crate::TextAllocationError> {
+        let allocation = crate::TextAllocationReservation::reserve(
+            admission, crate::TextAllocationClass::Layout, std::mem::size_of::<Self>(),
+        )?;
+        Ok(Box::new(Self { entries: std::array::from_fn(|_| None), _allocation: allocation.publish() }))
+    }
+
+    fn layout(
+        cache: &mut Option<Box<Self>>, source: crate::AdmittedTextSource, font_size: Pixels, run: FontRun,
+        shape: impl FnOnce(crate::AdmittedTextSource, Pixels, FontRun) -> Result<crate::AdmittedLineLayout, crate::TextAllocationError>,
+    ) -> Result<Arc<crate::AdmittedLineLayout>, crate::TextAllocationError> {
+        if run.len != source.as_str().len() {
+            return Err(crate::TextAllocationError::UnsupportedTransform);
+        }
+        if let Some(cache) = cache.as_mut() {
+            for entry in cache.entries.iter_mut().flatten() {
+                if Arc::ptr_eq(entry.layout.source().admission(), source.admission())
+                    && entry.layout.source().platform_coverage() == source.platform_coverage()
+                    && entry.font_size == font_size && entry.run == run
+                    && entry.layout.source().as_str() == source.as_str()
+                {
+                    entry.age = 0;
+                    return Ok(Arc::clone(&entry.layout));
+                }
+            }
+        }
+        let layout = shape(source.clone(), font_size, run)?;
+        if !layout.source().same_allocation(&source)
+            || !Arc::ptr_eq(layout.source().admission(), source.admission())
+        {
+            return Err(crate::TextAllocationError::MismatchedSource);
+        }
+        let layout = Arc::new(layout);
+        if cache.is_none() {
+            *cache = Some(AdmittedFrameCache::new(layout.source().admission())?);
+        }
+        if let Some(slot) = cache.as_mut().and_then(|cache| cache.entries.iter_mut().find(|entry| entry.is_none())) {
+            *slot = Some(AdmittedCacheEntry { layout: Arc::clone(&layout), font_size, run, age: 0 });
+        }
+        Ok(layout)
+    }
+
+    fn finish_frame(&mut self) -> bool {
+        let mut occupied = false;
+        for entry in &mut self.entries {
+            if let Some(value) = entry {
+                value.age += 1;
+                if value.age >= 2 { *entry = None; }
+                else { occupied = true; }
+            }
+        }
+        occupied
+    }
 }
 
 #[derive(Default)]
@@ -696,11 +802,24 @@ struct FrameCache {
     used_wrapped_lines: Vec<Arc<CacheKey>>,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub(crate) struct LineLayoutIndex {
     font_generation: usize,
     lines_index: usize,
     wrapped_lines_index: usize,
+}
+
+impl LineLayoutIndex {
+    /// This index, taken from a range that started at `from`, as it falls in
+    /// a copy of that range starting at `to`.
+    pub(crate) fn shifted(&self, from: &Self, to: &Self) -> Self {
+        LineLayoutIndex {
+            font_generation: to.font_generation,
+            lines_index: self.lines_index - from.lines_index + to.lines_index,
+            wrapped_lines_index: self.wrapped_lines_index - from.wrapped_lines_index
+                + to.wrapped_lines_index,
+        }
+    }
 }
 
 impl LineLayoutCache {
@@ -715,7 +834,46 @@ impl LineLayoutCache {
             platform_text_system,
             font_generation,
             cached_font_generation: AtomicUsize::new(cached_font_generation),
+            admitted: Mutex::new(None),
+            lines_shaped: AtomicU64::new(0),
+            shape_nanos: AtomicU64::new(0),
+            shaping_timed: AtomicBool::new(false),
         }
+    }
+
+    /// Runs `shape`, a call into the platform to shape one line, counting it.
+    fn shape<R>(&self, shape: impl FnOnce() -> R) -> R {
+        self.lines_shaped.fetch_add(1, Ordering::Relaxed);
+        if !self.shaping_timed.load(Ordering::Relaxed) {
+            return shape();
+        }
+        let started_at = Instant::now();
+        let shaped = shape();
+        let nanos = u64::try_from(started_at.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        self.shape_nanos.fetch_add(nanos, Ordering::Relaxed);
+        shaped
+    }
+
+    /// The lines shaped since the last [`Self::reset_shaping_stats`], and the
+    /// time that took if it was being kept.
+    pub(crate) fn shaping_stats(&self) -> (u64, Duration) {
+        (
+            self.lines_shaped.load(Ordering::Relaxed),
+            Duration::from_nanos(self.shape_nanos.load(Ordering::Relaxed)),
+        )
+    }
+
+    /// Puts back counts [`Self::shaping_stats`] gave earlier.
+    pub(crate) fn restore_shaping_stats(&self, (lines, time): (u64, Duration)) {
+        self.lines_shaped.store(lines, Ordering::Relaxed);
+        self.shape_nanos
+            .store(time.as_nanos() as u64, Ordering::Relaxed);
+    }
+
+    pub(crate) fn reset_shaping_stats(&self, timed: bool) {
+        self.lines_shaped.store(0, Ordering::Relaxed);
+        self.shape_nanos.store(0, Ordering::Relaxed);
+        self.shaping_timed.store(timed, Ordering::Relaxed);
     }
 
     pub(super) fn layout_index(&self) -> LineLayoutIndex {
@@ -774,6 +932,12 @@ impl LineLayoutCache {
 
     pub(super) fn finish_frame(&self) {
         let _font_generation = self.clear_if_font_generation_changed();
+        {
+            let mut admitted = self.admitted.lock();
+            if admitted.as_mut().is_some_and(|cache| !cache.finish_frame()) {
+                *admitted = None;
+            }
+        }
         let LineLayoutCacheState {
             previous_frame,
             current_frame,
@@ -790,19 +954,14 @@ impl LineLayoutCache {
         current_frame.used_wrapped_lines.clear();
     }
 
-    #[cfg(test)]
-    pub(super) fn last_frame_wrapped_line_count(&self) -> usize {
-        self.state.borrow().previous_frame.used_wrapped_lines.len()
-    }
-
-    pub(super) fn layout_wrapped_line<Text>(
+    pub(crate) fn layout_wrapped_line<Text>(
         &self,
         text: Text,
         font_size: Pixels,
         runs: &[FontRun],
         wrap_width: Option<Pixels>,
         max_lines: Option<usize>,
-    ) -> Arc<WrappedLineLayout>
+    ) -> (Arc<WrappedLineLayout>, Arc<CacheKey>)
     where
         Text: AsRef<str>,
         SharedString: From<Text>,
@@ -818,8 +977,8 @@ impl LineLayoutCache {
         } as &dyn AsCacheKeyRef;
 
         let state = self.state.borrow();
-        if let Some(layout) = state.current_frame.wrapped_lines.get(key) {
-            return layout.clone();
+        if let Some((key, layout)) = state.current_frame.wrapped_lines.get_key_value(key) {
+            return (layout.clone(), key.clone());
         }
         drop(state);
 
@@ -830,8 +989,8 @@ impl LineLayoutCache {
                 .current_frame
                 .wrapped_lines
                 .insert(key.clone(), layout.clone());
-            state.current_frame.used_wrapped_lines.push(key);
-            layout
+            state.current_frame.used_wrapped_lines.push(key.clone());
+            (layout, key)
         } else {
             drop(state);
             let text = SharedString::from(text);
@@ -865,13 +1024,53 @@ impl LineLayoutCache {
                 .current_frame
                 .wrapped_lines
                 .insert(key.clone(), layout.clone());
-            state.current_frame.used_wrapped_lines.push(key);
+            state.current_frame.used_wrapped_lines.push(key.clone());
 
-            layout
+            (layout, key)
         }
     }
 
-    pub(super) fn layout_line<Text>(
+    /// Tells the cache these lines, shaped on an earlier frame and still held
+    /// by a text element that did not ask for them again, are in use on this
+    /// one, so that it keeps them for whichever element asks next: a line
+    /// nobody asks for is dropped a frame later, and a text element whose
+    /// text lands on another layout node would have it shaped again.
+    pub(crate) fn hold_wrapped_lines<'a>(
+        &self,
+        lines: impl IntoIterator<Item = (&'a Arc<CacheKey>, &'a Arc<WrappedLineLayout>, usize)>,
+    ) {
+        let font_generation = self.clear_if_font_generation_changed();
+        let mut state = self.state.borrow_mut();
+        let current_frame = &mut state.current_frame;
+        for (key, layout, shaped_in) in lines {
+            if shaped_in == font_generation && !current_frame.wrapped_lines.contains_key(key) {
+                current_frame
+                    .wrapped_lines
+                    .insert(key.clone(), layout.clone());
+                current_frame.used_wrapped_lines.push(key.clone());
+            }
+        }
+    }
+
+    pub(crate) fn layout_line_admitted(
+        &self, source: crate::AdmittedTextSource, font_size: Pixels, run: FontRun,
+    ) -> Result<Arc<crate::AdmittedLineLayout>, crate::TextAllocationError> {
+        if run.len != source.as_str().len() {
+            return Err(crate::TextAllocationError::UnsupportedTransform);
+        }
+        let mut cache = self.admitted.lock();
+        AdmittedFrameCache::layout(&mut cache, source, font_size, run, |source, font_size, run| {
+            self.shape(|| {
+                self.platform_text_system.layout_line_admitted(
+                    source,
+                    font_size,
+                    std::slice::from_ref(&run),
+                )
+            })
+        })
+    }
+
+    pub(crate) fn layout_line<Text>(
         &self,
         text: Text,
         font_size: Pixels,
@@ -909,9 +1108,8 @@ impl LineLayoutCache {
             layout
         } else {
             let text = SharedString::from(text);
-            let mut layout = self
-                .platform_text_system
-                .layout_line(&text, font_size, runs);
+            let mut layout =
+                self.shape(|| self.platform_text_system.layout_line(&text, font_size, runs));
 
             if let Some(force_width) = force_width {
                 apply_force_width_to_layout(&mut layout, force_width);
@@ -992,8 +1190,9 @@ trait AsCacheKeyRef {
     fn as_cache_key_ref(&self) -> CacheKeyRef<'_>;
 }
 
+/// What the cache finds a shaped line by.
 #[derive(Clone, Debug, Eq)]
-struct CacheKey {
+pub(crate) struct CacheKey {
     text: SharedString,
     font_size: Pixels,
     runs: SmallVec<[FontRun; 1]>,
@@ -1073,6 +1272,11 @@ impl AsCacheKeyRef for CacheKeyRef<'_> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn admitted_cache_retirement_preserves_frame_owner_charge() {
+        super::validate_admitted_cache_ownership();
+    }
+
     use super::*;
     use crate::{GlyphId, NoopTextSystem, TextRun, TextSystem, WindowTextSystem, font};
 
@@ -1409,11 +1613,11 @@ mod tests {
         }];
 
         let cold_cache = LineLayoutCache::new(Arc::new(NoopTextSystem::new()), Arc::default());
-        let cold = cold_cache.layout_wrapped_line("ab", px(0.), &runs, Some(px(0.)), None);
+        let (cold, _) = cold_cache.layout_wrapped_line("ab", px(0.), &runs, Some(px(0.)), None);
 
         let warm_cache = LineLayoutCache::new(Arc::new(NoopTextSystem::new()), Arc::default());
         warm_cache.layout_wrapped_line("ab", px(0.), &runs, Some(-px(0.)), None);
-        let warm = warm_cache.layout_wrapped_line("ab", px(0.), &runs, Some(px(0.)), None);
+        let (warm, _) = warm_cache.layout_wrapped_line("ab", px(0.), &runs, Some(px(0.)), None);
 
         assert_eq!(warm.wrap_boundaries, cold.wrap_boundaries);
     }
@@ -1427,10 +1631,133 @@ mod tests {
         }];
         let cache = LineLayoutCache::new(Arc::new(NoopTextSystem::new()), Arc::default());
 
-        let unclamped = cache.layout_wrapped_line(text, px(14.), &runs, Some(px(50.)), None);
+        let (unclamped, _) = cache.layout_wrapped_line(text, px(14.), &runs, Some(px(50.)), None);
         assert!(unclamped.wrap_boundaries.len() > 1);
 
-        let clamped = cache.layout_wrapped_line(text, px(14.), &runs, Some(px(50.)), Some(1));
+        let (clamped, _) = cache.layout_wrapped_line(text, px(14.), &runs, Some(px(50.)), Some(1));
         assert!(clamped.wrap_boundaries.is_empty());
     }
 }
+
+#[cfg(any(test, feature = "text-allocation-validation"))]
+pub(crate) fn validate_admitted_cache_ownership() {
+        use crate::{AdmittedLineLayout, AdmittedTextSource, TextAllocationReservation};
+        use crate::text_allocation::tests::Counter;
+        use std::sync::atomic::Ordering;
+        let admission = Arc::new(Counter::default());
+        let source = AdmittedTextSource::new(&"x".repeat(4096), admission.clone()).expect("source");
+        let raw = LineLayout { len: 4096, ..LineLayout::default() };
+        let allocation = TextAllocationReservation::for_line(&source,
+            AdmittedLineLayout::allocation_bytes(&raw).expect("layout size")).expect("layout admission");
+        let layout = Arc::new(AdmittedLineLayout::from_native(source, raw, allocation).expect("layout"));
+        let mut cache = AdmittedFrameCache::new(layout.source().admission()).expect("cache admission");
+        cache.entries[0] = Some(AdmittedCacheEntry {
+            layout: Arc::clone(&layout), font_size: px(12.), run: FontRun { len: 4096, font_id: FontId(0) }, age: 0,
+        });
+        let charged = admission.0.load(Ordering::Relaxed);
+        let frame_alias = Arc::clone(&layout);
+        assert_eq!(admission.0.load(Ordering::Relaxed), charged);
+        drop(layout);
+        assert!(cache.finish_frame());
+        assert_eq!(admission.0.load(Ordering::Relaxed), charged);
+        assert!(!cache.finish_frame());
+        drop(cache);
+        assert!(admission.0.load(Ordering::Relaxed) > 0);
+        assert_eq!(frame_alias.len(), 4096);
+        assert!(matches!(frame_alias.try_split_at(1), Err(crate::TextAllocationError::UnsupportedTransform)));
+        drop(frame_alias);
+        assert_eq!(admission.0.load(Ordering::Relaxed), 0);
+        let mut cache = None;
+        let shaped = std::cell::Cell::new(0usize);
+        let shape = |source: crate::AdmittedTextSource, _: Pixels, _: FontRun| {
+            shaped.set(shaped.get() + 1);
+            let raw = LineLayout { len: source.as_str().len(), ..Default::default() };
+            let reservation = TextAllocationReservation::for_line(&source,
+                AdmittedLineLayout::allocation_bytes(&raw)?)?;
+            AdmittedLineLayout::from_native(source, raw, reservation)
+        };
+        let source = AdmittedTextSource::new("cached", admission.clone()).expect("source");
+        let run = FontRun { len: 6, font_id: FontId(0) };
+        let first = AdmittedFrameCache::layout(&mut cache, source.clone(), px(12.), run, &shape).expect("first");
+        let second = AdmittedFrameCache::layout(&mut cache, source, px(12.), run, &shape).expect("hit");
+        assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!(shaped.get(), 1);
+        let tracked_source = AdmittedTextSource::new_tracked_platform("cached", admission.clone()).expect("tracked source");
+        let tracked = AdmittedFrameCache::layout(&mut cache, tracked_source, px(12.), run, &shape).expect("tracked layout");
+        assert!(!Arc::ptr_eq(&first, &tracked));
+        assert_eq!(tracked.source().platform_coverage(), crate::TextPlatformCoverage::ObservedUnbounded);
+        assert_eq!(first.source().platform_coverage(), crate::TextPlatformCoverage::StrictAdmission);
+        assert_eq!(shaped.get(), 2);
+        drop(tracked);
+        let another_policy = Arc::new(Counter::default());
+        let source = AdmittedTextSource::new("cached", another_policy.clone()).expect("other policy source");
+        let other = AdmittedFrameCache::layout(&mut cache, source, px(12.), run, &shape).expect("separate policy");
+        assert!(!Arc::ptr_eq(&first, &other));
+        assert_eq!(shaped.get(), 3);
+        let geometry = first.clone();
+        let measure_callback = { let first = first.clone(); move || first.len() };
+        drop(first);
+        drop(second);
+        drop(other);
+        drop(cache);
+        assert_eq!(another_policy.0.load(Ordering::Relaxed), 0);
+        assert!(admission.0.load(Ordering::Relaxed) > 0);
+        drop(geometry);
+        assert_eq!(measure_callback(), 6);
+        assert!(admission.0.load(Ordering::Relaxed) > 0);
+        drop(measure_callback);
+        assert_eq!(admission.0.load(Ordering::Relaxed), 0);
+
+        let mut cache = None;
+        for index in 0..128 {
+            let text = format!("entry-{index}");
+            let source = AdmittedTextSource::new(&text, admission.clone()).expect("cache source");
+            let run = FontRun { len: text.len(), font_id: FontId(0) };
+            drop(AdmittedFrameCache::layout(&mut cache, source, px(12.), run, &shape).expect("cache fill"));
+        }
+        assert_eq!(cache.as_ref().expect("full cache").entries.iter().flatten().count(), 128);
+        let baseline = admission.0.load(Ordering::Relaxed);
+        let source = AdmittedTextSource::new("overflow", admission.clone()).expect("overflow source");
+        let run = FontRun { len: 8, font_id: FontId(0) };
+        let first = AdmittedFrameCache::layout(&mut cache, source.clone(), px(12.), run, &shape).expect("uncached first");
+        let second = AdmittedFrameCache::layout(&mut cache, source, px(12.), run, &shape).expect("uncached second");
+        assert!(!Arc::ptr_eq(&first, &second));
+        assert!(admission.0.load(Ordering::Relaxed) > baseline);
+        assert_eq!(cache.as_ref().expect("still full").entries.iter().flatten().count(), 128);
+        drop(first);
+        drop(second);
+        assert_eq!(admission.0.load(Ordering::Relaxed), baseline);
+        drop(cache);
+        assert_eq!(admission.0.load(Ordering::Relaxed), 0);
+
+        let mut cache = None;
+        let source = AdmittedTextSource::new("line-a", admission.clone()).expect("line a");
+        let run = FontRun { len: 6, font_id: FontId(0) };
+        let first = AdmittedFrameCache::layout(&mut cache, source, px(12.), run, &shape).expect("line a layout");
+        let first_weak = Arc::downgrade(&first);
+        let source = AdmittedTextSource::new("line-b", admission.clone()).expect("line b");
+        let second = AdmittedFrameCache::layout(&mut cache, source, px(12.), run, &shape).expect("line b layout");
+        drop(first);
+        assert!(cache.as_mut().expect("cache").finish_frame());
+        drop(AdmittedFrameCache::layout(&mut cache, second.source().clone(), px(12.), run, &shape).expect("line b hit"));
+        assert!(cache.as_mut().expect("cache").finish_frame());
+        assert!(first_weak.upgrade().is_none());
+        assert_eq!(cache.as_ref().expect("one retained line").entries.iter().flatten().count(), 1);
+        drop(cache);
+        assert_eq!(second.len(), 6);
+        assert!(admission.0.load(Ordering::Relaxed) > 0);
+        drop(second);
+        drop(first_weak);
+        assert_eq!(admission.0.load(Ordering::Relaxed), 0);
+
+        let mut cache = None;
+        let source = AdmittedTextSource::new("wanted", admission.clone()).expect("requested source");
+        let mismatch = AdmittedFrameCache::layout(&mut cache, source, px(12.), run, |_, size, run| {
+            let wrong = AdmittedTextSource::new("wrong!", admission.clone())?;
+            shape(wrong, size, run)
+        });
+        assert!(matches!(mismatch, Err(crate::TextAllocationError::MismatchedSource)));
+        assert!(cache.is_none());
+        assert_eq!(admission.0.load(Ordering::Relaxed), 0);
+
+    }

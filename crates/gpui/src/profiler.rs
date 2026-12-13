@@ -20,6 +20,8 @@ use std::{
     thread::ThreadId,
     time::Duration,
 };
+#[cfg(feature = "profiler")]
+use std::sync::atomic::AtomicU8;
 
 mod actions;
 #[cfg(feature = "profiler")]
@@ -856,6 +858,507 @@ pub struct FrameTiming {
     pub signal_at: Option<Instant>,
     /// How long each phase of the draw took.
     pub phases: DrawPhases,
+    /// Where the draw's time went, and what it cost the thread.
+    pub breakdown: DrawBreakdown,
+}
+
+/// Where one window draw's time went.
+///
+/// The phases interleave inside a draw, so each is charged wherever it runs
+/// rather than as one top-level span:
+///
+/// - `request_layout` is building the root element tree, including every
+///   uncached view's `render`.
+/// - `layout` is every taffy layout pass, with its measure closures (text
+///   shaping), wherever it ran.
+/// - `prepaint` is prepaint without taffy. A cached view that missed its
+///   cache, and a list's items, are rendered during prepaint, so their
+///   `render` counts here. It also covers the inspector, deferred draws,
+///   the prompt, drag or tooltip, and the hit test.
+/// - `paint` covers painting the tree, deferred draws, overlays and the
+///   inspector hitbox.
+/// - `finish` is from the end of paint to the focus listeners: building and
+///   sending the accessibility update, the debug overlay, installing the
+///   input handler, clearing the layout tree, freeing the previous frame's
+///   text layouts, finishing the scene and clearing the old frame.
+/// - `focus` is the focus-lost and focus-change listeners, which run app
+///   callbacks.
+/// - `other` is the remainder: setup before the tree is built, and the
+///   bookkeeping after the focus listeners. The seven parts add up to the
+///   draw's duration.
+///
+/// When the platform draws another window synchronously inside a draw, the
+/// inner draw is charged, whole, to the outer draw's current phase, and its
+/// cost to the thread to the outer draw's resource counters.
+///
+/// Durations are stored as whole microseconds to keep journal slots small.
+#[cfg(feature = "profiler")]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct DrawBreakdown {
+    pub(crate) request_layout_us: u32,
+    pub(crate) layout_us: u32,
+    pub(crate) prepaint_us: u32,
+    pub(crate) paint_us: u32,
+    pub(crate) finish_us: u32,
+    pub(crate) focus_us: u32,
+    pub(crate) other_us: u32,
+    pub(crate) layout_passes: u16,
+    pub(crate) views_rendered: u16,
+    pub(crate) views_reused: u16,
+    pub(crate) flags: u8,
+}
+
+#[cfg(feature = "profiler")]
+impl DrawBreakdown {
+    pub(crate) const DETAIL_RECORDED: u8 = 1 << 0;
+    pub(crate) const PHASES_MEASURED: u8 = 1 << 1;
+
+    /// Whether the phases and counts were measured. A breakdown built by
+    /// hand (benchmarks, or a frame timing from outside a window draw) is
+    /// all zeros, which is not the same as a draw that spent no time.
+    pub fn phases_measured(&self) -> bool {
+        self.flags & Self::PHASES_MEASURED != 0
+    }
+
+    /// Building the root element tree.
+    pub fn request_layout(&self) -> Duration {
+        Duration::from_micros(self.request_layout_us as u64)
+    }
+
+    /// Every taffy layout pass and its measure closures.
+    pub fn layout(&self) -> Duration {
+        Duration::from_micros(self.layout_us as u64)
+    }
+
+    /// Prepaint, excluding the layout passes that ran inside it.
+    pub fn prepaint(&self) -> Duration {
+        Duration::from_micros(self.prepaint_us as u64)
+    }
+
+    /// Painting the tree and its overlays.
+    pub fn paint(&self) -> Duration {
+        Duration::from_micros(self.paint_us as u64)
+    }
+
+    /// Finishing the frame, from the end of paint to the focus listeners.
+    pub fn finish(&self) -> Duration {
+        Duration::from_micros(self.finish_us as u64)
+    }
+
+    /// The focus listeners.
+    pub fn focus(&self) -> Duration {
+        Duration::from_micros(self.focus_us as u64)
+    }
+
+    /// The rest of the draw: setup, and the bookkeeping after the focus
+    /// listeners.
+    pub fn other(&self) -> Duration {
+        Duration::from_micros(self.other_us as u64)
+    }
+
+    /// How many taffy layout passes ran.
+    pub fn layout_passes(&self) -> u16 {
+        self.layout_passes
+    }
+
+    /// How many entity views called `render`.
+    pub fn views_rendered(&self) -> u16 {
+        self.views_rendered
+    }
+
+    /// How many cached views replayed last frame's prepaint instead of
+    /// rendering.
+    pub fn views_reused(&self) -> u16 {
+        self.views_reused
+    }
+
+    pub(crate) fn phases_us(&self) -> u64 {
+        self.request_layout_us as u64
+            + self.layout_us as u64
+            + self.prepaint_us as u64
+            + self.paint_us as u64
+            + self.finish_us as u64
+            + self.focus_us as u64
+    }
+
+    /// Whether the draw reached [`draw_detail_threshold`] and recorded what
+    /// it cost the thread or its slowest views; fetch them with
+    /// [`slow_draw_detail`].
+    pub fn detail_recorded(&self) -> bool {
+        self.flags & Self::DETAIL_RECORDED != 0
+    }
+}
+
+/// What a draw cost the drawing thread, as the difference between two
+/// platform samples (see [`crate::PlatformDispatcher::sample_draw_resources`]).
+///
+/// Every counter is optional: a platform, or a sampling policy, that did not
+/// measure it reports `None`, never zero.
+#[cfg(feature = "profiler")]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct DrawResources {
+    user_us: u32,
+    system_us: u32,
+    faults: u32,
+    major_faults: u32,
+    decompressions: u32,
+    flags: u8,
+}
+
+#[cfg(feature = "profiler")]
+impl DrawResources {
+    const CPU_MEASURED: u8 = 1 << 0;
+    const FAULTS_MEASURED: u8 = 1 << 1;
+    const MAJOR_FAULTS_MEASURED: u8 = 1 << 2;
+    const DECOMPRESSIONS_MEASURED: u8 = 1 << 3;
+    const FAULTS_PROCESS_WIDE: u8 = 1 << 4;
+
+    /// The change between two samples taken on the same thread. Counters
+    /// only one of the samples carries are not measured; deltas saturate.
+    pub(crate) fn between(start: &crate::ResourceSample, end: &crate::ResourceSample) -> Self {
+        fn micros(duration: Duration) -> u32 {
+            duration.as_micros().min(u32::MAX as u128) as u32
+        }
+        fn count(start: Option<u64>, end: Option<u64>) -> Option<u32> {
+            Some(end?.saturating_sub(start?).min(u32::MAX as u64) as u32)
+        }
+
+        let mut resources = Self {
+            user_us: micros(end.user.saturating_sub(start.user)),
+            system_us: micros(end.system.saturating_sub(start.system)),
+            flags: Self::CPU_MEASURED,
+            ..Self::default()
+        };
+        if let Some(faults) = count(start.faults, end.faults) {
+            resources.faults = faults;
+            resources.flags |= Self::FAULTS_MEASURED;
+        }
+        if let Some(major_faults) = count(start.major_faults, end.major_faults) {
+            resources.major_faults = major_faults;
+            resources.flags |= Self::MAJOR_FAULTS_MEASURED;
+        }
+        if let Some(decompressions) = count(start.decompressions, end.decompressions) {
+            resources.decompressions = decompressions;
+            resources.flags |= Self::DECOMPRESSIONS_MEASURED;
+        }
+        if resources.flags & (Self::FAULTS_MEASURED | Self::MAJOR_FAULTS_MEASURED) != 0
+            && (start.fault_scope == crate::FaultScope::Process
+                || end.fault_scope == crate::FaultScope::Process)
+        {
+            resources.flags |= Self::FAULTS_PROCESS_WIDE;
+        }
+        resources
+    }
+
+    fn measured(&self, flag: u8) -> bool {
+        self.flags & flag != 0
+    }
+
+    /// CPU time the thread spent in user mode during the draw.
+    pub fn user_cpu(&self) -> Option<Duration> {
+        self.measured(Self::CPU_MEASURED)
+            .then(|| Duration::from_micros(self.user_us as u64))
+    }
+
+    /// CPU time the thread spent in the kernel during the draw. On macOS
+    /// this includes decompressing compressed memory the thread faulted on.
+    pub fn system_cpu(&self) -> Option<Duration> {
+        self.measured(Self::CPU_MEASURED)
+            .then(|| Duration::from_micros(self.system_us as u64))
+    }
+
+    /// Page faults during the draw. See [`Self::faults_process_wide`] for
+    /// whose.
+    pub fn faults(&self) -> Option<u32> {
+        self.measured(Self::FAULTS_MEASURED).then_some(self.faults)
+    }
+
+    /// Faults that had to read from disk (macOS: page-ins; Linux: major
+    /// faults).
+    pub fn major_faults(&self) -> Option<u32> {
+        self.measured(Self::MAJOR_FAULTS_MEASURED)
+            .then_some(self.major_faults)
+    }
+
+    /// Pages decompressed from the compressor during the draw (macOS only;
+    /// process-wide).
+    pub fn decompressions(&self) -> Option<u32> {
+        self.measured(Self::DECOMPRESSIONS_MEASURED)
+            .then_some(self.decompressions)
+    }
+
+    /// Whether the fault counters are the whole process's, so background
+    /// threads' faults during the draw are included (macOS), rather than
+    /// the drawing thread's alone (Linux).
+    pub fn faults_process_wide(&self) -> bool {
+        self.measured(Self::FAULTS_PROCESS_WIDE)
+    }
+}
+
+/// When a window draw reads the thread's resource counters (see
+/// [`DrawResources`] and [`set_draw_resource_sampling`]).
+#[cfg(feature = "profiler")]
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum DrawResourceSampling {
+    /// Never.
+    Off,
+    /// The thread's CPU time only, which costs well under a microsecond a
+    /// draw on macOS.
+    ThreadCpu,
+    /// The thread's CPU time, plus the process-wide fault counters when the
+    /// window's last draw ended at least [`DRAW_QUIET_GAP`] ago or was
+    /// slow. Those are the draws most likely to stall on memory that was
+    /// compressed or paged out while the app sat idle, and it keeps the
+    /// costlier reads off the draws of a steady animation.
+    AfterQuiet,
+    /// The thread's CPU time and the process-wide fault counters on every
+    /// draw. About 2 µs a draw on macOS in a small process, more with many
+    /// threads; for investigations.
+    Always,
+}
+
+#[cfg(feature = "profiler")]
+static DRAW_RESOURCE_SAMPLING: AtomicU8 = AtomicU8::new(DrawResourceSampling::AfterQuiet as u8);
+
+/// Sets when window draws read resource counters. Every draw reads its
+/// start sample under this policy; only draws that take at least
+/// [`draw_detail_threshold`] read an end sample and record the difference.
+#[cfg(feature = "profiler")]
+pub fn set_draw_resource_sampling(sampling: DrawResourceSampling) {
+    DRAW_RESOURCE_SAMPLING.store(sampling as u8, Ordering::Relaxed);
+}
+
+/// The policy [`set_draw_resource_sampling`] set; `AfterQuiet` by default.
+#[cfg(feature = "profiler")]
+pub fn draw_resource_sampling() -> DrawResourceSampling {
+    match DRAW_RESOURCE_SAMPLING.load(Ordering::Relaxed) {
+        0 => DrawResourceSampling::Off,
+        1 => DrawResourceSampling::ThreadCpu,
+        3 => DrawResourceSampling::Always,
+        _ => DrawResourceSampling::AfterQuiet,
+    }
+}
+
+/// How long a window must have gone without drawing for
+/// [`DrawResourceSampling::AfterQuiet`] to read the process-wide counters.
+#[cfg(feature = "profiler")]
+pub const DRAW_QUIET_GAP: Duration = Duration::from_millis(250);
+
+#[cfg(feature = "profiler")]
+static DRAW_DETAIL_THRESHOLD_MICROS: AtomicU64 = AtomicU64::new(8_000);
+
+/// Sets how long a draw must take for its detail (its resource counters,
+/// and its slowest views when those are timed) to be recorded. 8 ms by
+/// default.
+#[cfg(feature = "profiler")]
+pub fn set_draw_detail_threshold(threshold: Duration) {
+    DRAW_DETAIL_THRESHOLD_MICROS.store(
+        threshold.as_micros().min(u64::MAX as u128) as u64,
+        Ordering::Relaxed,
+    );
+}
+
+/// The threshold [`set_draw_detail_threshold`] set.
+#[cfg(feature = "profiler")]
+pub fn draw_detail_threshold() -> Duration {
+    Duration::from_micros(DRAW_DETAIL_THRESHOLD_MICROS.load(Ordering::Relaxed))
+}
+
+/// When a window draw times its views' `render`, prepaint and paint, to
+/// name the slowest in a slow draw (see [`set_view_timing`]).
+#[cfg(feature = "profiler")]
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum ViewTimingMode {
+    /// Never.
+    Off,
+    /// A draw is timed from its start when the window's previous draw
+    /// reached [`draw_detail_threshold`], which catches a view that is slow
+    /// on every draw. Any other draw starts being timed part way, at the
+    /// start of prepaint, the end of a layout pass or the start of paint,
+    /// once it has run for half the threshold.
+    OnSlowDraws,
+    /// Every draw, from its start; for investigations and stress runs.
+    Always,
+}
+
+#[cfg(feature = "profiler")]
+static VIEW_TIMING: AtomicU8 = AtomicU8::new(ViewTimingMode::OnSlowDraws as u8);
+
+/// Sets when window draws time their views. A draw that is timed costs two
+/// `Instant::now()` calls per view per phase; a draw that is not costs a
+/// branch per view. Only draws that reach [`draw_detail_threshold`] record
+/// their slowest views, into a buffer [`slow_draw_detail`] reads.
+#[cfg(feature = "profiler")]
+pub fn set_view_timing(timing: ViewTimingMode) {
+    VIEW_TIMING.store(timing as u8, Ordering::Relaxed);
+}
+
+/// The policy [`set_view_timing`] set; `OnSlowDraws` by default.
+#[cfg(feature = "profiler")]
+pub fn view_timing() -> ViewTimingMode {
+    match VIEW_TIMING.load(Ordering::Relaxed) {
+        0 => ViewTimingMode::Off,
+        2 => ViewTimingMode::Always,
+        _ => ViewTimingMode::OnSlowDraws,
+    }
+}
+
+/// How many of a slow draw's views [`SlowDrawDetail`] keeps.
+#[cfg(feature = "profiler")]
+pub const SLOW_DRAW_VIEW_COUNT: usize = 5;
+
+/// The least time of its own a view must have spent in a slow draw to be
+/// recorded in [`SlowDrawDetail`].
+#[cfg(feature = "profiler")]
+pub const SLOW_DRAW_VIEW_MIN: Duration = Duration::from_millis(1);
+
+/// One view's share of a slow draw.
+#[cfg(feature = "profiler")]
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub struct ViewRenderTime {
+    /// The view's type, as `std::any::type_name` spells it, whichever of
+    /// its phases was timed: a cached view that replayed its previous
+    /// frame, or a view that rendered before timing started, is named
+    /// too. Only time charged solely through a deferred draw is
+    /// `"<unnamed view>"`.
+    pub type_name: &'static str,
+    /// Time spent in the view's `render`, prepaint and paint, excluding the
+    /// time of the views nested inside it. Work a view does for elements
+    /// it owns, such as a list's items, counts as its own.
+    pub self_time: Duration,
+    /// How many times the view rendered in the draw.
+    pub renders: u16,
+}
+
+/// What one slow draw recorded beside the journal: what it cost the
+/// drawing thread, and its slowest views by their own time.
+#[cfg(feature = "profiler")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SlowDrawDetail {
+    /// The window that was drawn.
+    pub window_id: WindowId,
+    /// When the draw started, which with `window_id` identifies it.
+    pub draw_start: Instant,
+    /// How long the draw took.
+    pub duration: Duration,
+    /// What the draw cost the thread, where the platform and the sampling
+    /// policy measured it.
+    pub resources: DrawResources,
+    /// For a draw whose views were timed, where in it the timing started.
+    /// Anything rendered earlier is not attributed.
+    pub views_timed_from: Option<ViewTimingStart>,
+    /// Up to [`SLOW_DRAW_VIEW_COUNT`] views that spent at least
+    /// [`SLOW_DRAW_VIEW_MIN`] of their own, longest first.
+    pub views: heapless::Vec<ViewRenderTime, SLOW_DRAW_VIEW_COUNT>,
+}
+
+// Kept beside the journal rather than in it, so journal slots stay small.
+// Only draws at the detail threshold record here, but a stretch of them can
+// run at the display's rate while hang detection drains once a second, so
+// the buffer covers about two seconds of 120 Hz slow draws and, once full,
+// replaces the fastest recent draw rather than the oldest (see
+// `push_slow_draw_detail`). About 70 KB.
+#[cfg(feature = "profiler")]
+const SLOW_DRAW_DETAIL_CAPACITY: usize = 256;
+
+/// How long a slow draw's detail is kept before any newer slow draw may
+/// replace it, which gives hang detection several drains to read it.
+#[cfg(feature = "profiler")]
+const SLOW_DRAW_DETAIL_RETENTION: Duration = Duration::from_secs(5);
+
+#[cfg(feature = "profiler")]
+type SlowDrawDetailBuffer = heapless::Vec<SlowDrawDetail, SLOW_DRAW_DETAIL_CAPACITY>;
+
+#[cfg(feature = "profiler")]
+static SLOW_DRAW_DETAILS: spin::Mutex<SlowDrawDetailBuffer> =
+    spin::Mutex::new(heapless::Vec::new());
+
+/// Records a slow draw's detail, returning whether it was kept.
+#[cfg(feature = "profiler")]
+pub(crate) fn record_slow_draw_detail(detail: SlowDrawDetail) -> bool {
+    push_slow_draw_detail(&mut SLOW_DRAW_DETAILS.lock(), detail)
+}
+
+/// Adds `detail` to `buffer`. A full buffer replaces its oldest entry once
+/// that is past [`SLOW_DRAW_DETAIL_RETENTION`]; while every entry is
+/// younger, it replaces the fastest draw, or drops `detail` if that is the
+/// fastest. A hang's draws are the slowest around it, so a stretch of
+/// merely slow draws cannot evict them before they are read.
+#[cfg(feature = "profiler")]
+fn push_slow_draw_detail(buffer: &mut SlowDrawDetailBuffer, detail: SlowDrawDetail) -> bool {
+    let detail = match buffer.push(detail) {
+        Ok(()) => return true,
+        Err(detail) => detail,
+    };
+    let Some(oldest) = buffer.iter_mut().min_by_key(|entry| entry.draw_start) else {
+        return false;
+    };
+    let oldest_age = detail
+        .draw_start
+        .saturating_duration_since(oldest.draw_start);
+    if oldest_age >= SLOW_DRAW_DETAIL_RETENTION {
+        *oldest = detail;
+        return true;
+    }
+    match buffer.iter_mut().min_by_key(|entry| entry.duration) {
+        Some(fastest) if fastest.duration < detail.duration => {
+            *fastest = detail;
+            true
+        }
+        _ => false,
+    }
+}
+
+#[cfg(feature = "profiler")]
+fn find_slow_draw_detail(
+    buffer: &SlowDrawDetailBuffer,
+    window_id: WindowId,
+    draw_start: Instant,
+) -> Option<SlowDrawDetail> {
+    buffer
+        .iter()
+        .find(|detail| detail.window_id == window_id && detail.draw_start == draw_start)
+        .cloned()
+}
+
+/// The detail of the draw of `window_id` that started at `draw_start`, if
+/// that draw recorded it (see [`DrawBreakdown::detail_recorded`]) and it has
+/// not been replaced since (see `SLOW_DRAW_DETAIL_RETENTION`).
+#[cfg(feature = "profiler")]
+pub fn slow_draw_detail(window_id: WindowId, draw_start: Instant) -> Option<SlowDrawDetail> {
+    find_slow_draw_detail(&SLOW_DRAW_DETAILS.lock(), window_id, draw_start)
+}
+
+/// Where in a slow draw its views started being timed (see
+/// [`SlowDrawDetail::views_timed_from`]).
+#[cfg(feature = "profiler")]
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum ViewTimingStart {
+    /// From the start of the draw: every view is attributed.
+    Start,
+    /// From the start of prepaint: views rendered while building the root
+    /// tree are not attributed.
+    Prepaint,
+    /// From the end of a layout pass part way through prepaint, typically
+    /// a list item's or a cache-missed view's: what ran before it,
+    /// including the render that made the draw slow, is not attributed.
+    /// The views being drawn at that moment are charged from then on.
+    Layout,
+    /// From the start of paint: only paint is attributed.
+    Paint,
+}
+
+#[cfg(feature = "profiler")]
+impl ViewTimingStart {
+    /// A stable lowercase name for logs and telemetry.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Start => "start",
+            Self::Prepaint => "prepaint",
+            Self::Layout => "layout",
+            Self::Paint => "paint",
+        }
+    }
 }
 
 /// How long each phase of a window draw took.
@@ -1008,6 +1511,9 @@ pub struct PresentTiming {
     /// both belong to an active animation. Animation frames are newly drawn
     /// frames and presents that only advance GPU scene animations.
     pub animation_interval: Option<Duration>,
+    /// What the platform reported for the submission: whether the frame
+    /// landed, and where its time went when the platform measures that.
+    pub report: crate::PresentReport,
 }
 
 #[cfg(feature = "profiler")]
@@ -1040,6 +1546,9 @@ pub struct FrameDurationSnapshot {
     /// Histogram of intervals between consecutively presented frames while the
     /// window was animating, in nanoseconds.
     pub present_interval_histogram: Histogram<u64>,
+    /// Presents the platform deferred because it had no surface to render
+    /// into; each one's frame was presented again later.
+    pub deferred_presents: u64,
     /// The same frames, split by the refresh interval of the window's display
     /// when they were drawn.
     pub by_refresh_interval: Vec<RefreshIntervalFrames>,
@@ -1267,6 +1776,18 @@ pub struct WindowProfiler {
     /// For each view phase in progress, the time spent in views nested
     /// inside it so far.
     nested_view_time: SmallVec<[Duration; 16]>,
+    deferred_presents: u64,
+    #[cfg(test)]
+    last_draw: Option<FrameTiming>,
+}
+
+/// Every per-window histogram keeps two significant digits. Three made each
+/// one 160-480 KiB once it held frame-scale nanosecond values, several per
+/// window, landing on the UI thread's large pages; two keep each under 40 KiB
+/// while bounding any reported quantile's error at under 1%.
+#[cfg(feature = "profiler")]
+fn new_window_histogram(name: &str) -> anyhow::Result<Histogram<u64>> {
+    Histogram::new(2).map_err(|error| anyhow::anyhow!("Failed to create {name} histogram: {error}"))
 }
 
 #[cfg(feature = "profiler")]
@@ -1285,32 +1806,25 @@ impl WindowProfiler {
             clock,
             active_activities: SmallVec::new(),
             active_actions: SmallVec::new(),
-            dirty_to_present_histogram: Histogram::new(3).map_err(|error| {
-                anyhow::anyhow!("Failed to create dirty-to-present histogram: {error}")
-            })?,
-            draw_duration_histogram: Histogram::new(3).map_err(|error| {
-                anyhow::anyhow!("Failed to create draw duration histogram: {error}")
-            })?,
-            present_interval_histogram: Histogram::new(3).map_err(|error| {
-                anyhow::anyhow!("Failed to create present interval histogram: {error}")
-            })?,
+            dirty_to_present_histogram: new_window_histogram("dirty-to-present")?,
+            draw_duration_histogram: new_window_histogram("draw duration")?,
+            present_interval_histogram: new_window_histogram("present interval")?,
             first_input_at: None,
             pending_input_count: 0,
-            input_latency_histogram: Histogram::new(3).map_err(|error| {
-                anyhow::anyhow!("Failed to create input latency histogram: {error}")
-            })?,
-            events_per_frame_histogram: Histogram::new(3).map_err(|error| {
-                anyhow::anyhow!("Failed to create events per frame histogram: {error}")
-            })?,
+            input_latency_histogram: new_window_histogram("input latency")?,
+            events_per_frame_histogram: new_window_histogram("events per frame")?,
             mid_draw_events_dropped: 0,
             last_present_at: None,
             animating_at_last_present: false,
             throttled_since_present: false,
             pending_frame: None,
+            deferred_presents: 0,
+            #[cfg(test)]
+            last_draw: None,
             refresh_interval: None,
             frame_signal_at: None,
             by_refresh_interval: Vec::new(),
-            empty_histogram: Histogram::new(3)
+            empty_histogram: Histogram::new(2)
                 .map_err(|error| anyhow::anyhow!("Failed to create frame histogram: {error}"))?,
             draw_phases: DrawPhases::default(),
             nested_view_time: SmallVec::new(),
@@ -1420,12 +1934,13 @@ impl WindowProfiler {
     }
 
     /// Records the beginning of a window draw.
-    pub fn begin_draw(&mut self) {
+    pub fn begin_draw(&mut self) -> Instant {
         journal::begin_foreground_turn();
         let started_at = self.now();
         journal::record_frame_pending(self.window_id, started_at);
         self.active_activities
             .push(WindowActivity::Draw { started_at });
+        started_at
     }
 
     /// Records the phases of the window draw in progress.
@@ -1462,7 +1977,16 @@ impl WindowProfiler {
     }
 
     /// Records the end of a window draw and returns the draw duration.
-    pub fn end_draw(&mut self, dirty_at: Option<Instant>, invalidations: u64) -> Duration {
+    ///
+    /// `breakdown` carries the draw's phases as measured from the start
+    /// [`Self::begin_draw`] returned; its `other` part is set here, to the
+    /// rest of the draw, so the parts add up to the draw's duration.
+    pub fn end_draw(
+        &mut self,
+        dirty_at: Option<Instant>,
+        invalidations: u64,
+        mut breakdown: DrawBreakdown,
+    ) -> Duration {
         let Some(WindowActivity::Draw {
             started_at: draw_start,
         }) = self.active_activities.pop()
@@ -1472,7 +1996,11 @@ impl WindowProfiler {
             return Duration::ZERO;
         };
 
-        let draw_end = self.now();
+        let draw_end = Instant::now();
+        let draw_us = draw_end.duration_since(draw_start).as_micros();
+        breakdown.other_us = draw_us
+            .saturating_sub(breakdown.phases_us() as u128)
+            .min(u32::MAX as u128) as u32;
         // Taken even when the draw isn't recorded, so a later draw can't claim it.
         let signal_at = self.frame_signal_at.take();
         let dirty_at = dirty_at.filter(|at| journal::frame_sample_is_valid(self.window_id, *at));
@@ -1482,10 +2010,15 @@ impl WindowProfiler {
             invalidations,
             draw_start,
             draw_end,
+            breakdown,
             refresh_interval: self.refresh_interval,
             signal_at,
             phases: std::mem::take(&mut self.draw_phases),
         };
+        #[cfg(test)]
+        {
+            self.last_draw = Some(frame_timing);
+        }
         let draw_duration = frame_timing.draw_duration();
         if !journal::power_interrupted_since(draw_start) {
             self.record_draw_timing(frame_timing);
@@ -1507,14 +2040,22 @@ impl WindowProfiler {
         window_active: bool,
         next_frame_scheduled: bool,
         scene_animating: bool,
+        report: crate::PresentReport,
     ) {
-        self.record_present_at(
+        self.record_present_report_at(
             present_start,
             present_end,
             window_active,
             next_frame_scheduled,
             scene_animating,
+            report,
         );
+    }
+
+    /// The most recent draw [`Self::end_draw`] recorded.
+    #[cfg(test)]
+    pub(crate) fn last_draw(&self) -> Option<FrameTiming> {
+        self.last_draw
     }
 
     /// Returns a snapshot of the current input-latency histograms.
@@ -1533,7 +2074,36 @@ impl WindowProfiler {
             draw_duration_histogram: self.draw_duration_histogram.clone(),
             present_interval_histogram: self.present_interval_histogram.clone(),
             by_refresh_interval: self.by_refresh_interval.clone(),
+            deferred_presents: self.deferred_presents,
         }
+    }
+
+    /// Records a present the platform deferred (see
+    /// [`crate::PresentOutcome::Deferred`]).
+    ///
+    /// The attempt goes into the journal as foreground work, so a slow one
+    /// still shows up in a hang report, but nothing reached the screen: the
+    /// pending frame, the first unpresented input and the last present are
+    /// left alone, so the present that eventually lands measures input
+    /// latency and dirty-to-present across the deferral, which is what the
+    /// user waited through.
+    pub fn record_deferred_present(
+        &mut self,
+        present_start: Instant,
+        present_end: Instant,
+        report: crate::PresentReport,
+    ) {
+        self.deferred_presents += 1;
+        journal::record_present(
+            PresentTiming {
+                window_id: self.window_id,
+                present_start,
+                present_end,
+                animation_interval: None,
+                report,
+            },
+            None,
+        );
     }
 
     fn frames_for(&mut self, refresh_interval: Option<Duration>) -> &mut RefreshIntervalFrames {
@@ -1554,6 +2124,7 @@ impl WindowProfiler {
         &mut self.by_refresh_interval[index]
     }
 
+    #[cfg(test)]
     fn record_present_at(
         &mut self,
         present_start: Instant,
@@ -1561,6 +2132,25 @@ impl WindowProfiler {
         window_active: bool,
         next_frame_scheduled: bool,
         scene_animating: bool,
+    ) {
+        self.record_present_report_at(
+            present_start,
+            present_end,
+            window_active,
+            next_frame_scheduled,
+            scene_animating,
+            crate::PresentReport::default(),
+        );
+    }
+
+    fn record_present_report_at(
+        &mut self,
+        present_start: Instant,
+        present_end: Instant,
+        window_active: bool,
+        next_frame_scheduled: bool,
+        scene_animating: bool,
+        report: crate::PresentReport,
     ) {
         let throttled = std::mem::take(&mut self.throttled_since_present);
         let mut responded_to_input = false;
@@ -1603,6 +2193,7 @@ impl WindowProfiler {
             present_start,
             present_end,
             animation_interval,
+            report,
         };
         journal::record_present(present_timing, frame);
 
@@ -1776,8 +2367,8 @@ mod tests {
                 journal::record_window_visibility(id, crate::WindowVisibility::Hidden);
                 journal::record_window_visibility(id, crate::WindowVisibility::Visible);
             }
-            profiler.end_draw(Some(old), 1);
-            let now = clock.now();
+            profiler.end_draw(Some(old), 1, DrawBreakdown::default());
+            let now = Instant::now();
             profiler.record_present_at(now, now, true, true, false);
             assert_eq!(
                 profiler.draw_duration_histogram.len(),
@@ -1788,8 +2379,8 @@ mod tests {
             assert_eq!(profiler.present_interval_histogram.len(), 0);
             clock.advance(Duration::from_millis(1));
             profiler.begin_draw();
-            profiler.end_draw(Some(clock.now()), 1);
-            let now = clock.now();
+            profiler.end_draw(Some(Instant::now()), 1, DrawBreakdown::default());
+            let now = Instant::now();
             profiler.record_present_at(now, now, true, true, false);
             assert_eq!(profiler.dirty_to_present_histogram.len(), 2);
         }
@@ -1847,6 +2438,66 @@ mod tests {
     }
 
     #[test]
+    fn a_hangs_detail_outlives_a_stretch_of_slow_draws() {
+        let mut buffer = SlowDrawDetailBuffer::new();
+        let start = Instant::now();
+        let slow_draw = |window: u64, at: Duration, duration_ms: u64| SlowDrawDetail {
+            window_id: WindowId::from(window),
+            draw_start: start + at,
+            duration: Duration::from_millis(duration_ms),
+            resources: DrawResources::default(),
+            views_timed_from: None,
+            views: heapless::Vec::new(),
+        };
+        let ms = Duration::from_millis;
+        let hang = slow_draw(1, ms(0), 336);
+        assert!(push_slow_draw_detail(&mut buffer, hang.clone()));
+        assert_eq!(
+            find_slow_draw_detail(&buffer, WindowId::from(1), start),
+            Some(hang.clone())
+        );
+        assert_eq!(
+            find_slow_draw_detail(&buffer, WindowId::from(1), start + ms(1)),
+            None,
+            "a draw is identified by its window and its start"
+        );
+
+        for draw in 1..SLOW_DRAW_DETAIL_CAPACITY as u64 {
+            assert!(push_slow_draw_detail(
+                &mut buffer,
+                slow_draw(2, ms(draw), 10)
+            ));
+        }
+        assert!(
+            !push_slow_draw_detail(&mut buffer, slow_draw(2, ms(300), 10)),
+            "a full buffer of recent draws drops a draw no slower than any of them"
+        );
+        assert!(push_slow_draw_detail(
+            &mut buffer,
+            slow_draw(2, ms(301), 20)
+        ));
+        assert!(
+            find_slow_draw_detail(&buffer, WindowId::from(2), start + ms(301)).is_some(),
+            "and replaces the fastest with a slower one"
+        );
+        assert_eq!(
+            find_slow_draw_detail(&buffer, WindowId::from(1), start),
+            Some(hang),
+            "the hang's detail survives the stretch of slow draws after it"
+        );
+
+        assert!(push_slow_draw_detail(
+            &mut buffer,
+            slow_draw(2, SLOW_DRAW_DETAIL_RETENTION, 10)
+        ));
+        assert_eq!(
+            find_slow_draw_detail(&buffer, WindowId::from(1), start),
+            None,
+            "until it is past retention and the oldest"
+        );
+    }
+
+    #[test]
     fn frame_work_starts_at_the_later_of_signal_and_invalidation() {
         let refresh = Duration::from_millis(10);
         let start = Instant::now();
@@ -1860,6 +2511,7 @@ mod tests {
             refresh_interval: Some(refresh),
             signal_at: signal.map(at),
             phases: Default::default(),
+            breakdown: Default::default(),
         };
         let work = |dirty, signal| frame_with(dirty, signal).work(at(50));
 
@@ -1960,6 +2612,7 @@ mod tests {
                 refresh_interval: frame.refresh_interval,
                 signal_at: frame.signal_ms.map(at),
                 phases: Default::default(),
+                breakdown: Default::default(),
             });
             if frame.responded_to_input {
                 profiler.first_input_at = Some(at(0));
@@ -2046,7 +2699,7 @@ mod tests {
         let mut collector = FrameTimingCollector::new();
 
         window_profiler.begin_draw();
-        window_profiler.end_draw(Some(dirty_at), 3);
+        window_profiler.end_draw(Some(dirty_at), 3, DrawBreakdown::default());
         assert!(
             collector
                 .collect_unseen()
@@ -2057,7 +2710,7 @@ mod tests {
         set_trace_enabled(true);
         let mut collector = FrameTimingCollector::new();
         window_profiler.begin_draw();
-        window_profiler.end_draw(Some(dirty_at), 3);
+        window_profiler.end_draw(Some(dirty_at), 3, DrawBreakdown::default());
 
         let timing = collector
             .collect_unseen()
@@ -2131,7 +2784,7 @@ mod tests {
         let draw = move || {
             let mut profiler = WindowProfiler::new(window_id).expect("valid histograms");
             profiler.begin_draw();
-            profiler.end_draw(None, 0);
+            profiler.end_draw(None, 0, DrawBreakdown::default());
         };
         std::thread::spawn(draw)
             .join()
@@ -2158,7 +2811,7 @@ mod tests {
         let mut collector = FrameTimingCollector::new();
 
         window_profiler.begin_draw();
-        window_profiler.end_draw(None, 0);
+        window_profiler.end_draw(None, 0, DrawBreakdown::default());
         assert!(
             FRAME_TIMINGS
                 .lock()
@@ -2285,6 +2938,37 @@ mod tests {
         assert!(histogram.max() >= Duration::from_millis(10).as_nanos() as u64);
     }
 
+    /// A deferred present showed nothing, so the frame's dirty-to-present
+    /// span runs on to the present that lands and includes the deferral.
+    #[test]
+    fn a_deferred_present_leaves_the_frame_to_the_present_that_lands() {
+        let mut window_profiler =
+            WindowProfiler::new(WindowId::from(9)).expect("window profiler should initialize");
+        let draw_end = Instant::now();
+        record_test_draw(&mut window_profiler, draw_end);
+
+        let deferred_end = draw_end + Duration::from_secs(1);
+        window_profiler.record_deferred_present(
+            deferred_end,
+            deferred_end,
+            crate::PresentReport {
+                outcome: crate::PresentOutcome::Deferred,
+                ..Default::default()
+            },
+        );
+        let snapshot = window_profiler.frame_duration_snapshot();
+        assert_eq!(snapshot.dirty_to_present_histogram.len(), 0);
+        assert_eq!(snapshot.deferred_presents, 1);
+
+        let present_end = deferred_end + Duration::from_millis(6);
+        window_profiler.record_present_at(present_end, present_end, true, false, false);
+        let snapshot = window_profiler.frame_duration_snapshot();
+        let histogram = snapshot.dirty_to_present_histogram;
+        assert_eq!(histogram.len(), 1);
+        assert!(histogram.max() >= Duration::from_millis(1010).as_nanos() as u64);
+        assert_eq!(snapshot.deferred_presents, 1);
+    }
+
     #[cfg(feature = "profiler")]
     #[test]
     fn records_every_draw_duration() {
@@ -2332,7 +3016,7 @@ mod tests {
         window_profiler.begin_draw();
         begin_input_at(&mut window_profiler, Instant::now());
         window_profiler.end_input(true);
-        window_profiler.end_draw(None, 0);
+        window_profiler.end_draw(None, 0, DrawBreakdown::default());
 
         let snapshot = window_profiler.input_latency_snapshot();
         assert!(snapshot.latency_histogram.is_empty());
@@ -2424,6 +3108,7 @@ mod tests {
             invalidations: 1,
             draw_start: draw_end - Duration::from_millis(2),
             draw_end,
+            breakdown: Default::default(),
             refresh_interval: None,
             signal_at: None,
             phases: Default::default(),

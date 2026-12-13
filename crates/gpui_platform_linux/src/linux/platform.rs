@@ -659,7 +659,10 @@ impl Platform for LinuxPlatform {
             .take()
             .expect("App is already running");
         event_loop
-            .run(None, &mut (), |_| self.apply_pending_mode())
+            .run(None, &mut (), |_| {
+                self.apply_pending_mode();
+                gpui::thread_idle();
+            })
             .log_err();
 
         let quit = self.with_common(|common| common.callbacks.quit.take());

@@ -17,7 +17,8 @@ doctest = false
 
 [features]
 default = ["gpui/default", "d3d11"]
-# Without a renderer, the Windows platform can run headless but cannot open windows.
+# The fork's platform draws every window through D3D11 (native views, frame
+# clocks and device recovery are built on it), so this feature is required.
 d3d11 = ["dep:gpui_renderer_d3d11"]
 bench-support = ["gpui/bench-support", "headless-renderer", "gpui_renderer_d3d11?/bench-support"]
 test-support = ["gpui/test-support", "headless-renderer", "gpui_renderer_d3d11?/test-support"]
@@ -44,13 +45,22 @@ smallvec.workspace = true
 unicode-bidi.workspace = true
 uuid = { workspace = true, features = ["v5"] }
 windows = { workspace = true, features = [
+    "Data_Pdf",
+    "Foundation",
+    "Graphics_Imaging",
+    "Storage_Streams",
+    "Win32_Storage_Xps",
+    "Win32_System_WinRT",
+    "Win32_UI_Controls_Dialogs",
     "Data_Xml_Dom",
     "UI_Notifications",
     "UI_ViewManagement",
     "Wdk_System_SystemServices",
+    "Win32_Graphics_Direct3D11",
     "Win32_Graphics_DirectManipulation",
     "Win32_Graphics_DirectWrite",
     "Win32_Graphics_Dwm",
+    "Win32_Graphics_Dxgi_Common",
     "Win32_Media",
     "Win32_Security_Credentials",
     "Win32_Storage_Packaging_Appx",
@@ -69,6 +79,13 @@ windows = { workspace = true, features = [
 windows-core.workspace = true
 windows-numerics = "0.3"
 windows-registry.workspace = true
+
+# `render_to_image` is part of `PlatformWindow` only with gpui's
+# `test-support`, which this crate's own unit tests need too, along with the
+# renderer's.
+[target.'cfg(target_os = "windows")'.dev-dependencies]
+gpui = { workspace = true, features = ["test-support"] }
+gpui_renderer_d3d11 = { workspace = true, features = ["test-support"] }
 
 [package.metadata.docs.rs]
 targets = ["x86_64-pc-windows-msvc"]

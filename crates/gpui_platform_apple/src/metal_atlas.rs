@@ -1,8 +1,9 @@
 use anyhow::{Context as _, Result, ensure};
 use etagere::AtlasAllocator;
 use gpui::{
-    AtlasBackend, AtlasInvalidationFlag, AtlasKey, AtlasState, AtlasTextureId, AtlasTextureKind,
-    AtlasTextureList, AtlasTile, Bounds, DevicePixels, PlatformAtlas, Point, Size, TileId,
+    ATLAS_TILE_MAX_IDLE_FRAMES, AtlasBackend, AtlasInvalidationFlag, AtlasKey, AtlasState,
+    AtlasTextureId, AtlasTextureKind, AtlasTextureList, AtlasTile, Bounds, DevicePixels,
+    PlatformAtlas, Point, RenderMemoryGauge, RenderMemoryLedger, Scene, Size, TileId,
 };
 use objc2::{rc::Retained, runtime::ProtocolObject};
 use objc2_metal::{
@@ -58,15 +59,23 @@ impl MetalAtlas {
             monochrome_textures: AtlasTextureList::default(),
             polychrome_textures: AtlasTextureList::default(),
             next_texture_generation: 0,
+            upload_generation: 0,
             next_frame_id: 0,
             in_flight_frames: Vec::new(),
             pending_deallocations: Vec::new(),
+            render_memory: RenderMemoryLedger::default(),
         });
         let glyphs_invalidated = state.glyphs_invalidated_flag();
         MetalAtlas {
             state: Mutex::new(state),
             glyphs_invalidated,
         }
+    }
+
+    // A rebuilt scene can name the same tile coordinates after an
+    // eviction. Comparing instance records alone cannot detect new pixels.
+    pub(crate) fn upload_generation(&self) -> u64 {
+        self.state.lock().backend.upload_generation
     }
 
     pub(crate) fn begin_frame(self: &Arc<Self>) -> MetalAtlasFrameGuard {
@@ -97,6 +106,21 @@ impl MetalAtlas {
     ) -> Option<Retained<ProtocolObject<dyn MTLTexture>>> {
         Some(self.state.lock().backend.texture(id)?.metal_texture.clone())
     }
+
+    /// The renderer's once-per-frame hook: marks every tile `scene` draws as used
+    /// this frame, then lets one page's idle tiles go. Marking must
+    /// come first so a tile drawn this very frame can never be the one retired.
+    pub fn on_frame_drawn(&self, scene: &Scene) {
+        let mut lock = self.state.lock();
+        lock.note_frame_drawn(scene);
+        lock.retire_unused(ATLAS_TILE_MAX_IDLE_FRAMES);
+    }
+
+    /// Device bytes the atlas's textures hold, as (monochrome, polychrome).
+    /// Read by the renderer's GPU stats logging.
+    pub(crate) fn allocated_bytes(&self) -> (u64, u64) {
+        self.state.lock().backend.allocated_bytes()
+    }
 }
 
 struct PendingTileDeallocation {
@@ -112,9 +136,13 @@ struct MetalAtlasTextures {
     monochrome_textures: AtlasTextureList<MetalAtlasTexture>,
     polychrome_textures: AtlasTextureList<MetalAtlasTexture>,
     next_texture_generation: u64,
+    upload_generation: u64,
     next_frame_id: u64,
     in_flight_frames: Vec<u64>,
     pending_deallocations: Vec<PendingTileDeallocation>,
+    /// What this atlas has reported into the process-wide render memory
+    /// gauges; refreshed whenever a page is created or freed.
+    render_memory: RenderMemoryLedger,
 }
 
 impl PlatformAtlas for MetalAtlas {
@@ -141,6 +169,23 @@ impl PlatformAtlas for MetalAtlas {
     fn take_glyphs_invalidated(&self) -> bool {
         self.glyphs_invalidated.take()
     }
+
+    fn note_frame_drawn(&self, scene: &Scene) {
+        self.state.lock().note_frame_drawn(scene);
+    }
+
+    fn retire_unused(&self, max_idle_frames: u64) {
+        self.state.lock().retire_unused(max_idle_frames);
+    }
+
+    fn frame_index(&self) -> u64 {
+        self.state.lock().frame_index()
+    }
+
+    #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
+    fn contains(&self, key: &AtlasKey) -> bool {
+        self.state.lock().contains(key)
+    }
 }
 
 impl AtlasBackend for MetalAtlasTextures {
@@ -157,6 +202,7 @@ impl AtlasBackend for MetalAtlasTextures {
             .texture(tile.texture_id)
             .context("looking up allocated atlas texture")?;
         texture.upload(tile.bounds.origin, &upload)?;
+        self.upload_generation = self.upload_generation.wrapping_add(1);
         Ok(tile)
     }
 
@@ -164,10 +210,8 @@ impl AtlasBackend for MetalAtlasTextures {
         let id = tile.texture_id;
         let required_frame = self.in_flight_frames.last().copied();
 
-        let textures = match id.kind {
-            AtlasTextureKind::Monochrome => &mut self.monochrome_textures,
-            AtlasTextureKind::Polychrome => &mut self.polychrome_textures,
-            AtlasTextureKind::Subpixel => unreachable!(),
+        let Some(textures) = self.textures_mut(id.kind) else {
+            return;
         };
 
         let Some(texture_slot) = textures.textures.get_mut(id.index as usize) else {
@@ -204,6 +248,7 @@ impl AtlasBackend for MetalAtlasTextures {
         if let Some(generation) = dropped_generation {
             self.pending_deallocations
                 .retain(|entry| entry.texture_id != id || entry.texture_generation != generation);
+            self.publish_memory();
         } else if let Some(entry) = deferred_deallocation {
             self.pending_deallocations.push(entry);
         }
@@ -216,6 +261,48 @@ impl AtlasBackend for MetalAtlasTextures {
 }
 
 impl MetalAtlasTextures {
+    fn textures(&self, kind: AtlasTextureKind) -> Option<&AtlasTextureList<MetalAtlasTexture>> {
+        match kind {
+            AtlasTextureKind::Monochrome => Some(&self.monochrome_textures),
+            AtlasTextureKind::Polychrome => Some(&self.polychrome_textures),
+            AtlasTextureKind::Subpixel => None,
+        }
+    }
+
+    fn textures_mut(
+        &mut self,
+        kind: AtlasTextureKind,
+    ) -> Option<&mut AtlasTextureList<MetalAtlasTexture>> {
+        match kind {
+            AtlasTextureKind::Monochrome => Some(&mut self.monochrome_textures),
+            AtlasTextureKind::Polychrome => Some(&mut self.polychrome_textures),
+            AtlasTextureKind::Subpixel => None,
+        }
+    }
+
+    /// Device bytes the pages hold, as (monochrome, polychrome).
+    fn allocated_bytes(&self) -> (u64, u64) {
+        fn total(list: &AtlasTextureList<MetalAtlasTexture>) -> u64 {
+            list.textures
+                .iter()
+                .flatten()
+                .map(|texture| texture.metal_texture.allocatedSize() as u64)
+                .sum()
+        }
+        (
+            total(&self.monochrome_textures),
+            total(&self.polychrome_textures),
+        )
+    }
+
+    fn publish_memory(&mut self) {
+        let (monochrome, polychrome) = self.allocated_bytes();
+        self.render_memory
+            .publish(RenderMemoryGauge::AtlasMonochrome, monochrome);
+        self.render_memory
+            .publish(RenderMemoryGauge::AtlasPolychrome, polychrome);
+    }
+
     fn finish_frame(&mut self, frame: u64) {
         if let Some(position) = self
             .in_flight_frames
@@ -240,10 +327,8 @@ impl MetalAtlasTextures {
             }
         }
         for entry in ready {
-            let textures = match entry.texture_id.kind {
-                AtlasTextureKind::Monochrome => &mut self.monochrome_textures,
-                AtlasTextureKind::Polychrome => &mut self.polychrome_textures,
-                AtlasTextureKind::Subpixel => unreachable!(),
+            let Some(textures) = self.textures_mut(entry.texture_id.kind) else {
+                continue;
             };
             if let Some(texture) = textures
                 .textures
@@ -262,6 +347,16 @@ impl MetalAtlasTextures {
         texture_kind: AtlasTextureKind,
         is_image: bool,
     ) -> Result<AtlasTile> {
+        // No page can hold it, and a page pushed for it would stay empty.
+        if size.width.0 > MAX_TEXTURE_SIZE.width.0 || size.height.0 > MAX_TEXTURE_SIZE.height.0 {
+            anyhow::bail!(
+                "atlas tile {}x{} exceeds the {}x{} page limit",
+                size.width.0,
+                size.height.0,
+                MAX_TEXTURE_SIZE.width.0,
+                MAX_TEXTURE_SIZE.height.0
+            );
+        }
         ensure!(
             size.width.0 > 0
                 && size.height.0 > 0
@@ -271,11 +366,9 @@ impl MetalAtlasTextures {
         );
         let dedicated = is_dedicated_size(size);
         if !dedicated {
-            let textures = match texture_kind {
-                AtlasTextureKind::Monochrome => &mut self.monochrome_textures,
-                AtlasTextureKind::Polychrome => &mut self.polychrome_textures,
-                AtlasTextureKind::Subpixel => unreachable!(),
-            };
+            let textures = self
+                .textures_mut(texture_kind)
+                .context("Metal does not render subpixel sprites")?;
 
             if let Some(tile) = textures
                 .iter_mut()
@@ -323,7 +416,7 @@ impl MetalAtlasTextures {
                 usage = MTLTextureUsage::ShaderRead;
                 bytes_per_pixel = 4usize;
             }
-            AtlasTextureKind::Subpixel => unreachable!(),
+            AtlasTextureKind::Subpixel => anyhow::bail!("Metal does not render subpixel sprites"),
         }
         let pixel_bytes = (size.width.0 as usize)
             .saturating_mul(size.height.0 as usize)
@@ -343,20 +436,18 @@ impl MetalAtlasTextures {
             .context("allocating atlas texture")?;
         let byte_size = metal_texture.allocatedSize().max(pixel_bytes);
 
-        let texture_list = match kind {
-            AtlasTextureKind::Monochrome => &mut self.monochrome_textures,
-            AtlasTextureKind::Polychrome => &mut self.polychrome_textures,
-            AtlasTextureKind::Subpixel => unreachable!(),
-        };
+        let generation = self.next_texture_generation;
+        self.next_texture_generation = self.next_texture_generation.wrapping_add(1);
+
+        let texture_list = self
+            .textures_mut(kind)
+            .context("Metal does not render subpixel sprites")?;
 
         let index = texture_list.free_list.pop().unwrap_or_else(|| {
             let index = texture_list.textures.len();
             texture_list.textures.push(None);
             index
         });
-
-        let generation = self.next_texture_generation;
-        self.next_texture_generation = self.next_texture_generation.wrapping_add(1);
 
         let atlas_texture = MetalAtlasTexture {
             id: AtlasTextureId {
@@ -373,16 +464,19 @@ impl MetalAtlasTextures {
             allocated_tiles: 0,
         };
 
-        Ok(texture_list.textures[index].insert(atlas_texture))
+        texture_list.textures[index] = Some(atlas_texture);
+        self.publish_memory();
+        self.textures_mut(kind)
+            .and_then(|list| list.textures.get_mut(index))
+            .and_then(Option::as_mut)
+            .context("looking up the atlas texture just created")
     }
 
     fn texture(&self, id: AtlasTextureId) -> Option<&MetalAtlasTexture> {
-        let textures = match id.kind {
-            AtlasTextureKind::Monochrome => &self.monochrome_textures,
-            AtlasTextureKind::Polychrome => &self.polychrome_textures,
-            AtlasTextureKind::Subpixel => unreachable!(),
-        };
-        textures.textures.get(id.index as usize)?.as_ref()
+        self.textures(id.kind)?
+            .textures
+            .get(id.index as usize)?
+            .as_ref()
     }
 }
 
@@ -466,10 +560,10 @@ impl MetalAtlasTexture {
     }
 
     fn decrement_ref_count(&mut self) {
-        self.live_atlas_keys -= 1;
+        self.live_atlas_keys = self.live_atlas_keys.saturating_sub(1);
     }
 
-    fn is_unreferenced(&mut self) -> bool {
+    fn is_unreferenced(&self) -> bool {
         self.live_atlas_keys == 0
     }
 }
@@ -490,7 +584,7 @@ impl<'a> AtlasUpload<'a> {
         let bytes_per_pixel = match kind {
             AtlasTextureKind::Monochrome => 1,
             AtlasTextureKind::Polychrome => 4,
-            AtlasTextureKind::Subpixel => unreachable!(),
+            AtlasTextureKind::Subpixel => anyhow::bail!("Metal does not render subpixel sprites"),
         };
         let bytes_per_row = (size.width.0 as usize)
             .checked_mul(bytes_per_pixel)
@@ -532,7 +626,7 @@ mod tests {
 
     #[test]
     fn test_remove_clears_stale_keys_from_tiles_by_key() {
-        let atlas = create_atlas();
+        let Some(atlas) = create_atlas() else { return };
 
         let small = Size {
             width: DevicePixels(64),
@@ -571,7 +665,7 @@ mod tests {
 
     #[test]
     fn test_metal_texture_is_none_after_last_tile_removed() {
-        let atlas = create_atlas();
+        let Some(atlas) = create_atlas() else { return };
 
         let key = make_image_key(1, 0);
         let tile = insert_tile(
@@ -592,7 +686,7 @@ mod tests {
 
     #[test]
     fn test_invalid_upload_does_not_allocate() {
-        let atlas = create_atlas();
+        let Some(atlas) = create_atlas() else { return };
         let mut state = atlas.state.lock();
         for (kind, short_bytes, short_error) in [
             (
@@ -634,11 +728,12 @@ mod tests {
                 }
             }
         }
+        assert_eq!(state.backend.allocated_bytes(), (0, 0));
     }
 
     #[test]
     fn test_texture_upload_preserves_pixel_layout() -> Result<()> {
-        let atlas = create_atlas();
+        let Some(atlas) = create_atlas() else { return Ok(()) };
         let mut state = atlas.state.lock();
         for (kind, bytes_per_pixel) in [
             (AtlasTextureKind::Monochrome, 1),
@@ -697,7 +792,7 @@ mod tests {
 
     #[test]
     fn test_oversized_tiles_use_dedicated_exact_size_textures() {
-        let atlas = create_atlas();
+        let Some(atlas) = create_atlas() else { return };
 
         let wide = size(DevicePixels(1400), DevicePixels(300));
         let small = size(DevicePixels(32), DevicePixels(32));
@@ -726,7 +821,7 @@ mod tests {
 
     #[test]
     fn test_in_flight_packed_tile_deallocation_waits_for_frame_completion() {
-        let atlas = create_shared_atlas();
+        let Some(atlas) = create_shared_atlas() else { return };
 
         let small = size(DevicePixels(64), DevicePixels(64));
         let medium = size(DevicePixels(500), DevicePixels(500));
@@ -754,7 +849,7 @@ mod tests {
 
     #[test]
     fn test_cancelled_frame_does_not_retire_earlier_in_flight_frame() {
-        let atlas = create_shared_atlas();
+        let Some(atlas) = create_shared_atlas() else { return };
 
         let small = size(DevicePixels(64), DevicePixels(64));
         let medium = size(DevicePixels(500), DevicePixels(500));
@@ -784,7 +879,7 @@ mod tests {
 
     #[test]
     fn test_transient_and_small_keeper_cycles_do_not_fragment_pages() {
-        let atlas = create_atlas();
+        let Some(atlas) = create_atlas() else { return };
 
         for (base_id, transient_side) in [(0usize, 1000i32), (100usize, 500i32)] {
             let transient_size = size(DevicePixels(transient_side), DevicePixels(transient_side));
@@ -810,11 +905,221 @@ mod tests {
         assert_eq!(live_polychrome_textures, 1);
     }
 
-    fn create_atlas() -> MetalAtlas {
-        let device = MTLCreateSystemDefaultDevice().expect("no Metal device available");
+    #[test]
+    fn test_oversized_tile_is_refused_without_a_page() {
+        let Some(atlas) = create_atlas() else {
+            return;
+        };
+        let mut state = atlas.state.lock();
+        for (width, height) in [(16385, 1), (1, 16385)] {
+            let bytes = vec![0u8; width * height];
+            assert_eq!(
+                state
+                    .backend
+                    .insert(
+                        AtlasTextureKind::Monochrome,
+                        false,
+                        size(DevicePixels(width as i32), DevicePixels(height as i32)),
+                        &bytes,
+                    )
+                    .err()
+                    .map(|error| error.to_string()),
+                Some(format!(
+                    "atlas tile {width}x{height} exceeds the 16384x16384 page limit"
+                ))
+            );
+            let textures = &state.backend.monochrome_textures;
+            assert_eq!((textures.textures.len(), textures.free_list.len()), (0, 0));
+        }
+        assert_eq!(state.backend.allocated_bytes(), (0, 0));
+    }
+
+    impl MetalAtlas {
+        fn published_bytes(&self) -> (u64, u64) {
+            let lock = self.state.lock();
+            (
+                lock.backend
+                    .render_memory
+                    .published(RenderMemoryGauge::AtlasMonochrome),
+                lock.backend
+                    .render_memory
+                    .published(RenderMemoryGauge::AtlasPolychrome),
+            )
+        }
+
+        fn contains_key(&self, key: &AtlasKey) -> bool {
+            self.state.lock().contains(key)
+        }
+
+        fn texture_is_live(&self, id: AtlasTextureId) -> bool {
+            self.state.lock().backend.texture(id).is_some()
+        }
+    }
+
+    #[test]
+    fn test_atlas_pages_are_reported_to_the_render_memory_gauges() {
+        let Some(atlas) = create_atlas() else {
+            return;
+        };
+        const MIB: u64 = 1024 * 1024;
+        let key = make_image_key(1, 0);
+        let small = Size {
+            width: DevicePixels(64),
+            height: DevicePixels(64),
+        };
+        insert_tile(&atlas, key.clone(), small);
+
+        let (monochrome, polychrome) = atlas.allocated_bytes();
+        assert_eq!(monochrome, 0);
+        assert!(
+            polychrome >= 4 * MIB,
+            "a default 1024² BGRA8 page holds 4 MiB, got {polychrome}"
+        );
+        assert_eq!(atlas.published_bytes(), (0, polychrome));
+        // The gauge sums every live atlas in the process, so it holds at
+        // least this one's page whatever the other tests are doing.
+        assert!(gpui::render_memory_gauges().atlas_polychrome_bytes >= polychrome);
+
+        // Removing the only tile frees the page, and the report follows.
+        atlas.remove(&key);
+        assert_eq!(atlas.allocated_bytes(), (0, 0));
+        assert_eq!(atlas.published_bytes(), (0, 0));
+    }
+
+    fn make_glyph_key(glyph_id: u32) -> AtlasKey {
+        AtlasKey::Glyph(gpui::RenderGlyphParams {
+            font_id: gpui::FontId(0),
+            glyph_id: gpui::GlyphId(glyph_id),
+            font_size: gpui::px(14.0),
+            subpixel_variant: Default::default(),
+            scale_factor: 2.0,
+            is_emoji: false,
+            subpixel_rendering: false,
+            dilation: 0,
+        })
+    }
+
+    fn scene_drawing(tiles: &[AtlasTile]) -> Scene {
+        let mut scene = Scene::default();
+        for tile in tiles {
+            scene.monochrome_sprites.push(gpui::MonochromeSprite {
+                rounded_clip: 0,
+                clip_padding: 0,
+                order: 0,
+                pad: 0,
+                bounds: Default::default(),
+                content_mask: Default::default(),
+                color: gpui::transparent_black(),
+                effect: Default::default(),
+                tile: *tile,
+                transformation: gpui::TransformationMatrix::unit(),
+            });
+        }
+        scene
+    }
+
+    /// Runs `frames` frames drawing `drawn`, retiring after each like the renderer.
+    fn run_frames(atlas: &MetalAtlas, frames: u64, drawn: &[AtlasTile]) {
+        let scene = scene_drawing(drawn);
+        for _ in 0..frames {
+            atlas.on_frame_drawn(&scene);
+        }
+    }
+
+    const IDLE: u64 = ATLAS_TILE_MAX_IDLE_FRAMES;
+
+    #[test]
+    fn test_tile_drawn_this_frame_is_not_retired() {
+        let Some(atlas) = create_atlas() else {
+            return;
+        };
+        let small = Size {
+            width: DevicePixels(16),
+            height: DevicePixels(16),
+        };
+        let hot_key = make_glyph_key(1);
+        let hot = insert_tile(&atlas, hot_key.clone(), small);
+
+        // Well past the idle window, but the scene names the tile every frame.
+        run_frames(&atlas, IDLE * 3, &[hot]);
+
+        assert!(atlas.contains_key(&hot_key));
+        assert!(atlas.texture_is_live(hot.texture_id));
+        let mut rebuilt = false;
+        let again = atlas
+            .get_or_insert_with(hot_key, &mut || {
+                rebuilt = true;
+                Ok(None)
+            })
+            .expect("lookup succeeds");
+        assert!(!rebuilt, "a hot tile must be served from the atlas");
+        assert_eq!(again, Some(hot));
+    }
+
+    #[test]
+    fn test_idle_glyph_tile_is_retired_and_empty_page_freed() {
+        let Some(atlas) = create_atlas() else {
+            return;
+        };
+        let small = Size {
+            width: DevicePixels(16),
+            height: DevicePixels(16),
+        };
+        let hot_key = make_glyph_key(1);
+        let cold_key = make_glyph_key(2);
+        let hot = insert_tile(&atlas, hot_key.clone(), small);
+        let cold = insert_tile(&atlas, cold_key.clone(), small);
+        assert_eq!(hot.texture_id, cold.texture_id);
+
+        // One frame short of the window: the cold tile survives.
+        run_frames(&atlas, IDLE - 1, &[hot]);
+        assert!(atlas.contains_key(&cold_key));
+
+        // The page holds a live tile, so it stays even once `cold` goes.
+        run_frames(&atlas, 2, &[hot]);
+        assert!(!atlas.contains_key(&cold_key));
+        assert!(atlas.contains_key(&hot_key));
+        assert!(atlas.texture_is_live(hot.texture_id));
+
+        // Stop drawing the hot tile too: it retires and the page is released.
+        run_frames(&atlas, IDLE + 1, &[]);
+        assert!(!atlas.contains_key(&hot_key));
+        assert!(!atlas.texture_is_live(hot.texture_id));
+
+        // The next glyph gets a fresh page rather than a stale tile.
+        let reinserted = insert_tile(&atlas, cold_key, small);
+        assert!(atlas.texture_is_live(reinserted.texture_id));
+        assert!(atlas.metal_texture(reinserted.texture_id).is_some());
+    }
+
+    #[test]
+    fn test_idle_image_tiles_are_retired() {
+        let Some(atlas) = create_atlas() else {
+            return;
+        };
+        let small = Size {
+            width: DevicePixels(16),
+            height: DevicePixels(16),
+        };
+        let image_key = make_image_key(7, 0);
+        let image = insert_tile(&atlas, image_key.clone(), small);
+        let glyph_key = make_glyph_key(3);
+        let glyph = insert_tile(&atlas, glyph_key.clone(), small);
+
+        run_frames(&atlas, IDLE * 3, &[]);
+
+        // Nothing draws either: both retire, images like glyphs.
+        assert!(!atlas.contains_key(&image_key));
+        assert!(!atlas.texture_is_live(image.texture_id));
+        assert!(!atlas.contains_key(&glyph_key));
+        assert!(!atlas.texture_is_live(glyph.texture_id));
+    }
+
+    fn create_atlas() -> Option<MetalAtlas> {
+        let device = MTLCreateSystemDefaultDevice()?;
         let supports_shared_storage =
             cfg!(target_os = "ios") || device.supportsFamily(MTLGPUFamily::Apple1);
-        MetalAtlas::new(device, supports_shared_storage)
+        Some(MetalAtlas::new(device, supports_shared_storage))
     }
 
     /// An atlas behind an `Arc`, as [`MetalAtlas::begin_frame`] requires.
@@ -822,8 +1127,8 @@ mod tests {
         clippy::arc_with_non_send_sync,
         reason = "MetalAtlas::begin_frame requires Arc, not Send or Sync"
     )]
-    fn create_shared_atlas() -> Arc<MetalAtlas> {
-        Arc::new(create_atlas())
+    fn create_shared_atlas() -> Option<Arc<MetalAtlas>> {
+        create_atlas().map(Arc::new)
     }
 
     fn make_image_key(image_id: usize, frame_index: usize) -> AtlasKey {

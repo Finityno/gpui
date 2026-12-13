@@ -14,41 +14,42 @@ use anyhow::{Context as _, Result, anyhow};
 use futures::channel::oneshot::Receiver;
 use gpui_util::{ResultExt, get_powershell, new_std_command};
 use itertools::Itertools;
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use smallvec::SmallVec;
 use windows::{
     UI::ViewManagement::UISettings,
     Win32::{
         Foundation::*,
+        Graphics::{Direct3D11::ID3D11Device, Gdi::*},
         Security::Credentials::*,
         System::{
             Com::*,
+            LibraryLoader::*,
             Ole::*,
             Power::*,
             SystemInformation::*,
             SystemServices::{GUID_POWER_SAVING_STATUS, POWER_REQUEST_CONTEXT_VERSION},
-            Threading::{POWER_REQUEST_CONTEXT_SIMPLE_STRING, REASON_CONTEXT, REASON_CONTEXT_0},
+            Threading::{
+                GetCurrentThreadId, POWER_REQUEST_CONTEXT_SIMPLE_STRING, REASON_CONTEXT,
+                REASON_CONTEXT_0,
+            },
         },
         UI::{Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
     },
     core::*,
 };
 
-use crate::graphics::{GraphicsSession, WINDOWING_REQUIRES_D3D11};
 use crate::*;
 use gpui::*;
-use windows::Win32::Graphics::Gdi::{RDW_INVALIDATE, RedrawWindow};
 
-struct TrackedWindow {
+pub(crate) struct TrackedWindow {
     handle: SafeHwnd,
+    frame_request: Arc<FrameRequest>,
     frame_signal: Arc<PlatformFrameSignal>,
-    /// Whether the window was presentable at the last vsync. Only the vsync
-    /// thread uses it.
-    presentable: AtomicBool,
 }
 
 impl TrackedWindow {
-    fn as_raw(&self) -> HWND {
+    pub(crate) fn as_raw(&self) -> HWND {
         self.handle.as_raw()
     }
 }
@@ -58,15 +59,20 @@ pub struct WindowsPlatform {
     raw_window_handles: Arc<RwLock<SmallVec<[TrackedWindow; 4]>>>,
     /// The windowing mode to start in, applied when `run` starts. Windowed when unset.
     initial_windowing: RefCell<Option<WindowingRequest>>,
-    /// Set to stop the current `VSyncProvider` thread, which runs while windowed.
-    vsync_stop: RefCell<Option<Arc<AtomicBool>>>,
+    /// The clock threads (the `VSyncProvider` compositor clock and a
+    /// `MonitorVBlank` per monitor), which run while windowed.
+    frame_clocks: RefCell<Option<Arc<FrameClocks>>>,
     // The below members will never change throughout the entire lifecycle of the app.
     /// Created with `headless()`: never windowed, and without a real text system.
     headless: bool,
     icon: HICON,
+    background_executor: BackgroundExecutor,
     foreground_executor: ForegroundExecutor,
     text_system: Arc<dyn PlatformTextSystem>,
     drop_target_helper: Option<IDropTargetHelper>,
+    /// Flag to instruct the `VSyncProvider` thread to invalidate the directx devices
+    /// as resizing them has failed, causing us to have lost at least the render target.
+    invalidate_devices: Arc<AtomicBool>,
     handle: HWND,
     suspend_resume_notification: RefCell<Option<HPOWERNOTIFY>>,
     power_saving_notification: RefCell<Option<HPOWERNOTIFY>>,
@@ -77,14 +83,13 @@ pub struct WindowsPlatform {
     system_notifications: RefCell<SystemNotificationState>,
 }
 
-pub(crate) struct WindowsPlatformInner {
+struct WindowsPlatformInner {
     state: WindowsPlatformState,
     raw_window_handles: std::sync::Weak<RwLock<SmallVec<[TrackedWindow; 4]>>>,
     // The below members will never change throughout the entire lifecycle of the app.
     validation_number: usize,
     main_receiver: PriorityQueueReceiver<RunnableVariant>,
     dispatcher: Arc<WindowsDispatcher>,
-    foreground_executor: ForegroundExecutor,
 }
 
 pub(crate) struct WindowsPlatformState {
@@ -98,8 +103,25 @@ pub(crate) struct WindowsPlatformState {
     /// Shared with each window to coordinate draws across windows on the UI
     /// thread; see [`DrawCoordinator`].
     pub(crate) draw_coordinator: Rc<DrawCoordinator>,
-    graphics: RefCell<Option<GraphicsSession>>,
+    directx_devices: RefCell<Option<DirectXDevices>>,
     low_power_mode_enabled: Cell<bool>,
+    /// Reaches the compositor clock while it runs, to bring a device
+    /// recovery that is backing off forward when the displays change.
+    recovery_nudge: RefCell<Option<RecoveryNudge>>,
+}
+
+/// Brings the compositor clock's device recovery forward, if it is backing
+/// off, and wakes the clock to try it.
+struct RecoveryNudge {
+    display_changed: Arc<AtomicBool>,
+    compositor: Arc<FrameWake>,
+}
+
+impl RecoveryNudge {
+    fn displays_changed(&self) {
+        self.display_changed.store(true, Ordering::Release);
+        self.compositor.wake();
+    }
 }
 
 #[derive(Default)]
@@ -118,7 +140,7 @@ struct PlatformCallbacks {
 }
 
 impl WindowsPlatformState {
-    fn new() -> Self {
+    fn new(directx_devices: Option<DirectXDevices>) -> Self {
         let callbacks = PlatformCallbacks::default();
         let jump_list = JumpList::new();
         let current_cursor = load_cursor(CursorStyle::Arrow);
@@ -129,7 +151,8 @@ impl WindowsPlatformState {
             current_cursor: Cell::new(current_cursor),
             cursor_visible: Arc::new(AtomicBool::new(true)),
             draw_coordinator: Rc::new(DrawCoordinator::new()),
-            graphics: RefCell::new(None),
+            directx_devices: RefCell::new(directx_devices),
+            recovery_nudge: RefCell::new(None),
             low_power_mode_enabled: Cell::new(false),
             menus: RefCell::new(Vec::new()),
         }
@@ -183,10 +206,6 @@ impl Drop for PowerRequest {
 
 impl WindowsPlatform {
     pub fn new(headless: bool) -> Result<Self> {
-        anyhow::ensure!(
-            headless || cfg!(feature = "d3d11"),
-            WINDOWING_REQUIRES_D3D11
-        );
         unsafe {
             OleInitialize(None).context("unable to initialize Windows OLE")?;
         }
@@ -199,6 +218,10 @@ impl WindowsPlatform {
         };
 
         let (main_sender, main_receiver) = PriorityQueueReceiver::new();
+        // The foreground queue is the one that can be grown without bound by a
+        // producer the drain cannot keep up with, so it is the one that has to
+        // hand the burst's capacity back as it empties.
+        let main_receiver = main_receiver.reclaiming_capacity();
         let validation_number = if usize::BITS == 64 {
             rand::random::<u64>() as usize
         } else {
@@ -213,6 +236,8 @@ impl WindowsPlatform {
             validation_number,
             main_sender: Some(main_sender),
             main_receiver: Some(main_receiver),
+            directx_devices: None,
+            dispatcher: None,
         };
         // A hidden top-level window rather than a message-only one, since only
         // top-level windows receive system broadcasts such as `WM_DISPLAYCHANGE`
@@ -245,13 +270,17 @@ impl WindowsPlatform {
                 .set(power_status.SystemStatusFlag == 1),
             Err(error) => log::warn!("Failed to query Windows battery saver status: {error}"),
         }
+        let dispatcher = context
+            .dispatcher
+            .take()
+            .context("CreateWindowExW did not run correctly")?;
         let handle = result?;
 
-        let disable_direct_composition = std::env::var("GPUI_DISABLE_DIRECT_COMPOSITION")
+        let disable_direct_composition = std::env::var(DISABLE_DIRECT_COMPOSITION)
             .is_ok_and(|value| value == "true" || value == "1");
-        let foreground_executor = inner.foreground_executor.clone();
-        let system_notifications =
-            SystemNotificationState::new(foreground_executor.background_executor());
+        let foreground_executor = ForegroundExecutor::new(dispatcher);
+        let background_executor = foreground_executor.background_executor();
+        let system_notifications = SystemNotificationState::new(background_executor.clone());
 
         let drop_target_helper: Option<IDropTargetHelper> = if !headless {
             Some(unsafe {
@@ -272,9 +301,10 @@ impl WindowsPlatform {
             handle,
             raw_window_handles,
             initial_windowing: RefCell::new(None),
-            vsync_stop: RefCell::new(None),
+            frame_clocks: RefCell::new(None),
             headless,
             icon,
+            background_executor,
             foreground_executor,
             text_system,
             suspend_resume_notification: RefCell::new(None),
@@ -283,6 +313,7 @@ impl WindowsPlatform {
             windows_build_number: windows_build_number(),
             has_package_identity: has_package_identity(),
             drop_target_helper,
+            invalidate_devices: Arc::new(AtomicBool::new(false)),
             app_identity: RefCell::new(None),
             system_notifications: RefCell::new(system_notifications),
         })
@@ -302,11 +333,14 @@ impl WindowsPlatform {
             });
     }
 
-    fn generate_creation_info(&self) -> Result<WindowCreationInfo> {
-        let graphics = self
+    fn generate_creation_info(
+        &self,
+        frame_clocks: Arc<FrameClocks>,
+    ) -> Result<WindowCreationInfo> {
+        let directx_devices = self
             .inner
             .state
-            .graphics
+            .directx_devices
             .borrow()
             .clone()
             .context("cannot open windows while headless")?;
@@ -322,9 +356,11 @@ impl WindowsPlatform {
             validation_number: self.inner.validation_number,
             main_receiver: self.inner.main_receiver.clone(),
             platform_window_handle: self.handle,
-            platform: Rc::downgrade(&self.inner),
             windows_build_number: self.windows_build_number,
-            graphics,
+            disable_direct_composition: self.disable_direct_composition,
+            directx_devices,
+            invalidate_devices: self.invalidate_devices.clone(),
+            frame_clocks,
             draw_coordinator: self.inner.state.draw_coordinator.clone(),
         })
     }
@@ -344,8 +380,7 @@ impl WindowsPlatform {
             .map(|menu| (menu.name.clone(), menu.description.clone()))
             .collect::<Vec<_>>();
         let recent_workspaces = borrow.recent_workspaces.clone();
-        self.foreground_executor
-            .background_executor()
+        self.background_executor
             .spawn(async move {
                 update_jump_list(&recent_workspaces, &dock_menus).log_err();
             })
@@ -372,13 +407,11 @@ impl WindowsPlatform {
             .map(|menu| (menu.name.clone(), menu.description.clone()))
             .collect::<Vec<_>>();
         let recent_workspaces = jump_list.recent_workspaces.clone();
-        self.foreground_executor
-            .background_executor()
-            .spawn(async move {
-                update_jump_list(&recent_workspaces, &dock_menus)
-                    .log_err()
-                    .unwrap_or_default()
-            })
+        self.background_executor.spawn(async move {
+            update_jump_list(&recent_workspaces, &dock_menus)
+                .log_err()
+                .unwrap_or_default()
+        })
     }
 
     fn find_current_active_window(&self) -> Option<HWND> {
@@ -394,14 +427,14 @@ impl WindowsPlatform {
     }
 
     fn is_windowed(&self) -> bool {
-        self.inner.state.graphics.borrow().is_some()
+        self.inner.state.directx_devices.borrow().is_some()
     }
 
     /// Connects in the initial windowing mode, before the app finishes launching.
     ///
     /// # Panics
     ///
-    /// Panics if graphics can't be initialized, since the app can't start. Starts headless if this
+    /// Panics if DirectX can't be initialized, since the app can't start. Starts headless if this
     /// process can't show windows, for example when started over SSH.
     fn connect_initially(&self) {
         let request = self
@@ -417,107 +450,615 @@ impl WindowsPlatform {
             return;
         }
         self.attach_gpu()
-            .unwrap_or_else(|error| panic!("failed to initialize graphics: {error:#}"));
+            .unwrap_or_else(|error| panic!("failed to initialize DirectX: {error:#}"));
     }
 
+    /// Creates the DirectX devices that windows draw with, and starts vsync.
     fn attach_gpu(&self) -> Result<()> {
-        let graphics = GraphicsSession::new(self.disable_direct_composition)?;
-        let platform_window: SafeHwnd = self.handle.into();
-        let validation_number = WPARAM(self.inner.validation_number);
-        let device_monitor = graphics.device_monitor(move |recovered| {
-            // The UI thread must finish installing this borrowed snapshot before the
-            // monitor resumes. Posting the pointer instead would outlive the borrow.
-            unsafe {
-                SendMessageW(
-                    platform_window.as_raw(),
-                    WM_GPUI_GPU_DEVICE_LOST,
-                    Some(validation_number),
-                    Some(LPARAM(std::ptr::from_ref(recovered) as isize)),
-                );
-            }
-            std::thread::sleep(std::time::Duration::from_millis(200));
-            unsafe {
-                SendMessageW(
-                    platform_window.as_raw(),
-                    WM_GPUI_FORCE_UPDATE_WINDOW,
-                    Some(validation_number),
-                    None,
-                );
-            }
-        });
-        *self.inner.state.graphics.borrow_mut() = Some(graphics);
-        self.begin_vsync_thread(device_monitor);
+        let devices = DirectXDevices::new().context("Creating DirectX devices")?;
+        *self.inner.state.directx_devices.borrow_mut() = Some(devices);
+        if let Err(error) = self.begin_vsync_thread() {
+            self.inner.state.directx_devices.borrow_mut().take();
+            return Err(error);
+        }
         Ok(())
     }
 
-    /// Stops vsync and releases the graphics session. No window may be open.
+    /// Stops vsync and releases the DirectX devices. No window may be open.
     fn detach_gpu(&self) {
-        if let Some(stop) = self.vsync_stop.borrow_mut().take() {
-            // Not joined: the thread can be sending this thread a message. It exits after its
-            // next vsync, and drops its reference to the devices then.
-            stop.store(true, Ordering::Release);
+        // Not joined: a clock can be sending this thread a message. Each
+        // exits once it wakes, and the compositor clock drops its reference
+        // to the devices then.
+        if let Some(clocks) = self.frame_clocks.borrow_mut().take() {
+            clocks.stop();
         }
-        self.inner.state.graphics.borrow_mut().take();
+        self.inner.state.recovery_nudge.borrow_mut().take();
+        self.inner.state.directx_devices.borrow_mut().take();
     }
 
-    fn begin_vsync_thread(&self, mut device_monitor: impl FnMut() -> Result<()> + Send + 'static) {
-        let stop = Arc::new(AtomicBool::new(false));
-        *self.vsync_stop.borrow_mut() = Some(stop.clone());
-        let validation_number = self.inner.validation_number;
-        let all_windows = Arc::downgrade(&self.raw_window_handles);
+    /// Recreates the GPU devices the way a failed resize does, without
+    /// resetting the GPU: what the native recovery tests drive.
+    #[cfg(test)]
+    pub(crate) fn recreate_devices(&self) {
+        self.invalidate_devices.store(true, Ordering::Release);
+        if let Some(clocks) = &*self.frame_clocks.borrow() {
+            clocks.compositor().wake();
+        }
+    }
 
-        self.foreground_executor
-            .background_executor()
-            .dedicated()
-            .name("VSyncProvider")
-            .spawn(move |_| async move {
-                let vsync_provider = VSyncProvider::new();
-                loop {
-                    let signal_source = vsync_provider.wait_for_vsync();
-                    let signal_at = PlatformFrameSignal::capture(gpui_scheduler::Instant::now);
-                    if stop.load(Ordering::Acquire) {
-                        break;
-                    }
-                    if let Err(err) = device_monitor() {
-                        panic!("Device lost: {err}");
-                    }
-                    let Some(all_windows) = all_windows.upgrade() else {
-                        break;
+    /// Starts the clock threads: the compositor clock at once, and a clock
+    /// per monitor once the monitors are enumerated. Each sleeps until a
+    /// window it ticks asks for a frame; see `frame_schedule`.
+    fn begin_vsync_thread(&self) -> Result<()> {
+        let Some(directx_devices) = self.inner.state.directx_devices.borrow().clone() else {
+            return Ok(());
+        };
+        let clocks = FrameClocks::new()?;
+        let all_windows = Arc::downgrade(&self.raw_window_handles);
+        // One cache for every clock thread, so a window moving between
+        // monitors switches clocks at once instead of falling between two
+        // caches that disagree.
+        let monitors: Arc<Mutex<WindowMonitors>> = Arc::default();
+        let display_changed = Arc::new(AtomicBool::new(false));
+        *self.inner.state.recovery_nudge.borrow_mut() = Some(RecoveryNudge {
+            display_changed: display_changed.clone(),
+            compositor: clocks.compositor().clone(),
+        });
+        let recovery = DeviceRecovery {
+            devices: directx_devices,
+            platform_window: self.handle.into(),
+            validation_number: self.inner.validation_number,
+            ui_thread: unsafe { GetCurrentThreadId() },
+            invalidate: self.invalidate_devices.clone(),
+            display_changed,
+            attempts: RecoveryAttempts::default(),
+        };
+
+        std::thread::Builder::new()
+            .name("VSyncProvider".to_owned())
+            .spawn({
+                let (clocks, all_windows, monitors) =
+                    (clocks.clone(), all_windows.clone(), monitors.clone());
+                move || {
+                    set_vsync_thread_id(unsafe { GetCurrentThreadId() });
+                    let watch = DeviceRemovedWatch::new(&recovery.devices.device);
+                    let mut source = ClockSource::Compositor {
+                        provider: VSyncProvider::new(),
+                        recovery,
+                        watch,
                     };
-                    for hwnd in all_windows.read().iter() {
-                        let presentable = is_window_presentable(hwnd.as_raw());
-                        if hwnd.presentable.swap(presentable, Ordering::Relaxed) != presentable {
-                            unsafe {
-                                PostMessageW(
-                                    Some(hwnd.as_raw()),
-                                    WM_GPUI_PRESENTABILITY_CHANGED,
-                                    WPARAM(validation_number),
-                                    LPARAM(0),
-                                )
-                            }
-                            .log_err();
-                        }
-                        if !presentable {
-                            // A hidden, minimized or cloaked window gets no
-                            // frames until it can be seen, as `WindowVisibility::Hidden`
-                            // promises, so don't latch a signal or invalidate it.
-                            // The first vsync that finds it presentable does both.
-                            hwnd.frame_signal.take();
+                    run_clock(
+                        &mut source,
+                        clocks.compositor(),
+                        &clocks,
+                        &all_windows,
+                        &monitors,
+                    );
+                }
+            })
+            .context("spawning the VSyncProvider thread")?;
+
+        // Enumerating the outputs takes milliseconds the first window should
+        // not wait for; the compositor clock covers every window until then,
+        // and afterwards every monitor without a clock of its own: one
+        // without a DXGI output, one plugged in later, a clock that stopped.
+        std::thread::Builder::new()
+            .name("MonitorClocks".to_owned())
+            .spawn({
+                let clocks = clocks.clone();
+                move || {
+                    for clock in MonitorClock::all() {
+                        let monitor = clock.monitor;
+                        let Some(wake) = FrameWake::new()
+                            .context("creating a monitor clock's wake")
+                            .log_err()
+                        else {
                             continue;
+                        };
+                        if !clocks.add_monitor(monitor, wake.clone()) {
+                            return;
                         }
-                        if let Some(signal_at) = signal_at {
-                            hwnd.frame_signal.record(signal_at, signal_source);
-                        }
-                        unsafe {
-                            RedrawWindow(Some(hwnd.as_raw()), None, None, RDW_INVALIDATE)
-                                .ok()
-                                .log_err();
+                        let spawned = std::thread::Builder::new()
+                            .name("MonitorVBlank".to_owned())
+                            .spawn({
+                                let (clocks, all_windows, monitors) =
+                                    (clocks.clone(), all_windows.clone(), monitors.clone());
+                                move || {
+                                    // However the clock ends, its windows
+                                    // fall back to the compositor clock.
+                                    let _registered = RegisteredClock(&clocks, monitor);
+                                    run_clock(
+                                        &mut ClockSource::Monitor(clock),
+                                        &wake,
+                                        &clocks,
+                                        &all_windows,
+                                        &monitors,
+                                    );
+                                }
+                            });
+                        if let Err(error) = spawned {
+                            log::error!(
+                                "failed to spawn a vblank thread, the compositor clock ticks its monitor: {error}"
+                            );
+                            clocks.remove_monitor(monitor);
                         }
                     }
                 }
             })
-            .detach();
+            .log_err();
+        *self.frame_clocks.borrow_mut() = Some(clocks);
+        Ok(())
     }
+}
+
+/// Unregisters a monitor's clock when its thread ends, so that a request is
+/// never left with a clock that will not wake.
+struct RegisteredClock<'a>(&'a FrameClocks, isize);
+
+impl Drop for RegisteredClock<'_> {
+    fn drop(&mut self) {
+        self.0.remove_monitor(self.1);
+    }
+}
+
+/// What the compositor clock needs to recover lost devices.
+struct DeviceRecovery {
+    devices: DirectXDevices,
+    platform_window: SafeHwnd,
+    validation_number: usize,
+    ui_thread: u32,
+    /// Set when a resize failed and the devices must be recreated.
+    invalidate: Arc<AtomicBool>,
+    /// Set when the displays changed, which brings a recovery that is
+    /// backing off forward: a driver that finished installing resets them.
+    display_changed: Arc<AtomicBool>,
+    /// The recoveries that failed since the last one that worked.
+    attempts: RecoveryAttempts,
+}
+
+impl DeviceRecovery {
+    /// Whether the clock has devices to recreate, or to check, at its next
+    /// vblank rather than parking.
+    fn pending(&self, now: std::time::Instant) -> bool {
+        self.display_changed.load(Ordering::Acquire)
+            || self.attempts.due(now, || self.invalidate.load(Ordering::Acquire))
+    }
+}
+
+/// What a clock thread waits on.
+enum ClockSource {
+    /// The compositor's clock, for every window no monitor clock ticks. It
+    /// also owns device loss.
+    Compositor {
+        provider: VSyncProvider,
+        recovery: DeviceRecovery,
+        /// `None` when Windows cannot notify of a removal; the clock then
+        /// polls while parked.
+        watch: Option<DeviceRemovedWatch>,
+    },
+    /// One monitor's vblank.
+    Monitor(MonitorClock),
+}
+
+impl ClockSource {
+    fn id(&self) -> isize {
+        match self {
+            Self::Compositor { .. } => COMPOSITOR_CLOCK,
+            Self::Monitor(clock) => clock.monitor,
+        }
+    }
+
+    fn interval(&self) -> std::time::Duration {
+        match self {
+            Self::Compositor { provider, .. } => provider.interval(),
+            Self::Monitor(clock) => clock.interval(),
+        }
+    }
+
+    fn device_loss(&self) -> DeviceLoss<'_> {
+        match self {
+            Self::Compositor {
+                recovery, watch, ..
+            } => match (recovery.attempts.backoff_until(), watch) {
+                (Some(next_attempt), _) => DeviceLoss::RetryAt(next_attempt),
+                (None, Some(watch)) => DeviceLoss::Watched(watch),
+                (None, None) => DeviceLoss::Polled,
+            },
+            Self::Monitor(_) => DeviceLoss::NotOwned,
+        }
+    }
+
+    /// Whether the clock woke to check the devices rather than for a frame.
+    fn woke_for_devices(&self, reason: WakeReason) -> bool {
+        match self {
+            Self::Compositor { recovery, .. } => {
+                matches!(reason, WakeReason::DeviceRemoved | WakeReason::TimedOut)
+                    || recovery.pending(std::time::Instant::now())
+            }
+            Self::Monitor(_) => false,
+        }
+    }
+
+    /// Whether devices must be recreated before the clock parks. A request
+    /// for that made while the clock was awake (a window's renderer failing
+    /// to resize, which can happen inside the clock's own recovery) is
+    /// dropped with the other signals the clock clears.
+    fn devices_pending(&self) -> bool {
+        match self {
+            Self::Compositor { recovery, .. } => recovery.pending(std::time::Instant::now()),
+            Self::Monitor(_) => false,
+        }
+    }
+
+    /// Waits for the next vblank; `None` once the clock has stopped for good
+    /// (its monitor is gone).
+    fn wait_for_vsync(&self) -> Option<FrameRequestSource> {
+        count(Count::VsyncWait);
+        match self {
+            Self::Compositor { provider, .. } => Some(provider.wait_for_vsync()),
+            Self::Monitor(clock) => {
+                count(Count::MonitorVsyncWait);
+                clock.wait()
+            }
+        }
+    }
+
+    fn recover_lost_devices(
+        &mut self,
+        all_windows: &std::sync::Weak<RwLock<SmallVec<[TrackedWindow; 4]>>>,
+    ) {
+        let Self::Compositor {
+            recovery, watch, ..
+        } = self
+        else {
+            return;
+        };
+        let now = std::time::Instant::now();
+        if recovery.display_changed.swap(false, Ordering::AcqRel) {
+            recovery.attempts.expedite(now);
+        }
+        let asked = recovery.invalidate.swap(false, Ordering::AcqRel);
+        let device = &recovery.devices.device;
+        if !recovery.attempts.due(now, || asked || check_device_lost(device)) {
+            return;
+        }
+        let result = handle_gpu_device_lost(
+            &mut recovery.devices,
+            recovery.platform_window.as_raw(),
+            recovery.validation_number,
+            recovery.ui_thread,
+            all_windows,
+        );
+        // The devices may have been replaced before a step that failed.
+        *watch = DeviceRemovedWatch::new(&recovery.devices.device);
+        let error = match result {
+            Ok(()) => {
+                if let Some(failed) = recovery.attempts.recovered() {
+                    log::info!("Recovered from lost device after {failed} failed attempts");
+                }
+                return;
+            }
+            Err(error) => error,
+        };
+        match recovery.attempts.failed(std::time::Instant::now()) {
+            FailedRecovery::RetryNow { failed } => log::error!(
+                "Failed to recover from lost device (attempt {failed} of \
+                 {FAST_RECOVERY_ATTEMPTS}), trying again: {error:#}"
+            ),
+            FailedRecovery::BackoffStarted { .. } => log::error!(
+                "Failed to recover from lost device {FAST_RECOVERY_ATTEMPTS} times; trying \
+                 again every {SLOW_RECOVERY_INTERVAL:?} until it works: {error:#}"
+            ),
+            FailedRecovery::BackingOff { failed, .. } => log::debug!(
+                "Failed to recover from lost device (attempt {failed}), trying again in \
+                 {SLOW_RECOVERY_INTERVAL:?}: {error:#}"
+            ),
+        }
+    }
+}
+
+/// One clock thread: parks until a window it ticks asks for a frame, then
+/// invalidates the windows whose demand is due at each vblank of `source`.
+/// Returns once the clocks are stopped, the platform is gone, or `source`
+/// stops.
+fn run_clock(
+    source: &mut ClockSource,
+    wake: &FrameWake,
+    clocks: &FrameClocks,
+    all_windows: &std::sync::Weak<RwLock<SmallVec<[TrackedWindow; 4]>>>,
+    monitors: &Mutex<WindowMonitors>,
+) {
+    let clock = source.id();
+    // Reused every vblank so a frame never allocates on this thread.
+    let mut requested = Vec::new();
+    // The earliest frame a window this clock ticks asked for with a deadline.
+    let mut next_deadline = None;
+    // After a vblank that painted, the clock either goes straight to the
+    // next vblank or parks. While frames come back to back (an animation,
+    // dense streaming) waiting is cheaper: parking costs a wake each time
+    // the paint it just asked for re-arms its demand. For a frame on its own
+    // (a notify, a blink, a time animation's step) parking is: waiting costs
+    // a vblank nothing asked for. Which one the frames are doing is learned
+    // as they come.
+    let mut painting = false;
+    let mut next_frame_follows = FollowingFrames::default();
+    // Whether the vblank just processed came straight after one that
+    // painted, and so says whether frames followed it.
+    let mut straight_after_paint = false;
+    let back_to_back = source.interval().max(BACK_TO_BACK_FLOOR);
+    loop {
+        if !painting {
+            // Park until a window asks for a frame. The clock says it is
+            // parked, and until when, before it looks at the windows a last
+            // time: a request made before that found it awake and did not
+            // wake it, and is seen here instead.
+            let Some(windows) = all_windows.upgrade() else {
+                break;
+            };
+            let mut deadline = next_deadline;
+            wake.clear_signal();
+            let park = loop {
+                wake.arm(deadline);
+                let (due, earliest) = earliest_demand(
+                    &windows.read(),
+                    clock,
+                    clocks,
+                    monitors,
+                    std::time::Instant::now(),
+                );
+                if due {
+                    break false;
+                }
+                if earliest == deadline {
+                    break true;
+                }
+                deadline = earliest;
+            };
+            let park = park && !source.devices_pending();
+            // Not kept while parked: the list going away is how the clock
+            // learns the platform did.
+            drop(windows);
+            if park {
+                let parked_at = std::time::Instant::now();
+                let parked_after_paint = straight_after_paint;
+                straight_after_paint = false;
+                // A device removed while parked is noticed here, by
+                // notification or (without one) by a periodic poll.
+                let reason = wake.wait(source.device_loss());
+                wake.disarm();
+                // Woken again within about a frame of a paint, the next
+                // frame followed it back to back.
+                if parked_after_paint {
+                    next_frame_follows.learn(
+                        reason == WakeReason::Requested && parked_at.elapsed() <= back_to_back,
+                    );
+                }
+                if clocks.is_stopped() {
+                    break;
+                }
+                // Woken with nothing due (a deadline moved, a demand an
+                // earlier vblank already took, demand handed to another
+                // clock), the clock sleeps again rather than wait for a
+                // vblank to paint nothing.
+                if !source.woke_for_devices(reason) {
+                    let Some(windows) = all_windows.upgrade() else {
+                        break;
+                    };
+                    // The timer may fire a hair before the deadline it was
+                    // set for.
+                    let now = std::time::Instant::now() + DEADLINE_SLACK;
+                    let (due, deadline) =
+                        earliest_demand(&windows.read(), clock, clocks, monitors, now);
+                    if !due {
+                        next_deadline = deadline;
+                        count(Count::VsyncWaitSkipped);
+                        continue;
+                    }
+                }
+            } else {
+                wake.disarm();
+            }
+        }
+        if clocks.is_stopped() {
+            break;
+        }
+        let Some(signal_source) = source.wait_for_vsync() else {
+            break;
+        };
+        let signal_at = PlatformFrameSignal::capture(gpui_scheduler::Instant::now);
+        if clocks.is_stopped() {
+            break;
+        }
+        source.recover_lost_devices(all_windows);
+        let Some(all_windows) = all_windows.upgrade() else {
+            break;
+        };
+        // Only windows that asked for a frame are painted, so an idle window
+        // costs no main-thread wakeup per vblank. Taking consumes the demand:
+        // GPUI re-arms it after each frame for as long as it still needs
+        // frames. Demand with a deadline is kept until it falls due, give or
+        // take the slack GPUI allows for vsync jitter.
+        let now = std::time::Instant::now() + DEADLINE_SLACK;
+        next_deadline = None;
+        {
+            let windows = all_windows.read();
+            let mut routes = Routes::new(&windows, clocks, monitors);
+            for window in windows.iter() {
+                #[cfg(test)]
+                crate::native_tests::before_frame_request(window.as_raw());
+                let demand = window.frame_request.peek(now);
+                if demand == FrameDemand::None || !routes.ticks(clock, window, demand) {
+                    continue;
+                }
+                match window.frame_request.take(now) {
+                    FrameDemand::Due => {
+                        window.frame_request.served_by(clock);
+                        requested.push((
+                            window.handle,
+                            window.frame_request.clone(),
+                            window.frame_signal.clone(),
+                        ));
+                    }
+                    FrameDemand::NotBefore(due_at) => {
+                        next_deadline = Some(
+                            next_deadline
+                                .map_or(due_at, |next: std::time::Instant| next.min(due_at)),
+                        );
+                    }
+                    FrameDemand::None => {}
+                }
+            }
+        }
+        drop(all_windows);
+        let painted = !requested.is_empty();
+        if !painted {
+            count(Count::VsyncWithoutPaint);
+        }
+        if straight_after_paint {
+            next_frame_follows.learn(painted);
+        }
+        painting = painted && next_frame_follows.likely();
+        straight_after_paint = painted;
+        for (hwnd, frame_request, frame_signal) in requested.drain(..) {
+            invalidate_for_frame(hwnd, &frame_request, &frame_signal, signal_at, signal_source);
+        }
+    }
+}
+
+/// Which clock ticks each window with demand, for one look at the windows:
+/// the clock of the fastest monitor the window is on, or the compositor
+/// clock for a monitor without one.
+struct Routes<'a> {
+    windows: &'a [TrackedWindow],
+    clocks: &'a FrameClocks,
+    monitors: &'a Mutex<WindowMonitors>,
+    /// Locked on the first window with demand, so an idle look costs no
+    /// lookup.
+    locked: Option<parking_lot::MutexGuard<'a, WindowMonitors>>,
+    now: std::time::Instant,
+}
+
+impl<'a> Routes<'a> {
+    fn new(
+        windows: &'a [TrackedWindow],
+        clocks: &'a FrameClocks,
+        monitors: &'a Mutex<WindowMonitors>,
+    ) -> Self {
+        Self {
+            windows,
+            clocks,
+            monitors,
+            locked: None,
+            now: std::time::Instant::now(),
+        }
+    }
+
+    /// Whether `clock` ticks `window`. If another clock does, the window's
+    /// `demand` is handed to it, and its requests go there from now on.
+    fn ticks(&mut self, clock: isize, window: &TrackedWindow, demand: FrameDemand) -> bool {
+        let windows = self.windows;
+        let monitors = self.locked.get_or_insert_with(|| {
+            let mut monitors = self.monitors.lock();
+            monitors.retain(|raw| windows.iter().any(|window| window.as_raw().0 as isize == raw));
+            monitors
+        });
+        let owner = self.clocks.clock_for(monitors.of(window.as_raw(), self.now));
+        if owner == clock {
+            return true;
+        }
+        window.frame_request.hand_to(owner, demand);
+        false
+    }
+}
+
+/// How often a paint has been followed by another frame within about a
+/// refresh, recently: a running average, so that a few frames of a new
+/// pattern are enough to change what a clock does after a paint.
+#[derive(Default)]
+struct FollowingFrames(f32);
+
+impl FollowingFrames {
+    fn learn(&mut self, followed: bool) {
+        self.0 = self.0 * 0.75 + if followed { 0.25 } else { 0.0 };
+    }
+
+    fn likely(&self) -> bool {
+        self.0 >= 0.5
+    }
+}
+
+/// The shortest park after which the next frame still counts as following
+/// the last one back to back: a frame's paint can take longer than a
+/// refresh of a fast display without the animation having stopped.
+const BACK_TO_BACK_FLOOR: std::time::Duration = std::time::Duration::from_millis(8);
+
+/// How far ahead of a deadline a clock counts it as due once woken: a
+/// waitable timer can fire a little early, and the vblank waited for next
+/// lands after the deadline anyway.
+const DEADLINE_SLACK: std::time::Duration = std::time::Duration::from_millis(1);
+
+/// Whether the demand of any window `clock` ticks is due at `now`, and the
+/// earliest deadline of those deferred, without consuming anything. Demand
+/// of windows another clock ticks is handed to that clock.
+fn earliest_demand(
+    windows: &[TrackedWindow],
+    clock: isize,
+    clocks: &FrameClocks,
+    monitors: &Mutex<WindowMonitors>,
+    now: std::time::Instant,
+) -> (bool, Option<std::time::Instant>) {
+    let mut routes = Routes::new(windows, clocks, monitors);
+    let mut due = false;
+    let mut deadline: Option<std::time::Instant> = None;
+    // Every window is looked at, even once one is due, so that demand for
+    // another clock is handed on now rather than after this clock's vblank.
+    for window in windows {
+        let demand = window.frame_request.peek(now);
+        if demand == FrameDemand::None || !routes.ticks(clock, window, demand) {
+            continue;
+        }
+        match demand {
+            FrameDemand::Due => due = true,
+            FrameDemand::NotBefore(due_at) => {
+                deadline = Some(deadline.map_or(due_at, |earliest| earliest.min(due_at)));
+            }
+            FrameDemand::None => {}
+        }
+    }
+    (due, if due { None } else { deadline })
+}
+
+/// Asks a window that wanted a frame to paint. Runs with the window list
+/// unlocked, like every call the worker makes to a window.
+fn invalidate_for_frame(
+    hwnd: SafeHwnd,
+    frame_request: &FrameRequest,
+    frame_signal: &PlatformFrameSignal,
+    signal_at: Option<gpui_scheduler::Instant>,
+    signal_source: FrameRequestSource,
+) {
+    // Destroyed after its demand was taken.
+    if frame_request.is_closed() {
+        return;
+    }
+    unsafe {
+        if let Some(signal_at) = signal_at {
+            if IsWindowVisible(hwnd.as_raw()).as_bool() && !IsIconic(hwnd.as_raw()).as_bool() {
+                frame_signal.record(signal_at, signal_source);
+            } else {
+                // Hidden windows may not consume WM_PAINT until shown again.
+                frame_signal.take();
+            }
+        }
+        // A hidden or minimized window keeps its update region until it is
+        // shown, so its frame is not lost while the worker sleeps.
+        RedrawWindow(Some(hwnd.as_raw()), None, None, RDW_INVALIDATE)
+            .ok()
+            .log_err();
+    }
+    count(Count::Invalidation);
+    #[cfg(test)]
+    crate::native_tests::paint_invalidated(hwnd.as_raw());
 }
 
 fn encode_restart_arguments(arguments: &[OsString]) -> OsString {
@@ -559,6 +1100,10 @@ impl Platform for WindowsPlatform {
             os: gpui::OperatingSystem::Windows,
             target: gpui::PlatformTarget::Native,
         }
+    }
+
+    fn background_executor(&self) -> BackgroundExecutor {
+        self.background_executor.clone()
     }
 
     fn foreground_executor(&self) -> ForegroundExecutor {
@@ -610,7 +1155,24 @@ impl Platform for WindowsPlatform {
 
         let mut msg = MSG::default();
         unsafe {
-            while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            loop {
+                // `GetMessageW` is where the main thread sleeps, so this is the
+                // one point at which it is reliably between units of work
+                // rather than mid-frame -- but only when it is actually about
+                // to sleep. With messages still queued it returns at once, and
+                // announcing there would land the hook between two messages of
+                // the same burst; a hook that paces itself would then spend its
+                // budget mid-burst and skip the genuine idle point after it.
+                // The MFC-style `PM_NOREMOVE` peek is the conventional
+                // "is the queue empty" test. See `gpui::set_thread_idle_hook`.
+                if !PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE).as_bool() {
+                    gpui::thread_idle();
+                }
+                if !GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                    break;
+                }
+                // Only a GPUI window's keystrokes go through the accelerator
+                // path; a hosted native child (a WebView2) keeps its own.
                 if !self.inner.translate_accelerator(&msg) {
                     _ = TranslateMessage(&msg);
                     DispatchMessageW(&msg);
@@ -666,13 +1228,13 @@ impl Platform for WindowsPlatform {
             return;
         };
         let script = r#"
-            $pidToWaitFor = $env:GPUI_RESTART_PID
-            $exePath = $env:GPUI_RESTART_EXECUTABLE
-            $argumentList = $env:GPUI_RESTART_ARGUMENTS
+            $pidToWaitFor = $env:ZED_RESTART_PID
+            $exePath = $env:ZED_RESTART_EXECUTABLE
+            $argumentList = $env:ZED_RESTART_ARGUMENTS
 
-            [Environment]::SetEnvironmentVariable("GPUI_RESTART_PID", $null)
-            [Environment]::SetEnvironmentVariable("GPUI_RESTART_EXECUTABLE", $null)
-            [Environment]::SetEnvironmentVariable("GPUI_RESTART_ARGUMENTS", $null)
+            [Environment]::SetEnvironmentVariable("ZED_RESTART_PID", $null)
+            [Environment]::SetEnvironmentVariable("ZED_RESTART_EXECUTABLE", $null)
+            [Environment]::SetEnvironmentVariable("ZED_RESTART_ARGUMENTS", $null)
 
             while ($true) {
                 $process = Get-Process -Id $pidToWaitFor -ErrorAction SilentlyContinue
@@ -704,9 +1266,9 @@ impl Platform for WindowsPlatform {
                 command
                     .arg("-command")
                     .arg(script)
-                    .env("GPUI_RESTART_PID", pid.to_string())
-                    .env("GPUI_RESTART_EXECUTABLE", app_path)
-                    .env("GPUI_RESTART_ARGUMENTS", arguments);
+                    .env("ZED_RESTART_PID", pid.to_string())
+                    .env("ZED_RESTART_EXECUTABLE", app_path)
+                    .env("ZED_RESTART_ARGUMENTS", arguments);
                 #[allow(
                     clippy::disallowed_methods,
                     reason = "We are restarting ourselves, using std command thus is fine"
@@ -751,6 +1313,18 @@ impl Platform for WindowsPlatform {
             .set(Some(callback));
     }
 
+    #[cfg(feature = "screen-capture")]
+    fn is_screen_capture_supported(&self) -> bool {
+        true
+    }
+
+    #[cfg(feature = "screen-capture")]
+    fn screen_capture_sources(
+        &self,
+    ) -> futures::channel::oneshot::Receiver<Result<Vec<Rc<dyn ScreenCaptureSource>>>> {
+        gpui::scap_screen_capture::scap_screen_sources(&self.foreground_executor)
+    }
+
     fn active_window(&self) -> Option<AnyWindowHandle> {
         let active_window_hwnd = unsafe { GetActiveWindow() };
         self.window_from_hwnd(active_window_hwnd)
@@ -762,13 +1336,27 @@ impl Platform for WindowsPlatform {
         handle: AnyWindowHandle,
         options: WindowParams,
     ) -> Result<Box<dyn PlatformWindow>> {
-        let window = WindowsWindow::new(handle, options, self.generate_creation_info()?)?;
+        let frame_clocks = match &*self.frame_clocks.borrow() {
+            Some(clocks) if self.is_windowed() => clocks.clone(),
+            _ => return Err(anyhow!("cannot open windows while headless")),
+        };
+        let bounds = options.window_bounds;
+        let window = WindowsWindow::new(handle, options, self.generate_creation_info(frame_clocks)?)?;
+        match bounds {
+            WindowBounds::Fullscreen(_) => window.toggle_fullscreen(),
+            WindowBounds::Maximized(_) => window.zoom(),
+            WindowBounds::Windowed(_) => {}
+        }
         let handle = window.get_raw_handle();
+        window.state.registered_with_platform.set(true);
         self.raw_window_handles.write().push(TrackedWindow {
             handle: handle.into(),
+            frame_request: window.state.frame_request.clone(),
             frame_signal: window.state.frame_signal.clone(),
-            presentable: AtomicBool::new(false),
         });
+        // The first frame, and any demand raised while the window was created,
+        // before the worker could see it in the list.
+        window.state.frame_request.request_and_wake();
 
         Ok(Box::new(window))
     }
@@ -782,8 +1370,7 @@ impl Platform for WindowsPlatform {
             return;
         }
         let url_string = url.to_string();
-        self.foreground_executor
-            .background_executor()
+        self.foreground_executor.background_executor()
             .spawn(async move {
                 open_target(&url_string)
                     .with_context(|| format!("Opening url: {}", url_string))
@@ -835,8 +1422,7 @@ impl Platform for WindowsPlatform {
             return;
         }
         let path = path.to_path_buf();
-        self.foreground_executor
-            .background_executor()
+        self.foreground_executor.background_executor()
             .spawn(async move {
                 open_target_in_explorer(&path)
                     .with_context(|| format!("Revealing path {} in explorer", path.display()))
@@ -850,8 +1436,7 @@ impl Platform for WindowsPlatform {
             return;
         }
         let path = path.to_path_buf();
-        self.foreground_executor
-            .background_executor()
+        self.foreground_executor.background_executor()
             .spawn(async move {
                 open_target(&path)
                     .with_context(|| format!("Opening {} with system", path.display()))
@@ -1066,8 +1651,7 @@ impl Platform for WindowsPlatform {
             .encode_utf16()
             .chain(Some(0))
             .collect_vec();
-        let executor = self.foreground_executor.background_executor();
-        executor.spawn(async move {
+        self.foreground_executor.background_executor().spawn(async move {
             let credentials = CREDENTIALW {
                 LastWritten: unsafe { GetSystemTimeAsFileTime() },
                 Flags: CRED_FLAGS(0),
@@ -1096,8 +1680,7 @@ impl Platform for WindowsPlatform {
             .encode_utf16()
             .chain(Some(0))
             .collect_vec();
-        let executor = self.foreground_executor.background_executor();
-        executor.spawn(async move {
+        self.foreground_executor.background_executor().spawn(async move {
             let mut credentials: *mut CREDENTIALW = std::ptr::null_mut();
             let result = unsafe {
                 CredReadW(
@@ -1133,8 +1716,7 @@ impl Platform for WindowsPlatform {
             .encode_utf16()
             .chain(Some(0))
             .collect_vec();
-        let executor = self.foreground_executor.background_executor();
-        executor.spawn(async move {
+        self.foreground_executor.background_executor().spawn(async move {
             unsafe {
                 CredDeleteW(
                     PCWSTR::from_raw(target_name.as_ptr()),
@@ -1172,16 +1754,16 @@ impl Platform for WindowsPlatform {
 }
 
 impl WindowsPlatformInner {
-    fn new(
-        context: &mut PlatformWindowCreateContext,
-        dispatcher: Arc<WindowsDispatcher>,
-    ) -> Result<Rc<Self>> {
-        let state = WindowsPlatformState::new();
+    fn new(context: &mut PlatformWindowCreateContext) -> Result<Rc<Self>> {
+        let state = WindowsPlatformState::new(context.directx_devices.take());
         Ok(Rc::new(Self {
             state,
             raw_window_handles: context.raw_window_handles.clone(),
-            foreground_executor: ForegroundExecutor::new(dispatcher.clone()),
-            dispatcher,
+            dispatcher: context
+                .dispatcher
+                .as_ref()
+                .context("missing dispatcher")?
+                .clone(),
             validation_number: context.validation_number,
             main_receiver: context
                 .main_receiver
@@ -1229,15 +1811,14 @@ impl WindowsPlatformInner {
         lparam: LPARAM,
     ) -> LRESULT {
         let handled = match msg {
-            WM_GPUI_TASK_DISPATCHED_ON_MAIN_THREAD
+            WM_GPUI_CLOSE_ONE_WINDOW
+            | WM_GPUI_TASK_DISPATCHED_ON_MAIN_THREAD
             | WM_GPUI_DOCK_MENU_ACTION
-            | WM_GPUI_KEYBOARD_LAYOUT_CHANGED => self.handle_gpui_events(msg, wparam, lparam),
-            #[cfg(feature = "d3d11")]
-            WM_GPUI_FORCE_UPDATE_WINDOW | WM_GPUI_GPU_DEVICE_LOST => {
-                self.handle_gpui_events(msg, wparam, lparam)
-            }
+            | WM_GPUI_KEYBOARD_LAYOUT_CHANGED
+            | WM_GPUI_DISPLAYS_CHANGED
+            | WM_GPUI_GPU_DEVICE_LOST => self.handle_gpui_events(msg, wparam, lparam),
             WM_POWERBROADCAST => self.handle_power_broadcast(wparam, lparam),
-            WM_DISPLAYCHANGE => self.handle_display_change(),
+            WM_DISPLAYCHANGE => self.handle_display_change(handle),
             WM_QUERYENDSESSION => Some(1),
             WM_ENDSESSION if wparam.0 != 0 => self.handle_end_session(),
             _ => None,
@@ -1255,32 +1836,42 @@ impl WindowsPlatformInner {
             return None;
         }
         match message {
-            #[cfg(feature = "d3d11")]
-            WM_GPUI_FORCE_UPDATE_WINDOW => {
-                self.broadcast_recovery_message(message, lparam);
+            WM_GPUI_CLOSE_ONE_WINDOW => {
+                self.close_one_window(HWND(lparam.0 as _));
                 Some(0)
             }
             WM_GPUI_TASK_DISPATCHED_ON_MAIN_THREAD => self.run_foreground_task(),
             WM_GPUI_DOCK_MENU_ACTION => self.handle_dock_action_event(lparam.0 as _),
             WM_GPUI_KEYBOARD_LAYOUT_CHANGED => self.handle_keyboard_layout_change(),
-            #[cfg(feature = "d3d11")]
+            WM_GPUI_DISPLAYS_CHANGED => self.handle_displays_changed(),
             WM_GPUI_GPU_DEVICE_LOST => self.handle_device_lost(lparam),
             _ => unreachable!(),
         }
     }
 
-    fn handle_display_change(self: &Rc<Self>) -> Option<isize> {
+    fn handle_display_change(&self, handle: HWND) -> Option<isize> {
         // Broadcasts can be delivered while the app is mid-update, e.g. inside a
-        // COM call, so run the callback from a foreground task instead.
-        let this = self.clone();
-        self.foreground_executor
-            .spawn(async move {
-                this.with_callback(
-                    |callbacks| &callbacks.displays_changed,
-                    |callback| callback(),
-                )
-            })
-            .detach();
+        // COM call, so report the change from the message loop instead.
+        unsafe {
+            PostMessageW(
+                Some(handle),
+                WM_GPUI_DISPLAYS_CHANGED,
+                WPARAM(self.validation_number),
+                LPARAM(0),
+            )
+            .log_err();
+        }
+        Some(0)
+    }
+
+    fn handle_displays_changed(&self) -> Option<isize> {
+        if let Some(nudge) = &*self.state.recovery_nudge.borrow() {
+            nudge.displays_changed();
+        }
+        self.with_callback(
+            |callbacks| &callbacks.displays_changed,
+            |callback| callback(),
+        );
         Some(0)
     }
 
@@ -1302,10 +1893,31 @@ impl WindowsPlatformInner {
         Some(0)
     }
 
-    pub(crate) fn unregister_window(&self, hwnd: HWND) {
-        if let Some(windows) = self.raw_window_handles.upgrade() {
-            windows.write().retain(|window| window.as_raw() != hwnd);
-        }
+    fn close_one_window(&self, target_window: HWND) -> bool {
+        let Some(all_windows) = self.raw_window_handles.upgrade() else {
+            log::error!("Failed to upgrade raw window handles");
+            return false;
+        };
+        let mut lock = all_windows.write();
+        // Upstream asserts that a close request always names a registered
+        // window; `WindowsWindowState::registered_with_platform` is what keeps
+        // that true here, by not posting the request at all for a window whose
+        // creation failed before `open_window` could register it. The handle
+        // value can already name a newer window, so the destroyed entry (its
+        // request was closed in `WM_DESTROY`) is the one to remove.
+        let index = lock
+            .iter()
+            .position(|handle| {
+                handle.as_raw() == target_window && handle.frame_request.is_closed()
+            })
+            .or_else(|| {
+                lock.iter()
+                    .position(|handle| handle.as_raw() == target_window)
+            })
+            .unwrap();
+        lock.remove(index);
+
+        lock.is_empty()
     }
 
     #[inline]
@@ -1339,16 +1951,7 @@ impl WindowsPlatformInner {
                         process_message(&msg);
                     }
                     // Allow the main loop to process other gpui events before going back into `run_foreground_task`
-                    unsafe {
-                        if let Err(_) = PostMessageW(
-                            Some(self.dispatcher.platform_window_handle.as_raw()),
-                            WM_GPUI_TASK_DISPATCHED_ON_MAIN_THREAD,
-                            WPARAM(self.validation_number),
-                            LPARAM(0),
-                        ) {
-                            self.dispatcher.wake_posted.store(false, Ordering::Release);
-                        };
-                    }
+                    self.dispatcher.repost_wake();
                     break 'tasks;
                 }
                 let mut main_receiver = self.main_receiver.clone();
@@ -1370,6 +1973,17 @@ impl WindowsPlatformInner {
                 }
                 _ => break 'tasks,
             }
+        }
+
+        // Re-stamp the depth at drain exit: the enqueue-side stamp goes stale
+        // downward once the queue empties and nothing new is sent, which
+        // would make an idle-time crash report claim a deep queue.
+        let queued = self.main_receiver.len();
+        gpui::queue::MAIN_THREAD_QUEUE_DEPTH.store(queued, Ordering::Relaxed);
+        if queued == 0 {
+            // Draining to empty is the only proof the starvation ended, and so
+            // the only safe point to re-arm the runaway-queue alarm.
+            self.dispatcher.rearm_queue_alarm();
         }
 
         Some(0)
@@ -1402,76 +2016,39 @@ impl WindowsPlatformInner {
         Some(0)
     }
 
-    fn handle_power_broadcast(self: &Rc<Self>, wparam: WPARAM, lparam: LPARAM) -> Option<isize> {
-        let event = wparam.0 as u32;
-        let project: fn(&PlatformCallbacks) -> &Cell<Option<Box<dyn FnMut()>>> = match event {
-            PBT_APMSUSPEND => |callbacks| &callbacks.system_sleep,
-            PBT_APMRESUMEAUTOMATIC => |callbacks| &callbacks.system_wake,
-            // The setting behind `lparam` is only valid during this broadcast,
-            // so it is read now and only the callback runs later.
-            PBT_POWERSETTINGCHANGE => match unsafe { power_saving_status(lparam) } {
-                Some(enabled) if self.state.low_power_mode_enabled.replace(enabled) != enabled => {
-                    |callbacks| &callbacks.low_power_mode_change
+    fn handle_power_broadcast(&self, wparam: WPARAM, lparam: LPARAM) -> Option<isize> {
+        match wparam.0 as u32 {
+            PBT_APMSUSPEND => {
+                self.with_callback(|callbacks| &callbacks.system_sleep, |callback| callback());
+            }
+            PBT_APMRESUMEAUTOMATIC => {
+                self.with_callback(|callbacks| &callbacks.system_wake, |callback| callback());
+            }
+            PBT_POWERSETTINGCHANGE => {
+                if let Some(enabled) = unsafe { power_saving_status(lparam) } {
+                    if self.state.low_power_mode_enabled.replace(enabled) != enabled {
+                        self.with_callback(
+                            |callbacks| &callbacks.low_power_mode_change,
+                            |callback| callback(),
+                        );
+                    }
                 }
-                _ => return Some(1),
-            },
-            _ => return Some(1),
-        };
-        // Broadcasts can be delivered while the app is mid-update, e.g. inside a
-        // COM call, so run the callback from a foreground task instead. As on
-        // macOS, this means the system no longer waits for the sleep callback.
-        let this = self.clone();
-        self.foreground_executor
-            .spawn(async move { this.with_callback(project, |callback| callback()) })
-            .detach();
+            }
+            _ => {}
+        }
         Some(1)
     }
 
-    #[cfg(feature = "d3d11")]
     fn handle_device_lost(&self, lparam: LPARAM) -> Option<isize> {
-        let graphics = unsafe { (lparam.0 as *const GraphicsSession).as_ref()? };
-        // A detached monitor can finish recovery after a new session has started.
-        if !self
-            .state
-            .graphics
-            .borrow()
-            .as_ref()
-            .is_some_and(|active| active.same_session(graphics))
-        {
-            return Some(0);
+        let directx_devices = lparam.0 as *const DirectXDevices;
+        let directx_devices = unsafe { &*directx_devices };
+        let mut current = self.state.directx_devices.borrow_mut();
+        // The platform may have switched to headless while the device was being recovered.
+        if current.is_some() {
+            *current = Some(directx_devices.clone());
         }
-        self.state.graphics.replace(Some(graphics.clone()));
-        self.broadcast_recovery_message(WM_GPUI_GPU_DEVICE_LOST, lparam);
-        Some(0)
-    }
 
-    #[cfg(feature = "d3d11")]
-    fn broadcast_recovery_message(&self, message: u32, lparam: LPARAM) {
-        let Some(windows) = self.raw_window_handles.upgrade() else {
-            return;
-        };
-        // A recovery callback can re-enter teardown. Never hold the registry lock
-        // while dispatching, or send to an HWND recycled since the snapshot.
-        let windows: SmallVec<[_; 4]> = windows
-            .read()
-            .iter()
-            .filter_map(|window| {
-                let hwnd = window.as_raw();
-                Some((hwnd, window_from_hwnd(hwnd)?))
-            })
-            .collect();
-        for (hwnd, window) in windows {
-            if !window.destroyed.get() {
-                unsafe {
-                    SendMessageW(
-                        hwnd,
-                        message,
-                        Some(WPARAM(self.validation_number)),
-                        Some(lparam),
-                    )
-                };
-            }
-        }
+        Some(0)
     }
 }
 
@@ -1494,8 +2071,11 @@ unsafe fn power_saving_status(lparam: LPARAM) -> Option<bool> {
 
 impl Drop for WindowsPlatform {
     fn drop(&mut self) {
-        if let Some(stop) = self.vsync_stop.borrow_mut().take() {
-            stop.store(true, Ordering::Release);
+        // Not joined: a clock can be sending this thread a message. Each
+        // exits once it wakes, and the compositor clock drops its reference
+        // to the devices then.
+        if let Some(clocks) = self.frame_clocks.borrow_mut().take() {
+            clocks.stop();
         }
         unsafe {
             if let Some(notification) = self.suspend_resume_notification.borrow_mut().take() {
@@ -1522,9 +2102,14 @@ pub(crate) struct WindowCreationInfo {
     pub(crate) validation_number: usize,
     pub(crate) main_receiver: PriorityQueueReceiver<RunnableVariant>,
     pub(crate) platform_window_handle: HWND,
-    pub(crate) platform: Weak<WindowsPlatformInner>,
     pub(crate) windows_build_number: u32,
-    pub(crate) graphics: GraphicsSession,
+    pub(crate) disable_direct_composition: bool,
+    pub(crate) directx_devices: DirectXDevices,
+    /// Flag to instruct the `VSyncProvider` thread to invalidate the directx devices
+    /// as resizing them has failed, causing us to have lost at least the render target.
+    pub(crate) invalidate_devices: Arc<AtomicBool>,
+    /// Wakes the clock that ticks the window when it asks for a frame.
+    pub(crate) frame_clocks: Arc<FrameClocks>,
     /// Shared with [`WindowsPlatformState::draw_coordinator`] and every other window.
     pub(crate) draw_coordinator: Rc<DrawCoordinator>,
 }
@@ -1535,6 +2120,8 @@ struct PlatformWindowCreateContext {
     validation_number: usize,
     main_sender: Option<PriorityQueueSender<RunnableVariant>>,
     main_receiver: Option<PriorityQueueReceiver<RunnableVariant>>,
+    directx_devices: Option<DirectXDevices>,
+    dispatcher: Option<Arc<WindowsDispatcher>>,
 }
 
 fn has_package_identity() -> bool {
@@ -1721,7 +2308,6 @@ fn file_save_dialog(
 }
 
 fn load_icon() -> Result<HICON> {
-    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     let module = unsafe { GetModuleHandleW(None).context("unable to get module handle")? };
     let handle = unsafe {
         LoadImageW(
@@ -1741,6 +2327,19 @@ fn load_icon() -> Result<HICON> {
 fn should_auto_hide_scrollbars() -> Result<bool> {
     let ui_settings = UISettings::new()?;
     Ok(ui_settings.AutoHideScrollBars()?)
+}
+
+fn check_device_lost(device: &ID3D11Device) -> bool {
+    let device_state = unsafe { device.GetDeviceRemovedReason() };
+    match device_state {
+        Ok(_) => false,
+        Err(err) => {
+            #[cfg(test)]
+            crate::native_tests::device_removed(err.code().0);
+            log::error!("DirectX device lost detected: {:?}", err);
+            true
+        }
+    }
 }
 
 /// Checks that this process can show windows in the session `environment` names.
@@ -1786,6 +2385,122 @@ fn is_window_station_visible() -> bool {
     result.is_ok() && flags.dwFlags & WSF_VISIBLE as u32 != 0
 }
 
+/// The open windows at one moment, copied out of the platform's list so that
+/// the list is not locked while the caller talks to them.
+fn snapshot_windows(
+    all_windows: &RwLock<SmallVec<[TrackedWindow; 4]>>,
+) -> SmallVec<[(SafeHwnd, Arc<FrameRequest>); 4]> {
+    all_windows
+        .read()
+        .iter()
+        .filter(|window| !window.frame_request.is_closed())
+        .map(|window| (window.handle, window.frame_request.clone()))
+        .collect()
+}
+
+/// Synchronously sends `message` to each window of `windows` that is still
+/// open, returning how many answered [`DEVICE_REBUILD_FAILED`].
+///
+/// Must be called with the window list unlocked. `SendMessageW` blocks until
+/// the UI thread handles the message, and the UI thread takes the list for
+/// writing whenever a window opens or closes: holding even a read lock across
+/// the send leaves each thread waiting on the other. A window destroyed (or
+/// whose handle value was reused by another thread's window) since the
+/// snapshot is skipped; one destroyed during the send makes `SendMessageW`
+/// fail harmlessly, and the receiving window checks `validation_number`.
+fn send_to_windows(
+    windows: &[(SafeHwnd, Arc<FrameRequest>)],
+    ui_thread: u32,
+    message: u32,
+    validation_number: usize,
+    lparam: Option<LPARAM>,
+) -> usize {
+    let mut failed = 0;
+    for (hwnd, frame_request) in windows {
+        if frame_request.is_closed()
+            || unsafe { GetWindowThreadProcessId(hwnd.as_raw(), None) } != ui_thread
+        {
+            continue;
+        }
+        #[cfg(test)]
+        crate::native_tests::recovery_sending();
+        let result = unsafe {
+            SendMessageW(
+                hwnd.as_raw(),
+                message,
+                Some(WPARAM(validation_number)),
+                lparam,
+            )
+        };
+        if result.0 == DEVICE_REBUILD_FAILED {
+            failed += 1;
+        }
+    }
+    failed
+}
+
+fn handle_gpu_device_lost(
+    directx_devices: &mut DirectXDevices,
+    platform_window: HWND,
+    validation_number: usize,
+    ui_thread: u32,
+    all_windows: &std::sync::Weak<RwLock<SmallVec<[TrackedWindow; 4]>>>,
+) -> Result<()> {
+    #[cfg(test)]
+    crate::native_tests::recovery_started();
+    // Here we wait a bit to ensure the system has time to recover from the device lost state.
+    // If we don't wait, the final drawing result will be blank.
+    std::thread::sleep(std::time::Duration::from_millis(350));
+
+    *directx_devices = try_to_recover_from_device_lost(|| {
+        DirectXDevices::new().context("Failed to recreate new DirectX devices after device lost")
+    })?;
+    log::info!("DirectX devices successfully recreated.");
+
+    let lparam = LPARAM(directx_devices as *const _ as _);
+    unsafe {
+        SendMessageW(
+            platform_window,
+            WM_GPUI_GPU_DEVICE_LOST,
+            Some(WPARAM(validation_number)),
+            Some(lparam),
+        );
+    }
+
+    // Taken after the platform window has the new devices: a window opened
+    // from here on is created with them, so missing it here is harmless.
+    let Some(windows) = all_windows.upgrade().map(|all_windows| snapshot_windows(&all_windows))
+    else {
+        return Ok(());
+    };
+    let failed = send_to_windows(
+        &windows,
+        ui_thread,
+        WM_GPUI_GPU_DEVICE_LOST,
+        validation_number,
+        Some(lparam),
+    );
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    send_to_windows(
+        &windows,
+        ui_thread,
+        WM_GPUI_FORCE_UPDATE_WINDOW,
+        validation_number,
+        None,
+    );
+    #[cfg(test)]
+    crate::native_tests::recovery_finished();
+    // Recovered again, the devices are offered to every window, so one whose
+    // renderer failed to rebuild is retried with the others.
+    if failed > 0 {
+        return Err(anyhow!(
+            "{failed} of {} windows failed to rebuild their renderers on the new devices",
+            windows.len()
+        ));
+    }
+    Ok(())
+}
+
 const PLATFORM_WINDOW_CLASS_NAME: PCWSTR = w!("Zed::PlatformWindow");
 
 fn register_platform_window_class() {
@@ -1812,13 +2527,13 @@ unsafe extern "system" fn window_procedure(
             creation_context.inner = Some(Err(anyhow!("missing main sender")));
             return LRESULT(0);
         };
-        let dispatcher = Arc::new(WindowsDispatcher::new(
+        creation_context.dispatcher = Some(Arc::new(WindowsDispatcher::new(
             main_sender,
             hwnd,
             creation_context.validation_number,
-        ));
+        )));
 
-        return match WindowsPlatformInner::new(creation_context, dispatcher) {
+        return match WindowsPlatformInner::new(creation_context) {
             Ok(inner) => {
                 let weak = Box::new(Rc::downgrade(&inner));
                 unsafe { set_window_long(hwnd, GWLP_USERDATA, Box::into_raw(weak) as isize) };
@@ -1906,58 +2621,6 @@ mod tests {
 
     use super::{encode_restart_arguments, username_and_password};
 
-    #[cfg(not(feature = "d3d11"))]
-    #[test]
-    fn test_platform_runs_headless_without_d3d11() -> anyhow::Result<()> {
-        use std::{cell::RefCell, rc::Rc};
-
-        use anyhow::Context as _;
-        use gpui::{
-            AppContext, Application, Empty, GraphicalEnvironment, WindowOptions, WindowingRequest,
-        };
-        use windows::Win32::UI::WindowsAndMessaging::PostQuitMessage;
-
-        use super::{WINDOWING_REQUIRES_D3D11, WindowsPlatform};
-
-        let error = WindowsPlatform::new(false)
-            .err()
-            .context("non-headless construction should fail without d3d11")?;
-        assert_eq!(error.to_string(), WINDOWING_REQUIRES_D3D11);
-        let platform = Rc::new(WindowsPlatform::new(true)?);
-        let environment = GraphicalEnvironment::detect();
-        let outcome = Rc::new(RefCell::new(None));
-        Application::with_platform(platform).run({
-            let outcome = outcome.clone();
-            move |cx| {
-                let headless = cx.graphical_environment().is_none();
-                let windowing = cx.request_windowing(WindowingRequest::Windowed(environment));
-                let window = cx.open_window(WindowOptions::default(), |_, cx| cx.new(|_| Empty));
-                cx.foreground_executor()
-                    .spawn(async move {
-                        let windowing = windowing.await;
-                        let window = window.await;
-                        *outcome.borrow_mut() = Some((headless, windowing, window));
-                        unsafe { PostQuitMessage(0) };
-                    })
-                    .detach();
-            }
-        });
-
-        let (headless, windowing, window) = outcome.take().context("launch task did not run")?;
-        assert!(headless);
-        assert_eq!(
-            windowing.expect_err("windowing should fail").to_string(),
-            "a platform created headless can't switch windowing modes",
-        );
-        assert_eq!(
-            window
-                .expect_err("opening a window should fail")
-                .to_string(),
-            "cannot open windows while headless",
-        );
-        Ok(())
-    }
-
     #[test]
     fn test_read_credential_with_username() {
         assert_eq!(
@@ -2009,101 +2672,6 @@ mod tests {
         unsafe { CredFree(credentials as *const _ as _) };
         unsafe { CredDeleteW(target_name, CRED_TYPE_GENERIC, None) }.unwrap();
         result.unwrap()
-    }
-
-    #[test]
-    fn test_broadcasts_run_callbacks_from_message_loop() {
-        use super::WindowsPlatform;
-        use gpui::{Platform as _, PowerMode};
-        use std::{cell::RefCell, rc::Rc};
-        use windows::{
-            Win32::{
-                Foundation::{LPARAM, WPARAM},
-                System::SystemServices::GUID_POWER_SAVING_STATUS,
-                UI::WindowsAndMessaging::{
-                    DispatchMessageW, MSG, PBT_APMRESUMEAUTOMATIC, PBT_APMSUSPEND,
-                    PBT_POWERSETTINGCHANGE, PM_REMOVE, PeekMessageW, SendMessageW,
-                    WM_DISPLAYCHANGE, WM_POWERBROADCAST,
-                },
-            },
-            core::GUID,
-        };
-
-        // `POWERBROADCAST_SETTING` with room for the 4-byte power saving status.
-        #[repr(C)]
-        struct PowerSavingStatus {
-            power_setting: GUID,
-            data_length: u32,
-            data: u32,
-        }
-        let power_saving_status = |enabled: bool| PowerSavingStatus {
-            power_setting: GUID_POWER_SAVING_STATUS,
-            data_length: 4,
-            data: enabled as u32,
-        };
-
-        let platform = WindowsPlatform::new(true).unwrap();
-        let events = Rc::new(RefCell::new(Vec::new()));
-        // Set directly rather than through `Platform`, so no real power
-        // notifications are registered while the test runs.
-        let callbacks = &platform.inner.state.callbacks;
-        for (callback, name) in [
-            (&callbacks.system_sleep, "sleep"),
-            (&callbacks.system_wake, "wake"),
-            (&callbacks.low_power_mode_change, "power mode"),
-            (&callbacks.displays_changed, "displays"),
-        ] {
-            let events = events.clone();
-            callback.set(Some(Box::new(move || events.borrow_mut().push(name))));
-        }
-
-        let send = |message: u32, wparam: usize, lparam: isize| unsafe {
-            SendMessageW(
-                platform.handle,
-                message,
-                Some(WPARAM(wparam)),
-                Some(LPARAM(lparam)),
-            )
-            .0
-        };
-        let broadcast = |event: u32, lparam: isize| send(WM_POWERBROADCAST, event as usize, lparam);
-        let initially_low_power = platform.power_mode() == PowerMode::LowPower;
-        assert_eq!(broadcast(PBT_APMSUSPEND, 0), 1);
-        assert_eq!(broadcast(PBT_APMRESUMEAUTOMATIC, 0), 1);
-        let mut status = power_saving_status(!initially_low_power);
-        assert_eq!(
-            broadcast(PBT_POWERSETTINGCHANGE, &raw const status as isize),
-            1
-        );
-        // The setting is only valid during the broadcast, so a later read
-        // would see this instead.
-        std::hint::black_box(&mut status).data = u32::MAX;
-        let unchanged = power_saving_status(!initially_low_power);
-        assert_eq!(
-            broadcast(PBT_POWERSETTINGCHANGE, &raw const unchanged as isize),
-            1
-        );
-
-        assert_eq!(send(WM_DISPLAYCHANGE, 32, 0), 0);
-
-        assert!(events.borrow().is_empty());
-        assert_eq!(
-            platform.power_mode() == PowerMode::LowPower,
-            !initially_low_power
-        );
-
-        let mut message = MSG::default();
-        while unsafe { PeekMessageW(&mut message, None, 0, 0, PM_REMOVE) }.as_bool() {
-            unsafe { DispatchMessageW(&message) };
-        }
-        assert_eq!(
-            *events.borrow(),
-            ["sleep", "wake", "power mode", "displays"]
-        );
-        assert_eq!(
-            platform.power_mode() == PowerMode::LowPower,
-            !initially_low_power
-        );
     }
 
     #[test]
@@ -2163,5 +2731,210 @@ mod tests {
                 vec![6],
             )),
         );
+    }
+}
+
+#[cfg(test)]
+mod window_broadcast_tests {
+    use std::{
+        sync::{Arc, Once, mpsc},
+        time::{Duration, Instant},
+    };
+
+    use gpui::PlatformFrameSignal;
+    use parking_lot::{Mutex, RwLock};
+    use smallvec::SmallVec;
+    use windows::{
+        Win32::{
+            Foundation::{HWND, LPARAM, LRESULT, WPARAM},
+            System::Threading::GetCurrentThreadId,
+            UI::WindowsAndMessaging::{
+                CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
+                GetQueueStatus, HWND_MESSAGE, MSG, PM_REMOVE, PeekMessageW, PostQuitMessage,
+                QS_SENDMESSAGE, RegisterClassW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_USER,
+                WNDCLASSW,
+            },
+        },
+        core::w,
+    };
+
+    use super::{TrackedWindow, send_to_windows, snapshot_windows};
+    use crate::{FrameClocks, FrameRequest};
+
+    const TEST_MESSAGE: u32 = WM_USER + 0x200;
+    const STOP_MESSAGE: u32 = WM_USER + 0x201;
+
+    /// Handles that received `TEST_MESSAGE`, as `isize`.
+    static RECEIVED: Mutex<Vec<isize>> = Mutex::new(Vec::new());
+
+    unsafe extern "system" fn receiver_procedure(
+        hwnd: HWND,
+        message: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        match message {
+            TEST_MESSAGE => {
+                RECEIVED.lock().push(hwnd.0 as isize);
+                LRESULT(0)
+            }
+            STOP_MESSAGE => {
+                unsafe { PostQuitMessage(0) };
+                LRESULT(0)
+            }
+            _ => unsafe { DefWindowProcW(hwnd, message, wparam, lparam) },
+        }
+    }
+
+    /// A message-only window owned by the calling thread.
+    fn receiver_window() -> HWND {
+        static REGISTER: Once = Once::new();
+        let class_name = w!("GpuiWindowBroadcastTest");
+        REGISTER.call_once(|| {
+            let class = WNDCLASSW {
+                lpfnWndProc: Some(receiver_procedure),
+                lpszClassName: class_name,
+                ..Default::default()
+            };
+            assert_ne!(unsafe { RegisterClassW(&class) }, 0);
+        });
+        unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                class_name,
+                None,
+                WINDOW_STYLE(0),
+                0,
+                0,
+                0,
+                0,
+                Some(HWND_MESSAGE),
+                None,
+                None,
+                None,
+            )
+        }
+        .unwrap()
+    }
+
+    fn tracked(hwnd: HWND, clocks: &Arc<FrameClocks>) -> TrackedWindow {
+        TrackedWindow {
+            handle: hwnd.into(),
+            frame_request: FrameRequest::new(clocks.clone()),
+            frame_signal: Arc::new(PlatformFrameSignal::new()),
+        }
+    }
+
+    fn received(hwnd: HWND) -> usize {
+        RECEIVED
+            .lock()
+            .iter()
+            .filter(|received| **received == hwnd.0 as isize)
+            .count()
+    }
+
+    /// The hang the device-loss recovery used to leave open: the clock thread
+    /// held the window list's read lock while `SendMessageW` waited for the UI
+    /// thread, and the UI thread, opening or closing a window, waited for the
+    /// write lock instead of pumping that message. Each waited for the other.
+    ///
+    /// Reproduced without a GPU reset by blocking the sender in the broadcast
+    /// itself: the UI thread does not pump until the sent message is queued
+    /// for it, then takes the write lock as `open_window` would.
+    #[test]
+    fn a_window_can_open_while_the_device_recovery_waits_on_the_ui_thread() {
+        let hwnd = receiver_window();
+        let clocks = FrameClocks::new().unwrap();
+        let all_windows = Arc::new(RwLock::new(SmallVec::<[TrackedWindow; 4]>::new()));
+        all_windows.write().push(tracked(hwnd, &clocks));
+        let ui_thread = unsafe { GetCurrentThreadId() };
+
+        let sender = std::thread::spawn({
+            let all_windows = all_windows.clone();
+            move || {
+                let windows = snapshot_windows(&all_windows);
+                send_to_windows(&windows, ui_thread, TEST_MESSAGE, 0, None);
+            }
+        });
+
+        // `GetQueueStatus` reports the pending send without dispatching it,
+        // so the sender is still blocked inside `SendMessageW` afterwards.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while (unsafe { GetQueueStatus(QS_SENDMESSAGE) } >> 16) & QS_SENDMESSAGE.0 == 0 {
+            assert!(Instant::now() < deadline, "the broadcast never sent");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let opening = all_windows.try_write_for(Duration::from_secs(2));
+        assert!(
+            opening.is_some(),
+            "the window list stayed locked while its holder waited on the UI thread"
+        );
+        drop(opening);
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while received(hwnd) == 0 {
+            assert!(Instant::now() < deadline, "the sent message was never handled");
+            let mut message = MSG::default();
+            // Peeking delivers pending sent messages.
+            while unsafe { PeekMessageW(&mut message, None, 0, 0, PM_REMOVE) }.as_bool() {
+                unsafe { DispatchMessageW(&message) };
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        sender.join().unwrap();
+        assert_eq!(received(hwnd), 1);
+        unsafe { DestroyWindow(hwnd) }.unwrap();
+    }
+
+    /// A window destroyed since the snapshot (its request closed in
+    /// `WM_DESTROY`), and a handle value now owned by another thread, are
+    /// skipped rather than sent a pointer meant for a live GPUI window.
+    #[test]
+    fn closed_and_foreign_windows_are_not_messaged() {
+        let clocks = FrameClocks::new().unwrap();
+        let open = receiver_window();
+        let closed = receiver_window();
+
+        let (foreign_sender, foreign_receiver) = mpsc::channel();
+        let foreign_thread = std::thread::spawn(move || {
+            let hwnd = receiver_window();
+            foreign_sender.send(hwnd.0 as isize).unwrap();
+            let mut message = MSG::default();
+            while unsafe { GetMessageW(&mut message, None, 0, 0) }.as_bool() {
+                unsafe { DispatchMessageW(&message) };
+            }
+            unsafe { DestroyWindow(hwnd) }.unwrap();
+        });
+        let foreign = HWND(foreign_receiver.recv().unwrap() as _);
+
+        let all_windows = RwLock::new(SmallVec::<[TrackedWindow; 4]>::new());
+        for hwnd in [open, closed, foreign] {
+            all_windows.write().push(tracked(hwnd, &clocks));
+        }
+        let windows = snapshot_windows(&all_windows);
+        assert_eq!(windows.len(), 3);
+        windows[1].1.close();
+
+        // Sent from the owning thread, so delivery is a direct call.
+        send_to_windows(
+            &windows,
+            unsafe { GetCurrentThreadId() },
+            TEST_MESSAGE,
+            0,
+            None,
+        );
+        assert_eq!(received(open), 1);
+        assert_eq!(received(closed), 0);
+        assert_eq!(received(foreign), 0);
+
+        // A snapshot leaves out windows already closed when it is taken.
+        assert_eq!(snapshot_windows(&all_windows).len(), 2);
+
+        unsafe {
+            super::SendMessageW(foreign, STOP_MESSAGE, None, None);
+            DestroyWindow(open).unwrap();
+            DestroyWindow(closed).unwrap();
+        }
+        foreign_thread.join().unwrap();
     }
 }

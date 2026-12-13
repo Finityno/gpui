@@ -94,6 +94,49 @@ pub struct ForegroundWorkSummary {
     pub frame_budget_overruns_max: u64,
 }
 
+/// Runs one benchmark iteration inside its own Objective-C autorelease pool.
+///
+/// A frame creates a lot of autoreleased Objective-C state on macOS — Metal
+/// command buffers, render-pass descriptors, command encoders, texture
+/// descriptors — and each of those retains what it references, including the
+/// render target and sprite-atlas textures. A running app drains the thread's
+/// pool on every run-loop turn, so this never accumulates. A benchmark has no
+/// run loop: Criterion calls the iteration closure thousands of times inside a
+/// single Rust call, and without a pool of our own *every* command buffer the
+/// run ever created stays alive until the process exits. That grows into tens
+/// of GB of Metal-backed memory over a full `cargo bench` — invisible to
+/// `ps`-style RSS, because it is accounted to IOKit rather than the process's
+/// resident set, but plainly visible as the process's memory footprint in
+/// Activity Monitor.
+///
+/// Pushing and popping around each iteration keeps that bounded to one frame's
+/// worth. `objc_autoreleasePool{Push,Pop}` come from libobjc, which is always
+/// present on Apple platforms, so this needs no dependency in `gpui` core.
+#[cfg(target_os = "macos")]
+fn with_autorelease_pool<R>(f: impl FnOnce() -> R) -> R {
+    unsafe extern "C" {
+        fn objc_autoreleasePoolPush() -> *mut std::ffi::c_void;
+        fn objc_autoreleasePoolPop(pool: *mut std::ffi::c_void);
+    }
+
+    // A guard rather than a plain pop so an iteration that panics still drains
+    // its pool while unwinding.
+    struct PoolGuard(*mut std::ffi::c_void);
+    impl Drop for PoolGuard {
+        fn drop(&mut self) {
+            unsafe { objc_autoreleasePoolPop(self.0) };
+        }
+    }
+
+    let _guard = PoolGuard(unsafe { objc_autoreleasePoolPush() });
+    f()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn with_autorelease_pool<R>(f: impl FnOnce() -> R) -> R {
+    f()
+}
+
 /// A small report produced by GPUI benchmarks.
 #[derive(Clone)]
 pub struct BenchReport {
@@ -478,6 +521,22 @@ impl TraceScope {
         }
     }
 
+    /// Records the journal's unread entries into `report` once they fill half
+    /// its ring. A scope can span a whole Criterion sample or a long renderer
+    /// session, far more entries than the ring holds, so the measurement loops
+    /// call this as they go. It runs inside the timed interval, so the common
+    /// case is one atomic load; the copy happens once per half a ring.
+    fn drain_journal_if_half_full(&mut self, report: &BenchReport) {
+        if !self.journal_collector.is_half_full() {
+            return;
+        }
+        let entries = self.journal_collector.collect_unseen().entries;
+        report.record_foreground_events(entries.iter().filter_map(|entry| match entry {
+            ForegroundJournalEntry::Event(event) => Some(event),
+            _ => None,
+        }));
+    }
+
     fn finish(mut self) -> TracedEvents {
         TracedEvents {
             frame_events: self.collector.collect_unseen(),
@@ -777,15 +836,23 @@ impl<'a, 'measurement> BenchAppContext<'a, 'measurement> {
     /// benchmark's frame report through the GPUI frame profiler.
     pub fn bench_iter(&mut self, mut benchmark: impl FnMut(&mut Self)) {
         let bencher = self.take_bencher("bench_iter");
+        // Release whatever the benchmark's setup left behind before the first
+        // sample, so entities dropped during construction cannot cascade into
+        // the measured iterations.
+        self.settle();
         self.dispatch_pending_frames(|| true);
         self.take_gpu_stats();
-        let collector = TraceScope::start(self.foreground_journal_collector());
+        let mut collector = TraceScope::start(self.foreground_journal_collector());
+        let report = self.report.clone();
         self.report.metrics.discard_pending();
         let mut iterations = 0;
         let mut benchmark = || {
             iterations += 1;
-            benchmark(self);
-            self.dispatch_pending_frames(|| true);
+            with_autorelease_pool(|| {
+                benchmark(self);
+                self.dispatch_pending_frames(|| true);
+            });
+            collector.drain_journal_if_half_full(&report);
         };
         bencher.iter(&mut benchmark);
         let events = collector.finish();
@@ -854,6 +921,9 @@ impl<'a, 'measurement> BenchAppContext<'a, 'measurement> {
                 // dropped; settling here releases their entities before the
                 // next setup, so per-iteration state cannot accumulate
                 // across a measurement.
+                // Records the previous measured iteration's GPU work outside timing,
+                // then discards GPU work from this iteration's setup.
+                setup_context.record_gpu_stats();
                 setup_context.settle();
                 let input = setup(&mut setup_context);
                 setup_context.dispatch_pending_frames(|| true);
@@ -868,27 +938,32 @@ impl<'a, 'measurement> BenchAppContext<'a, 'measurement> {
             },
             |measured_input| {
                 iterations.set(iterations.get() + 1);
-                let task = benchmark(&mut measured_input.input, &mut benchmark_context);
-                benchmark_context.dispatch_pending_frames(|| true);
-                let output = Rc::new(RefCell::new(None));
-                let completion = foreground_executor.spawn({
-                    let output = output.clone();
-                    async move {
-                        *output.borrow_mut() = Some(task.await);
+                // Same per-iteration pool as `bench_iter`: a task that draws
+                // a window leaves autoreleased Metal state behind otherwise.
+                with_autorelease_pool(|| {
+                    let task = benchmark(&mut measured_input.input, &mut benchmark_context);
+                    benchmark_context.dispatch_pending_frames(|| true);
+                    let output = Rc::new(RefCell::new(None));
+                    let completion = foreground_executor.spawn({
+                        let output = output.clone();
+                        async move {
+                            *output.borrow_mut() = Some(task.await);
+                        }
+                    });
+                    let output = benchmark_context.run_until(|| output.borrow_mut().take());
+                    drop(completion);
+                    MeasuredTaskOutput {
+                        trace_scope: measured_input.trace_scope.take(),
+                        app: measured_input.app.take(),
+                        report: report.clone(),
+                        _output: output,
                     }
-                });
-                let output = benchmark_context.run_until(|| output.borrow_mut().take());
-                drop(completion);
-                MeasuredTaskOutput {
-                    trace_scope: measured_input.trace_scope.take(),
-                    app: measured_input.app.take(),
-                    report: report.clone(),
-                    _output: output,
-                }
+                })
             },
             criterion::BatchSize::PerIteration,
         );
         report.metrics.record_sample(iterations.get());
+        self.record_gpu_stats();
         self.replace_bencher(bencher);
     }
 
@@ -926,25 +1001,35 @@ impl<'a, 'measurement> BenchAppContext<'a, 'measurement> {
 
     fn bench_frames(&mut self, method: &str, mut step: impl FnMut()) {
         let bencher = self.take_bencher(method);
+        // Release whatever the benchmark's setup left behind before the first
+        // sample, so entities dropped during construction cannot cascade into
+        // the measured iterations.
+        self.settle();
         let dispatcher = self.background_executor.dispatcher().clone();
         self.dispatch_pending_frames(|| true);
         self.take_gpu_stats();
-        let collector = TraceScope::start(self.foreground_journal_collector());
+        let mut collector = TraceScope::start(self.foreground_journal_collector());
+        let report = self.report.clone();
         self.report.metrics.discard_pending();
         let mut iterations = 0;
         let mut benchmark = || {
             iterations += 1;
-            dispatcher
-                .as_threaded()
-                .expect("validated in BenchAppContext::build")
-                .run_ready_main_tasks_with(
-                    || true,
-                    || {
-                        self.dispatch_pending_frames(|| true);
-                    },
-                );
-            step();
-            self.dispatch_pending_frames(|| true);
+            with_autorelease_pool(|| {
+                // Work already queued at frame start delays the frame in
+                // production too, so run it inside the measured interval.
+                dispatcher
+                    .as_threaded()
+                    .expect("validated in BenchAppContext::build")
+                    .run_ready_main_tasks_with(
+                        || true,
+                        || {
+                            self.dispatch_pending_frames(|| true);
+                        },
+                    );
+                step();
+                self.dispatch_pending_frames(|| true);
+            });
+            collector.drain_journal_if_half_full(&report);
         };
         bencher.iter(&mut benchmark);
 
@@ -1001,6 +1086,9 @@ impl<'a, 'measurement> BenchAppContext<'a, 'measurement> {
 
         bencher.iter_batched_ref(
             || {
+                // Records the previous measured iteration's GPU work outside timing,
+                // then discards GPU work from this iteration's setup.
+                setup_context.record_gpu_stats();
                 setup_context.settle();
                 let input = setup(&mut setup_context);
                 setup_context.dispatch_pending_frames(|| true);
@@ -1016,6 +1104,10 @@ impl<'a, 'measurement> BenchAppContext<'a, 'measurement> {
             |measured_input| {
                 iterations.set(iterations.get() + 1);
                 let (state, window, stopped) = &mut measured_input.input;
+                let trace_scope = measured_input
+                    .trace_scope
+                    .as_mut()
+                    .expect("measured session input should hold its trace scope");
                 let started = Instant::now();
                 let check_deadline = || {
                     assert!(
@@ -1070,6 +1162,7 @@ impl<'a, 'measurement> BenchAppContext<'a, 'measurement> {
                             .expect("renderer session window must remain open");
                     }
                     dispatch_frames(&benchmark_context);
+                    trace_scope.drain_journal_if_half_full(&report);
                     frame += 1;
                 }
                 MeasuredTaskOutput {
@@ -1082,6 +1175,7 @@ impl<'a, 'measurement> BenchAppContext<'a, 'measurement> {
             criterion::BatchSize::PerIteration,
         );
         report.metrics.record_sample(iterations.get());
+        self.record_gpu_stats();
         self.replace_bencher(bencher);
     }
 

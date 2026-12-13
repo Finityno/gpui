@@ -1,3 +1,22 @@
+use crate::util::SHRINK_AFTER_FRAMES;
+// The crate's clock, not `std::time::Instant`: the wasm target has no native
+// monotonic clock and `Instant::now()` aborts there.
+use gpui_scheduler::Instant;
+use std::time::Duration;
+
+/// A low-use run has to last this long as well as span `SHRINK_AFTER_FRAMES`
+/// clears. The arena is cleared once per window draw, so with several windows
+/// drawing the count alone is reached in `SHRINK_AFTER_FRAMES / windows`
+/// frames, and a large window that sat still while a small one animated
+/// would lose its chunks and regrow them on its next draw.
+pub(crate) const SHRINK_AFTER_DURATION: Duration = Duration::from_secs(2);
+
+/// How long the arena must have gone without a clear, from any window, for an
+/// idle release to drop the last draw's chunks as well. Half the shrink
+/// duration because the release runs from the quiet window's timer, which
+/// fires `SHRINK_AFTER_DURATION` after its draw finished and so a hair less
+/// than that after the clear which followed it.
+const IDLE_AFTER_DURATION: Duration = Duration::from_secs(1);
 use std::{
     alloc::{self, handle_alloc_error},
     cell::Cell,
@@ -85,6 +104,20 @@ pub(crate) struct Arena {
     current_chunk_index: usize,
     chunk_size: NonZeroUsize,
     scope_depth: usize,
+    /// Consecutive clears whose draw fit in fewer chunks than are allocated,
+    /// and the most chunks any of those draws used. Chunks are never freed
+    /// otherwise, so one elaborate draw would pin its whole arena for the life
+    /// of the process; see [`Self::force_clear`].
+    last_high_use: Instant,
+    low_use_clears: u32,
+    max_recent_used_chunks: usize,
+    /// The most elements any draw of the same low-use run allocated, so the
+    /// element list gives back a heavy draw's capacity along with its chunks.
+    max_recent_elements: usize,
+    /// Chunks the most recent draw used, busy or not; the floor an idle
+    /// release keeps so the frame still on screen redraws without regrowing.
+    last_used_chunks: usize,
+    last_clear: Instant,
 }
 
 impl Drop for Arena {
@@ -103,11 +136,22 @@ impl Arena {
             current_chunk_index: 0,
             chunk_size,
             scope_depth: 0,
+            last_high_use: Instant::now(),
+            low_use_clears: 0,
+            max_recent_used_chunks: 0,
+            max_recent_elements: 0,
+            last_used_chunks: 1,
+            last_clear: Instant::now(),
         }
     }
 
     pub(crate) fn capacity(&self) -> usize {
         self.chunks.len() * self.chunk_size.get()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn element_list_capacity(&self) -> usize {
+        self.elements.capacity()
     }
 
     /// Marks the start of a scope (e.g. a window draw) whose allocations must stay
@@ -148,13 +192,115 @@ impl Arena {
     }
 
     fn force_clear(&mut self) {
+        self.force_clear_at(Instant::now());
+    }
+
+    fn force_clear_at(&mut self, now: Instant) {
         self.valid.set(false);
         self.valid = Rc::new(Cell::new(true));
+        let element_count = self.elements.len();
         self.elements.clear();
         for chunk_index in 0..=self.current_chunk_index {
             self.chunks[chunk_index].reset();
         }
+        let used_chunks = self.current_chunk_index + 1;
         self.current_chunk_index = 0;
+        self.last_used_chunks = used_chunks;
+        self.last_clear = now;
+
+        // Same hysteresis as the per-frame collections: a run of draws that
+        // all fit in fewer chunks than are allocated frees the surplus, and
+        // one draw that needs every chunk restarts the count. Nothing is live
+        // here, so any chunk past the largest recent draw can go.
+        if used_chunks < self.chunks.len() {
+            self.max_recent_used_chunks = self.max_recent_used_chunks.max(used_chunks);
+            self.max_recent_elements = self.max_recent_elements.max(element_count);
+            self.low_use_clears += 1;
+            if self.low_use_clears >= SHRINK_AFTER_FRAMES
+                && now.duration_since(self.last_high_use) >= SHRINK_AFTER_DURATION
+            {
+                self.chunks.truncate(self.max_recent_used_chunks.max(1));
+                self.elements.shrink_to(self.max_recent_elements);
+                self.low_use_clears = 0;
+                self.max_recent_used_chunks = 0;
+                self.max_recent_elements = 0;
+                log::trace!(
+                    "decreased element arena capacity to {}kb",
+                    self.capacity() / 1024,
+                );
+            }
+        } else {
+            self.last_high_use = now;
+            self.low_use_clears = 0;
+            self.max_recent_used_chunks = 0;
+            self.max_recent_elements = 0;
+        }
+    }
+
+    /// [`Self::clear`] with the clock supplied by the caller, so the shrink
+    /// policy's timing follows the executor's clock (and can be advanced by
+    /// tests) instead of the wall clock.
+    pub(crate) fn clear_at(&mut self, now: Instant) {
+        if self.scope_depth == 0 {
+            self.force_clear_at(now);
+        } else {
+            log::debug!(
+                "deferring arena clear; {} enclosing scope(s) still active",
+                self.scope_depth
+            );
+        }
+    }
+
+    /// Frees the chunks past what the most recent draws used, for a window
+    /// that has stopped drawing. The per-clear policy above only advances on
+    /// draws, so a heavy scene followed by a quiet or hidden window kept every
+    /// chunk it grew; this applies the same shrink from a timer instead.
+    ///
+    /// Chunks past `current_chunk_index` hold no live allocation, so the
+    /// truncation is sound even mid-scope. While some window still draws, the
+    /// floor is the most any draw since the last busy one used, so that
+    /// window redraws without regrowing. Once no window has drawn for
+    /// `IDLE_AFTER_DURATION` the app is idle and the floor is only the live
+    /// chunks (one): the next draw after an idle spell regrows the few chunks
+    /// it needs, which is cheaper than pinning the largest on-screen frame's
+    /// arena for as long as the app sits idle. The busy-draw guard is the per-clear policy's: a
+    /// draw that needed every chunk within `SHRINK_AFTER_DURATION` keeps them,
+    /// since the arena is shared by every window and another one may be the
+    /// heavy drawer. Returns whether any chunk or element-list capacity was
+    /// freed.
+    pub(crate) fn release_idle_chunks(&mut self, now: Instant) -> bool {
+        if now.saturating_duration_since(self.last_high_use) < SHRINK_AFTER_DURATION {
+            return false;
+        }
+        let live_chunks = self.current_chunk_index + 1;
+        let app_idle = now.saturating_duration_since(self.last_clear) >= IDLE_AFTER_DURATION;
+        let keep = if app_idle {
+            live_chunks
+        } else {
+            self.max_recent_used_chunks
+                .max(self.last_used_chunks)
+                .max(live_chunks)
+        };
+        let frees_chunks = keep < self.chunks.len();
+        let frees_elements = app_idle && self.elements.capacity() > self.elements.len();
+        if !frees_chunks && !frees_elements {
+            return false;
+        }
+        self.chunks.truncate(keep);
+        if app_idle {
+            // Nothing points into the list itself, only into the chunks, so
+            // reallocating it is sound even mid-scope.
+            self.elements.shrink_to_fit();
+            self.last_used_chunks = live_chunks;
+        }
+        self.low_use_clears = 0;
+        self.max_recent_used_chunks = 0;
+        self.max_recent_elements = 0;
+        log::trace!(
+            "released idle element arena capacity down to {}kb",
+            self.capacity() / 1024,
+        );
+        true
     }
 
     #[inline(always)]
@@ -309,6 +455,226 @@ mod tests {
         arena.alloc(|| 4u32);
 
         assert_eq!(arena.capacity(), 24);
+    }
+
+    /// One clear per frame at sixty frames a second, counted from an epoch
+    /// taken after the arena exists (its construction stamps the last
+    /// high-use time), so the count and the duration thresholds line up
+    /// exactly on the last clear.
+    fn frame_time(epoch: Instant, frame: u32) -> Instant {
+        epoch + SHRINK_AFTER_DURATION * frame / SHRINK_AFTER_FRAMES
+    }
+
+    #[test]
+    fn test_arena_drops_surplus_chunks_after_idle_window() {
+        let mut arena = Arena::new(64);
+        let epoch = Instant::now();
+        for _ in 0..32 {
+            arena.alloc(|| [0u8; 16]);
+        }
+        assert_eq!(arena.capacity(), 8 * 64);
+        arena.clear_at(frame_time(epoch, 0));
+
+        for frame in 1..SHRINK_AFTER_FRAMES {
+            arena.alloc(|| 1u64);
+            arena.clear_at(frame_time(epoch, frame));
+            assert_eq!(arena.capacity(), 8 * 64);
+        }
+        arena.alloc(|| 1u64);
+        arena.clear_at(frame_time(epoch, SHRINK_AFTER_FRAMES));
+        assert_eq!(arena.capacity(), 64);
+
+        // The arena keeps working, and regrows, after the surplus is gone.
+        for _ in 0..8 {
+            arena.alloc(|| [0u8; 16]);
+        }
+        assert_eq!(arena.capacity(), 2 * 64);
+    }
+
+    #[test]
+    fn test_arena_keeps_chunks_while_big_draws_recur() {
+        let mut arena = Arena::new(64);
+        let epoch = Instant::now();
+        for _ in 0..32 {
+            arena.alloc(|| [0u8; 16]);
+        }
+        arena.clear();
+        assert_eq!(arena.capacity(), 8 * 64);
+
+        for clear in 0..SHRINK_AFTER_FRAMES * 4 {
+            let allocations = if clear % 30 == 0 { 32 } else { 1 };
+            for _ in 0..allocations {
+                arena.alloc(|| [0u8; 16]);
+            }
+            arena.clear_at(frame_time(epoch, clear + 1));
+            assert_eq!(arena.capacity(), 8 * 64);
+        }
+    }
+
+    /// Several windows clear the arena within one frame, so the clear count
+    /// runs ahead of wall time; the duration threshold is what keeps a big
+    /// window's chunks while it sits still behind an animating small one.
+    #[test]
+    fn test_arena_keeps_chunks_while_several_windows_clear_it_per_frame() {
+        let mut arena = Arena::new(64);
+        let epoch = Instant::now();
+        for _ in 0..32 {
+            arena.alloc(|| [0u8; 16]);
+        }
+        arena.clear_at(frame_time(epoch, 0));
+        assert_eq!(arena.capacity(), 8 * 64);
+
+        // Four windows: four clears per frame, so the count threshold is met
+        // after a quarter of the window.
+        for clear in 1..=SHRINK_AFTER_FRAMES * 2 {
+            arena.alloc(|| 1u64);
+            arena.clear_at(frame_time(epoch, clear / 4));
+            assert_eq!(arena.capacity(), 8 * 64, "clear {clear} shrank too early");
+        }
+        for clear in SHRINK_AFTER_FRAMES * 2 + 1..=SHRINK_AFTER_FRAMES * 4 {
+            arena.alloc(|| 1u64);
+            arena.clear_at(frame_time(epoch, clear / 4));
+        }
+        assert_eq!(arena.capacity(), 64);
+    }
+
+    /// The idle release does what a full low-use window would have, without
+    /// waiting for `SHRINK_AFTER_FRAMES` clears that a quiet window never
+    /// produces.
+    #[test]
+    fn test_idle_release_frees_surplus_after_a_few_small_draws() {
+        let mut arena = Arena::new(64);
+        let epoch = Instant::now();
+        for _ in 0..32 {
+            arena.alloc(|| [0u8; 16]);
+        }
+        arena.clear_at(frame_time(epoch, 0));
+        assert_eq!(arena.capacity(), 8 * 64);
+
+        for frame in 1..4 {
+            arena.alloc(|| 1u64);
+            arena.clear_at(frame_time(epoch, frame));
+        }
+        assert_eq!(arena.capacity(), 8 * 64);
+
+        // Still inside the busy-draw guard: nothing goes yet.
+        assert!(!arena.release_idle_chunks(epoch + SHRINK_AFTER_DURATION / 2));
+        assert_eq!(arena.capacity(), 8 * 64);
+
+        assert!(arena.release_idle_chunks(epoch + SHRINK_AFTER_DURATION));
+        assert_eq!(arena.capacity(), 64);
+        assert!(!arena.release_idle_chunks(epoch + SHRINK_AFTER_DURATION * 2));
+
+        for _ in 0..8 {
+            arena.alloc(|| [0u8; 16]);
+        }
+        assert_eq!(arena.capacity(), 2 * 64);
+    }
+
+    /// While another window still draws, the last draw's chunks stay: that
+    /// window would only allocate them again on its next frame.
+    #[test]
+    fn test_idle_release_keeps_the_last_draw_while_another_window_draws() {
+        let mut arena = Arena::new(64);
+        let epoch = Instant::now();
+        for _ in 0..32 {
+            arena.alloc(|| [0u8; 16]);
+        }
+        arena.clear_at(epoch);
+        assert_eq!(arena.capacity(), 8 * 64);
+
+        // Half the chunks in the last draw: the other half is surplus.
+        for _ in 0..16 {
+            arena.alloc(|| [0u8; 16]);
+        }
+        let last_draw = epoch + SHRINK_AFTER_DURATION * 3 / 4;
+        arena.clear_at(last_draw);
+        assert!(arena.release_idle_chunks(epoch + SHRINK_AFTER_DURATION));
+        assert_eq!(arena.capacity(), 4 * 64);
+
+        // Nothing has drawn for a while: the app is idle and the last
+        // draw's chunks go too.
+        assert!(arena.release_idle_chunks(last_draw + IDLE_AFTER_DURATION));
+        assert_eq!(arena.capacity(), 64);
+        assert_eq!(arena.element_list_capacity(), 0);
+    }
+
+    /// An app that goes idle on a heavy frame used to keep every chunk that
+    /// frame grew, and its element list, until it next drew something small.
+    #[test]
+    fn test_idle_release_frees_the_last_heavy_draw_once_the_app_is_idle() {
+        let mut arena = Arena::new(64);
+        let epoch = Instant::now();
+        for _ in 0..32 {
+            arena.alloc(|| [0u8; 16]);
+        }
+        arena.clear_at(epoch);
+        assert_eq!(arena.capacity(), 8 * 64);
+        assert!(arena.element_list_capacity() >= 32);
+
+        // Still inside the busy-draw guard: nothing goes yet.
+        assert!(!arena.release_idle_chunks(epoch + SHRINK_AFTER_DURATION / 2));
+        assert_eq!(arena.capacity(), 8 * 64);
+
+        assert!(arena.release_idle_chunks(epoch + SHRINK_AFTER_DURATION));
+        assert_eq!(arena.capacity(), 64);
+        assert_eq!(arena.element_list_capacity(), 0);
+        assert!(!arena.release_idle_chunks(epoch + SHRINK_AFTER_DURATION * 2));
+
+        for _ in 0..32 {
+            arena.alloc(|| [0u8; 16]);
+        }
+        assert_eq!(arena.capacity(), 8 * 64);
+    }
+
+    /// A window drawing steadily, with heavy frames among light ones, and a
+    /// quiet window's idle timer firing between them, never frees or
+    /// allocates a chunk, and never reallocates the element list.
+    #[test]
+    fn test_steady_frame_loop_allocates_no_chunks() {
+        let mut arena = Arena::new(64);
+        let epoch = Instant::now();
+        let chunk_starts = |arena: &Arena| -> Vec<*mut u8> {
+            arena.chunks.iter().map(|chunk| chunk.start).collect()
+        };
+        let mut first_frame = None;
+        for frame in 0..SHRINK_AFTER_FRAMES * 10 {
+            let allocations = if frame % 10 == 0 { 20 } else { 6 };
+            for _ in 0..allocations {
+                arena.alloc(|| [0u8; 16]);
+            }
+            let now = frame_time(epoch, frame);
+            arena.clear_at(now);
+            arena.release_idle_chunks(now);
+            let state = (chunk_starts(&arena), arena.element_list_capacity());
+            match &first_frame {
+                None => first_frame = Some(state),
+                Some(first) => assert_eq!(&state, first, "frame {frame} reallocated"),
+            }
+        }
+        assert_eq!(arena.capacity(), 5 * 64);
+    }
+
+    /// Live allocations pin their chunks: a release mid-scope only drops
+    /// chunks nothing points into.
+    #[test]
+    fn test_idle_release_never_frees_live_chunks() {
+        let mut arena = Arena::new(64);
+        let epoch = Instant::now();
+        for _ in 0..32 {
+            arena.alloc(|| [0u8; 16]);
+        }
+        arena.clear_at(frame_time(epoch, 0));
+        arena.alloc(|| 1u64);
+        arena.clear_at(frame_time(epoch, 1));
+
+        arena.begin_scope();
+        let live: Vec<_> = (0..12).map(|_| arena.alloc(|| [0u8; 16])).collect();
+        assert!(arena.release_idle_chunks(epoch + SHRINK_AFTER_DURATION * 2));
+        assert_eq!(arena.capacity(), 3 * 64);
+        assert!(live.iter().all(|value| value.iter().all(|byte| *byte == 0)));
+        drop(live);
+        arena.end_scope();
     }
 
     #[test]

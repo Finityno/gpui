@@ -101,7 +101,8 @@ struct InProgressConfigure {
     tiling: Tiling,
 }
 
-pub(super) struct WaylandWindowState {
+pub(crate) struct WaylandWindowState {
+    printing: super::super::printing::PrintOwner,
     surface_state: WaylandSurfaceState,
     parent: Option<WaylandWindowStatePtr>,
     /// Child surfaces mapped to whether they block this window's input (dialogs
@@ -651,6 +652,7 @@ impl WaylandWindowState {
         }
 
         Ok(Self {
+            printing: super::super::printing::PrintOwner::default(),
             surface_state,
             parent,
             children: FxHashMap::default(),
@@ -736,6 +738,39 @@ impl WaylandWindowState {
             WindowDecorations::Client => self.client_inset.unwrap_or(px(0.0)),
         }
     }
+
+    /// A hidden window whose surface was released has nothing to present
+    /// to: its frames neither draw nor retry until it is shown again, when
+    /// the configure that restores the surface requests a forced redraw.
+    /// A hidden window whose device recovery failed parks the same way
+    /// rather than polling for retries; showing it requests the retry.
+    fn surface_parked(&self) -> bool {
+        !self.visibility.is_visible()
+            && self.renderer.as_ref().is_none_or(|renderer| renderer.is_unconfigured() || renderer.device_lost())
+    }
+
+    fn restore_surface(&mut self) {
+        let Some(renderer) = self.renderer.as_mut() else { return; };
+        if !renderer.is_unconfigured() {
+            return;
+        }
+        let Some(backend) = self.surface.backend().upgrade() else {
+            log::warn!("Failed to restore the window surface: the Wayland connection is gone");
+            return;
+        };
+        let raw_window = RawWindow {
+            window: self.surface.id().as_ptr().cast::<c_void>(),
+            display: backend.display_ptr().cast::<c_void>(),
+        };
+        match renderer.restore_surface(&raw_window) {
+            Ok(()) => self.redraw_requested = true,
+            Err(error) => {
+                log::warn!(
+                    "Failed to restore the window surface, will retry on next frame: {error:#}"
+                )
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -787,6 +822,7 @@ impl Drop for WaylandWindow {
         self.0.frame_loop.set(FrameLoop::Parked);
 
         let mut state = self.0.state.borrow_mut();
+        state.printing.close();
         let surface_id = state.surface.id();
 
         if let Some(parent) = state.parent.as_ref() {
@@ -959,8 +995,10 @@ impl WaylandWindowStatePtr {
         let mut state = self.state.borrow_mut();
         state.resize_throttle = false;
         // GPUI may throttle this tick without calling draw, so leave the request
-        // latched until a draw actually reaches the renderer.
-        let force_render = state.redraw_requested;
+        // latched until a draw actually reaches the renderer. A lost device
+        // still waiting out its recovery backoff has nothing to draw, so the
+        // request stays latched for the tick when the next attempt is due.
+        let force_render = state.redraw_requested && state.renderer.as_ref().and_then(WgpuRenderer::recovery_delay).is_none();
         let require_presentation = state.presentation.requires_presentation();
         drop(state);
 
@@ -986,6 +1024,24 @@ impl WaylandWindowStatePtr {
 
         let frame_loop = self.frame_loop.get();
         if frame_loop == FrameLoop::AwaitingCallback {
+            return;
+        }
+
+        // Retrying would fail the same way until the window is shown, and a
+        // suspended surface gets no frame callback to pace the retries.
+        if state.surface_parked() {
+            self.frame_loop.set(FrameLoop::Parked);
+            return;
+        }
+
+        // Nothing can present until the lost device is recovered, so the
+        // next tick waits for the recovery attempt to be due.
+        if let Some(delay) = state.renderer.as_ref().and_then(WgpuRenderer::recovery_delay) {
+            self.frame_loop.set(FrameLoop::RetryScheduled);
+            let surface_id = state.surface.id();
+            let client = state.client.clone();
+            drop(state);
+            client.schedule_frame_retry_after(&surface_id, delay);
             return;
         }
 
@@ -1159,6 +1215,7 @@ impl WaylandWindowStatePtr {
                     let resized = configure.size.is_some_and(|size| size != state.bounds.size);
                     drop(state);
                     if visibility_changed {
+                        self.update_surface_residency(configure.visibility);
                         self.report_visibility(configure.visibility);
                     }
                     if !throttled && let Some(size) = configure.size {
@@ -1598,6 +1655,7 @@ impl WaylandWindowStatePtr {
 
     pub(crate) fn close(&self) {
         let state = self.state.borrow();
+        state.printing.close();
         // Closing is deferred to a task, which can run after the client is dropped by a switch to
         // headless mode. The client's window map, and so any child window, is gone with it.
         let client = state.client.try_get_client();
@@ -1663,6 +1721,35 @@ impl WaylandWindowStatePtr {
         if let Some(mut fun) = callback {
             fun(focus);
             self.callbacks.borrow_mut().hover_status_change = Some(fun);
+        }
+    }
+
+    /// A suspended toplevel holds no swapchain or window-sized targets: the
+    /// compositor stops frame callbacks, so no frame would release them.
+    /// `suspended` is the conservative signal, set only while the surface is
+    /// not visible at all (minimized, on another workspace, fully covered or
+    /// the output off), never for a window that is merely unfocused.
+    fn update_surface_residency(&self, visibility: WindowVisibility) {
+        let mut state = self.state.borrow_mut();
+        if !visibility.is_visible() {
+            if let Some(renderer) = state.renderer.as_mut() {
+                renderer.unconfigure_surface();
+            }
+            return;
+        }
+        state.restore_surface();
+        let recovery_pending = state.renderer.as_ref().is_some_and(WgpuRenderer::device_lost);
+        // A compositor may never deliver the callback of a frame presented
+        // just before the window was suspended, so the shown window stops
+        // waiting on it and schedules its own frame.
+        state.pending_frame_callback = None;
+        drop(state);
+        if self.frame_loop.get() == FrameLoop::AwaitingCallback {
+            self.frame_loop.set(FrameLoop::Parked);
+            self.request_redraw();
+        } else if recovery_pending {
+            // Parked while hidden with its device lost: the draw retries it.
+            self.request_redraw();
         }
     }
 
@@ -1902,6 +1989,16 @@ impl PlatformWindow for WaylandWindow {
         self.borrow_mut().input_handler.take()
     }
 
+    fn print_pdf(&self, options: gpui::PrintPdfOptions) -> futures::channel::oneshot::Receiver<anyhow::Result<gpui::PrintOutcome>> {
+        let state = self.borrow();
+        let surface = state.surface.clone();
+        let owner = state.printing.clone();
+        let common = state.client.get_client().borrow().common.clone();
+        let common = common.borrow();
+        let identifier = async move { ashpd::WindowIdentifier::from_wayland(&surface).await };
+        super::super::printing::print_pdf(options, owner, identifier, &common.foreground_executor, &common.foreground_executor.background_executor())
+    }
+
     fn prompt(
         &self,
         _level: PromptLevel,
@@ -2091,11 +2188,11 @@ impl PlatformWindow for WaylandWindow {
     fn draw(&self, scene: &Scene) {
         let mut state = self.borrow_mut();
         let state = &mut *state;
-        let Some(renderer) = &mut state.renderer else {
+        if state.renderer.is_none() {
             return;
-        };
+        }
 
-        if renderer.device_lost() {
+        if let Some(renderer) = state.renderer.as_mut() && renderer.device_lost() {
             let raw_window = RawWindow {
                 window: state.surface.id().as_ptr().cast::<std::ffi::c_void>(),
                 display: state
@@ -2107,6 +2204,9 @@ impl PlatformWindow for WaylandWindow {
                     .cast::<std::ffi::c_void>(),
             };
             match renderer.recover(&raw_window) {
+                // Recovery recreates the surface configured; a hidden window
+                // releases it again rather than holding it until it is shown.
+                Ok(()) if !state.visibility.is_visible() => renderer.unconfigure_surface(),
                 Ok(()) => {}
                 Err(err) => {
                     log::warn!("GPU recovery failed, will retry on next frame: {err}");
@@ -2117,12 +2217,26 @@ impl PlatformWindow for WaylandWindow {
             return;
         }
 
+        // A restore that failed when the window was shown is retried here, so
+        // the first frame of a shown window reconfigures before drawing.
+        if state.visibility.is_visible() {
+            state.restore_surface();
+        } else if state.surface_parked() {
+            // Not a failed presentation, so the presentation state is kept.
+            // The redraw request is dropped rather than latched: a latched one
+            // would force a full render on every frame while hidden, and the
+            // configure that shows the window requests its own.
+            state.redraw_requested = false;
+            return;
+        }
+
         // Surface state changed during this GPUI tick is included in this presentation.
         state.redraw_requested = false;
         if state.pending_frame_callback.is_none() {
             let callback = state.surface.frame(&state.globals.qh, state.surface.id());
             state.pending_frame_callback = Some(callback);
         }
+        let Some(renderer) = state.renderer.as_mut() else { return; };
         if renderer.draw(scene) {
             state.presentation = PresentationState::Presented;
             self.0.frame_loop.set(FrameLoop::AwaitingCallback);

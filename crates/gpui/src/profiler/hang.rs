@@ -23,7 +23,24 @@ pub(crate) use monitor::HangMonitor;
 pub use monitor::{HangMonitorConfig, HangMonitorError, HangMonitorPoll, HangMonitorPollReason};
 
 /// Version of the power/visibility-aware measurement rules.
-pub const MEASUREMENT_VERSION: u32 = 3;
+///
+/// 5: display-paced late frames are distinct from individually blocking
+/// work. Earlier budget incidents used a different accounting rule, so
+/// comparisons must keep their measurement versions separate.
+///
+/// 4: draws carry a phase breakdown and, where measured, thread CPU and
+/// memory-fault counters. Inside the draw span this adds a thread-CPU read
+/// at the start of every draw (about 0.5 µs on macOS), two timestamps per
+/// taffy layout pass (about 5 µs for a draw of 100 passes) and, after a
+/// quiet gap or a slow draw, the process fault counters (about 1.7 µs on
+/// macOS, more in a process with many threads).
+///
+/// 3: a present the platform deferred is foreground work, not a presentation:
+/// it no longer seals an interval, clears a pending frame, or ends the input
+/// latency and dirty-to-present spans of the frame it failed to show, and its
+/// window stays pending, even when nothing was invalidated, until a present
+/// lands or the frame outlives its deadline.
+pub const MEASUREMENT_VERSION: u32 = 5;
 
 use super::SerializedLocation;
 use super::journal::{
@@ -369,12 +386,60 @@ pub enum SerializedHangContributor {
         dirty_to_draw_ms: Option<f64>,
         /// Invalidations coalesced into the frame.
         invalidations: u64,
-        /// Time spent rendering views and requesting layout, in milliseconds.
-        request_layout_ms: f64,
-        /// Time spent computing layout and prepainting, in milliseconds.
-        prepaint_ms: f64,
-        /// Time spent painting, in milliseconds.
-        paint_ms: f64,
+        /// Of `duration_ms`, building the root element tree (see
+        /// [`crate::DrawBreakdown`] for what each phase covers). This and
+        /// the other phases and counts are absent for a draw whose phases
+        /// were not measured, rather than zero.
+        request_layout_ms: Option<f64>,
+        /// Of `duration_ms`, every taffy layout pass and its measure
+        /// closures, wherever they ran.
+        layout_ms: Option<f64>,
+        /// Of `duration_ms`, prepaint without its layout passes, including
+        /// cached views and list items rendered during it.
+        prepaint_ms: Option<f64>,
+        /// Of `duration_ms`, painting.
+        paint_ms: Option<f64>,
+        /// Of `duration_ms`, finishing the frame between paint and the
+        /// focus listeners: the accessibility update, freeing the previous
+        /// frame's text layouts and layout tree, and the scene finish.
+        finish_ms: Option<f64>,
+        /// Of `duration_ms`, the focus listeners.
+        focus_ms: Option<f64>,
+        /// Of `duration_ms`, the rest: setup, and the bookkeeping after the
+        /// focus listeners. The seven parts add up to `duration_ms`.
+        other_ms: Option<f64>,
+        /// Taffy layout passes the draw ran.
+        layout_passes: Option<u16>,
+        /// Entity views that rendered.
+        views_rendered: Option<u16>,
+        /// Cached views that replayed their previous prepaint.
+        views_reused: Option<u16>,
+        /// CPU time the drawing thread spent in user mode; absent when not
+        /// measured (a fast draw, or a platform that cannot).
+        user_cpu_ms: Option<f64>,
+        /// CPU time the drawing thread spent in the kernel, which on macOS
+        /// includes decompressing memory it faulted on. What is left of
+        /// `duration_ms` after both CPU times is time off the CPU: waiting
+        /// on disk, a lock or the scheduler.
+        system_cpu_ms: Option<f64>,
+        /// Page faults during the draw; see `faults_process_wide` for whose.
+        faults: Option<u32>,
+        /// Faults that read from disk.
+        major_faults: Option<u32>,
+        /// Pages decompressed from the memory compressor (macOS).
+        decompressions: Option<u32>,
+        /// Whether the fault counters are the whole process's (macOS), so
+        /// background threads' faults are included, rather than the
+        /// drawing thread's (Linux).
+        faults_process_wide: bool,
+        /// For a draw whose views were timed, where the timing started:
+        /// `"start"`, `"prepaint"`, `"layout"` (the end of a layout pass
+        /// part way through prepaint) or `"paint"`. Work done before that
+        /// point is not in `top_views`.
+        views_timed_from: Option<&'static str>,
+        /// The views that spent the most time of their own in the draw,
+        /// longest first; empty when none were recorded.
+        top_views: Vec<SerializedViewTime>,
         /// How many other events in the interval contain this one.
         depth: usize,
     },
@@ -402,9 +467,43 @@ pub enum SerializedHangContributor {
         start_ms: f64,
         /// How long platform submission took, in milliseconds.
         duration_ms: f64,
+        /// What became of the frame: `"presented"`, `"deferred"` (no surface
+        /// to render into; the frame was presented again later) or
+        /// `"dropped"`.
+        outcome: &'static str,
+        /// Of `duration_ms`, the wait for a surface to render into (macOS:
+        /// `nextDrawable`).
+        acquire_ms: f64,
+        /// Of `duration_ms`, encoding the scene's GPU work.
+        encode_ms: f64,
+        /// Of `duration_ms`, handing the work to the GPU and compositor.
+        commit_ms: f64,
+        /// Surfaces the present covered; 0 when the platform does not
+        /// measure the breakdown, and the three splits are then 0 too.
+        layers: u8,
+        /// The most surfaces any layer had submitted but not yet seen
+        /// displayed when it asked for the next one.
+        drawables_in_flight: u8,
+        /// The layer's in-flight count has read above its maximum since it
+        /// last started afresh, and is clamped to it: a displayed-or-discarded
+        /// notice was lost, so `drawables_in_flight` may overstate what the
+        /// compositor holds.
+        drawables_in_flight_clamped: bool,
         /// How many other events in the interval contain this one.
         depth: usize,
     },
+}
+
+/// One view's share of a slow draw (see [`crate::ViewRenderTime`]).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct SerializedViewTime {
+    /// The view's type name.
+    pub view: &'static str,
+    /// Time the view spent itself, excluding views nested in it, in
+    /// milliseconds.
+    pub self_ms: f64,
+    /// How many times the view rendered in the draw.
+    pub renders: u16,
 }
 
 /// Milliseconds with microsecond precision: keeps `dbg!`/JSON output short
@@ -533,29 +632,80 @@ impl SerializedHangContributor {
                 caused_invalidation: timing.caused_invalidation,
                 depth,
             },
-            ForegroundEvent::Draw(timing) => Self::Draw {
-                window_id: timing.window_id.as_u64(),
-                start_ms: since_startup(timing.draw_start),
-                duration_ms,
-                dirty_to_draw_ms: timing.dirty_to_draw_duration().map(as_millis),
-                invalidations: timing.invalidations,
-                request_layout_ms: as_millis(timing.phases.request_layout),
-                prepaint_ms: as_millis(timing.phases.prepaint),
-                paint_ms: as_millis(timing.phases.paint),
-                depth,
-            },
+            ForegroundEvent::Draw(timing) => {
+                let breakdown = timing.breakdown;
+                let measured = breakdown.phases_measured();
+                let phase = |part: Duration| measured.then(|| as_millis(part));
+                let detail = breakdown
+                    .detail_recorded()
+                    .then(|| super::slow_draw_detail(timing.window_id, timing.draw_start))
+                    .flatten();
+                let resources = detail
+                    .as_ref()
+                    .map(|detail| detail.resources)
+                    .unwrap_or_default();
+                let views_timed_from = detail
+                    .as_ref()
+                    .and_then(|detail| detail.views_timed_from)
+                    .map(super::ViewTimingStart::name);
+                let top_views = detail
+                    .iter()
+                    .flat_map(|detail| &detail.views)
+                    .map(|view| SerializedViewTime {
+                        view: view.type_name,
+                        self_ms: as_millis(view.self_time),
+                        renders: view.renders,
+                    })
+                    .collect();
+                Self::Draw {
+                    window_id: timing.window_id.as_u64(),
+                    start_ms: since_startup(timing.draw_start),
+                    duration_ms,
+                    dirty_to_draw_ms: timing.dirty_to_draw_duration().map(as_millis),
+                    invalidations: timing.invalidations,
+                    request_layout_ms: phase(breakdown.request_layout()),
+                    layout_ms: phase(breakdown.layout()),
+                    prepaint_ms: phase(breakdown.prepaint()),
+                    paint_ms: phase(breakdown.paint()),
+                    finish_ms: phase(breakdown.finish()),
+                    focus_ms: phase(breakdown.focus()),
+                    other_ms: phase(breakdown.other()),
+                    layout_passes: measured.then_some(breakdown.layout_passes()),
+                    views_rendered: measured.then_some(breakdown.views_rendered()),
+                    views_reused: measured.then_some(breakdown.views_reused()),
+                    user_cpu_ms: resources.user_cpu().map(as_millis),
+                    system_cpu_ms: resources.system_cpu().map(as_millis),
+                    faults: resources.faults(),
+                    major_faults: resources.major_faults(),
+                    decompressions: resources.decompressions(),
+                    faults_process_wide: resources.faults_process_wide(),
+                    views_timed_from,
+                    top_views,
+                    depth,
+                }
+            }
+            ForegroundEvent::Present(timing) => {
+                let breakdown = timing.report.breakdown;
+                Self::Present {
+                    window_id: timing.window_id.as_u64(),
+                    start_ms: since_startup(timing.present_start),
+                    duration_ms,
+                    outcome: timing.report.outcome.name(),
+                    acquire_ms: as_millis(breakdown.acquire),
+                    encode_ms: as_millis(breakdown.encode),
+                    commit_ms: as_millis(breakdown.commit),
+                    layers: breakdown.layers,
+                    drawables_in_flight: breakdown.drawables_in_flight,
+                    drawables_in_flight_clamped: breakdown.drawables_in_flight_clamped,
+                    depth,
+                }
+            }
             ForegroundEvent::View(timing) => Self::View {
                 name: timing.name,
                 phase: timing.phase.as_str(),
                 start_ms: since_startup(timing.start),
                 duration_ms,
                 self_ms: as_millis(timing.self_duration),
-                depth,
-            },
-            ForegroundEvent::Present(timing) => Self::Present {
-                window_id: timing.window_id.as_u64(),
-                start_ms: since_startup(timing.present_start),
-                duration_ms,
                 depth,
             },
             ForegroundEvent::SmallPolls(flush) => {
@@ -809,6 +959,7 @@ mod tests {
                         present_start: presented_at - Duration::from_millis(1),
                         present_end: presented_at,
                         animation_interval: None,
+                        report: Default::default(),
                     },
                 }),
             )]);
@@ -838,6 +989,7 @@ mod tests {
             present_start: at(380),
             present_end: at(400),
             animation_interval: None,
+            report: Default::default(),
         };
         let frame = FrameTiming {
             refresh_interval: None,
@@ -847,6 +999,7 @@ mod tests {
             invalidations: 3,
             draw_start: at(350),
             draw_end: at(380),
+            breakdown: Default::default(),
             phases: Default::default(),
         };
         let snapshot = FrameSnapshot {
@@ -1047,6 +1200,225 @@ mod tests {
         assert_eq!(serialized.busy_fraction, 1.0);
     }
 
+    /// A slow present names which part of it was slow, so a report can tell
+    /// a starved drawable pool from slow encoding or a GPU backlog. An
+    /// overlay that failed over a base that landed is named on its own,
+    /// without making the frame read as lost.
+    #[test]
+    fn serialized_present_carries_its_breakdown() {
+        let startup = gpui_scheduler::Instant::now();
+        let at = |ms: u64| startup + Duration::from_millis(ms);
+        let presentation = PresentTiming {
+            window_id: WindowId::from(0xB4EA),
+            present_start: at(1000),
+            present_end: at(2000),
+            animation_interval: None,
+            report: crate::PresentReport {
+                outcome: crate::PresentOutcome::Presented,
+                breakdown: crate::PresentBreakdown {
+                    acquire: Duration::from_micros(990_250),
+                    encode: Duration::from_millis(8),
+                    commit: Duration::from_millis(1),
+                    layers: 2,
+                    drawables_in_flight: 2,
+                    drawables_in_flight_clamped: false,
+                },
+            },
+        };
+        let snapshot = FrameSnapshot {
+            interval_start: at(1000),
+            boundary: IntervalBoundary::Idle { ended_at: at(2000) },
+            events: vec![ForegroundEvent::Present(presentation)],
+            small_polls: Vec::new(),
+            dropped_events: 0,
+            journal_discontinuous: false,
+        };
+        let incident =
+            HangIncident::detect(snapshot, HANG_THRESHOLD, FRAME_BUDGET).expect("has contributors");
+        let serialized = SerializedHangIncident::convert(startup, &incident, 8, None);
+
+        let [
+            SerializedHangContributor::Present {
+                duration_ms,
+                outcome,
+                acquire_ms,
+                encode_ms,
+                commit_ms,
+                layers,
+                drawables_in_flight,
+                drawables_in_flight_clamped,
+                ..
+            },
+        ] = serialized.contributors.as_slice()
+        else {
+            panic!("expected one present contributor, got {serialized:?}");
+        };
+        assert_eq!(*duration_ms, 1000.0);
+        assert_eq!(*outcome, "presented");
+        assert_eq!(*acquire_ms, 990.25);
+        assert_eq!(*encode_ms, 8.0);
+        assert_eq!(*commit_ms, 1.0);
+        assert_eq!(*layers, 2);
+        assert_eq!(*drawables_in_flight, 2);
+        assert!(!*drawables_in_flight_clamped);
+    }
+
+    /// A slow draw says which phase was slow, whether the thread was on the
+    /// CPU or waiting on memory, and which views spent the time; parts that
+    /// were not measured serialize as null rather than zero.
+    #[test]
+    fn serialized_draw_carries_its_breakdown() {
+        let startup = gpui_scheduler::Instant::now();
+        let at = |ms: u64| startup + Duration::from_millis(ms);
+        let measured_window = WindowId::from(0xD4A3);
+        let breakdown = crate::DrawBreakdown {
+            request_layout_us: 3_100,
+            layout_us: 12_400,
+            prepaint_us: 180_300,
+            paint_us: 20_100,
+            finish_us: 2_500,
+            focus_us: 600,
+            other_us: 1_000,
+            layout_passes: 41,
+            views_rendered: 7,
+            views_reused: 3,
+            flags: crate::DrawBreakdown::PHASES_MEASURED | crate::DrawBreakdown::DETAIL_RECORDED,
+        };
+        let sample = |user_us: u64, system_us: u64, faults: u64, decompressions: u64| {
+            crate::ResourceSample {
+                user: Duration::from_micros(user_us),
+                system: Duration::from_micros(system_us),
+                faults: Some(faults),
+                major_faults: Some(12),
+                decompressions: Some(decompressions),
+                fault_scope: crate::FaultScope::Process,
+            }
+        };
+        let measured = FrameTiming {
+            window_id: measured_window,
+            dirty_at: Some(at(990)),
+            invalidations: 2,
+            draw_start: at(1000),
+            draw_end: at(1220),
+            breakdown,
+            refresh_interval: None,
+            signal_at: None,
+            phases: Default::default(),
+        };
+        assert!(crate::profiler::record_slow_draw_detail(
+            crate::SlowDrawDetail {
+                window_id: measured_window,
+                draw_start: measured.draw_start,
+                duration: measured.draw_duration(),
+                resources: crate::DrawResources::between(
+                    &sample(1_000, 2_000, 100, 7),
+                    &sample(41_100, 152_200, 48_311, 47_907),
+                ),
+                views_timed_from: Some(crate::ViewTimingStart::Start),
+                views: heapless::Vec::from_slice(&[crate::ViewRenderTime {
+                    type_name: "chat::ChatPanel",
+                    self_time: Duration::from_micros(150_200),
+                    renders: 1,
+                }])
+                .expect("one view fits"),
+            }
+        ));
+        let unmeasured_window = WindowId::from(0xD4A4);
+        let unmeasured = FrameTiming {
+            window_id: unmeasured_window,
+            dirty_at: None,
+            invalidations: 1,
+            draw_start: at(1300),
+            draw_end: at(1500),
+            breakdown: crate::DrawBreakdown {
+                other_us: 200_000,
+                flags: crate::DrawBreakdown::DETAIL_RECORDED,
+                ..Default::default()
+            },
+            refresh_interval: None,
+            signal_at: None,
+            phases: Default::default(),
+        };
+        let snapshot = FrameSnapshot {
+            interval_start: at(1000),
+            boundary: IntervalBoundary::Idle { ended_at: at(1500) },
+            events: vec![
+                ForegroundEvent::Draw(measured),
+                ForegroundEvent::Draw(unmeasured),
+            ],
+            small_polls: Vec::new(),
+            dropped_events: 0,
+            journal_discontinuous: false,
+        };
+        let incident =
+            HangIncident::detect(snapshot, HANG_THRESHOLD, FRAME_BUDGET).expect("has contributors");
+        let serialized = SerializedHangIncident::convert(startup, &incident, 8, None);
+        assert_eq!(serialized.measurement_version, 4);
+        let contributors = serde_json::to_value(&serialized.contributors).expect("serializes");
+
+        assert_eq!(
+            contributors[0],
+            serde_json::json!({
+                "kind": "draw",
+                "window_id": measured_window.as_u64(),
+                "start_ms": 1000.0,
+                "duration_ms": 220.0,
+                "dirty_to_draw_ms": 230.0,
+                "invalidations": 2,
+                "request_layout_ms": 3.1,
+                "layout_ms": 12.4,
+                "prepaint_ms": 180.3,
+                "paint_ms": 20.1,
+                "finish_ms": 2.5,
+                "focus_ms": 0.6,
+                "other_ms": 1.0,
+                "layout_passes": 41,
+                "views_rendered": 7,
+                "views_reused": 3,
+                "user_cpu_ms": 40.1,
+                "system_cpu_ms": 150.2,
+                "faults": 48_211,
+                "major_faults": 0,
+                "decompressions": 47_900,
+                "faults_process_wide": true,
+                "views_timed_from": "start",
+                "top_views": [{"view": "chat::ChatPanel", "self_ms": 150.2, "renders": 1}],
+                "depth": 0,
+            })
+        );
+        assert_eq!(
+            contributors[1],
+            serde_json::json!({
+                "kind": "draw",
+                "window_id": unmeasured_window.as_u64(),
+                "start_ms": 1300.0,
+                "duration_ms": 200.0,
+                "dirty_to_draw_ms": null,
+                "invalidations": 1,
+                "request_layout_ms": null,
+                "layout_ms": null,
+                "prepaint_ms": null,
+                "paint_ms": null,
+                "finish_ms": null,
+                "focus_ms": null,
+                "other_ms": null,
+                "layout_passes": null,
+                "views_rendered": null,
+                "views_reused": null,
+                "user_cpu_ms": null,
+                "system_cpu_ms": null,
+                "faults": null,
+                "major_faults": null,
+                "decompressions": null,
+                "faults_process_wide": false,
+                "views_timed_from": null,
+                "top_views": [],
+                "depth": 0,
+            }),
+            "unmeasured parts are null, and views missing from the buffer are empty"
+        );
+    }
+
     #[test]
     fn phase_is_startup_until_the_first_present() {
         let startup = gpui_scheduler::Instant::now();
@@ -1164,6 +1536,7 @@ mod tests {
                     invalidations: 1,
                     draw_start: at(140),
                     draw_end: at(145),
+                    breakdown: Default::default(),
                     phases: Default::default(),
                 },
                 presentation: PresentTiming {
@@ -1171,6 +1544,7 @@ mod tests {
                     present_start: at(145),
                     present_end: at(150),
                     animation_interval: None,
+                    report: Default::default(),
                 },
             }),
             events: vec![
@@ -1253,6 +1627,7 @@ mod tests {
                     invalidations: 1,
                     draw_start: at(145),
                     draw_end: at(147),
+                    breakdown: Default::default(),
                     phases: Default::default(),
                 },
                 presentation: PresentTiming {
@@ -1260,6 +1635,7 @@ mod tests {
                     present_start: at(149),
                     present_end: at(150),
                     animation_interval: None,
+                    report: Default::default(),
                 },
             }),
             events: vec![task_poll_event(at(0), at(5))],
@@ -1367,6 +1743,7 @@ mod tests {
                         refresh_interval: Some(refresh_interval),
                         signal_at,
                         phases: Default::default(),
+                        breakdown: Default::default(),
                     },
                     presentation: PresentTiming {
                         window_id,
@@ -1375,6 +1752,7 @@ mod tests {
                         // the frame late.
                         present_end: at(submitted_ms + 50),
                         animation_interval: None,
+                        report: Default::default(),
                     },
                 }),
                 events: vec![
@@ -1431,6 +1809,7 @@ mod tests {
                     invalidations: 1,
                     draw_start: at(1),
                     draw_end: at(39),
+                    breakdown: Default::default(),
                     phases: Default::default(),
                 }),
             ],
@@ -1456,6 +1835,60 @@ mod tests {
                 SerializedHangContributor::TaskPoll { depth: 0, .. },
             ]
         ));
+    }
+
+    /// Folded small polls count toward foreground spend, so an interval can
+    /// reach the budget with no retained events at all. The incident then
+    /// has no contributors and the small-poll summary carries the story.
+    #[test]
+    fn small_poll_spend_alone_can_reach_the_budget() {
+        let startup = gpui_scheduler::Instant::now();
+        let at = |ms: u64| startup + Duration::from_millis(ms);
+        let window_id = WindowId::from(0xDE1A7);
+        let snapshot = FrameSnapshot {
+            interval_start: at(0),
+            boundary: IntervalBoundary::Presented(PresentedFrame {
+                frame: FrameTiming {
+                    window_id,
+                    dirty_at: Some(at(0)),
+                    invalidations: 1,
+                    draw_start: at(148),
+                    draw_end: at(149),
+                    breakdown: Default::default(),
+                    refresh_interval: None,
+                    signal_at: None,
+                    phases: Default::default(),
+                },
+                presentation: PresentTiming {
+                    window_id,
+                    present_start: at(149),
+                    present_end: at(150),
+                    animation_interval: None,
+                    report: Default::default(),
+                },
+            }),
+            events: Vec::new(),
+            small_polls: vec![SmallPollFlush {
+                summary: PollSummary {
+                    count: 40,
+                    total: Duration::from_millis(12),
+                },
+                since: at(0),
+                until: at(150),
+            }],
+            dropped_events: 0,
+            journal_discontinuous: false,
+        };
+
+        let incident = HangIncident::detect(snapshot, HANG_THRESHOLD, FRAME_BUDGET)
+            .expect("small-poll spend exceeded the frame budget");
+        assert!(incident.contributors.is_empty());
+        let serialized = SerializedHangIncident::convert(startup, &incident, 8, Some(startup));
+        assert_eq!(serialized.stall_ms, 0.0);
+        assert_eq!(serialized.event_count, 0);
+        assert_eq!(serialized.small_poll_count, 40);
+        assert_eq!(serialized.dirty_to_present_ms, Some(150.0));
+        assert_eq!(serialized.busy_fraction, 0.08);
     }
 
     proptest! {
@@ -1504,12 +1937,14 @@ mod tests {
                         refresh_interval: None,
                         signal_at: None,
                         phases: Default::default(),
+                        breakdown: Default::default(),
                     },
                     presentation: PresentTiming {
                         window_id,
                         present_start: interval_end,
                         present_end: interval_end,
                         animation_interval: None,
+                        report: Default::default(),
                     },
                 }),
                 events,
@@ -1900,6 +2335,7 @@ mod tests {
             present_start: present_end - Duration::from_millis(1),
             present_end,
             animation_interval: None,
+            report: Default::default(),
         }
     }
 
@@ -1912,6 +2348,7 @@ mod tests {
             invalidations: 1,
             draw_start: draw_end - Duration::from_millis(1),
             draw_end,
+            breakdown: Default::default(),
             phases: Default::default(),
         }
     }

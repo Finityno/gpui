@@ -267,9 +267,14 @@ pub(crate) unsafe fn platform_input_from_native(
                 })
             }),
             NSEventType::ScrollWheel => window_height.map(|window_height| {
-                let phase = match native_event.phase() {
-                    NSEventPhase::MayBegin | NSEventPhase::Began => TouchPhase::Started,
+                let momentum_phase = native_event.momentumPhase();
+                let is_momentum = momentum_phase != NSEventPhase::None;
+                let phase = match if is_momentum { momentum_phase } else { native_event.phase() } {
+                    NSEventPhase::MayBegin | NSEventPhase::Began => {
+                        if is_momentum { TouchPhase::Moved } else { TouchPhase::Started }
+                    }
                     NSEventPhase::Ended => TouchPhase::Ended,
+                    NSEventPhase::Cancelled => TouchPhase::Cancelled,
                     _ => TouchPhase::Moved,
                 };
 
@@ -291,8 +296,10 @@ pub(crate) unsafe fn platform_input_from_native(
                     ),
                     delta,
                     touch_phase: phase,
+                    is_momentum,
                     modifiers: read_modifiers(native_event),
                     source: ScrollSource::Pointer,
+                    wheel_notches: None,
                 })
             }),
             NSEventType::LeftMouseDragged

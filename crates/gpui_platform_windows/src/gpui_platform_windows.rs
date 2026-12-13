@@ -8,9 +8,16 @@ mod direct_write;
 mod dispatcher;
 mod display;
 mod events;
+mod frame_schedule;
 mod graphics;
 mod keyboard;
+#[cfg(test)]
+mod native_tests;
 mod platform;
+mod print_geometry;
+mod printing;
+#[cfg(all(test, feature = "test-support"))]
+mod renderer_pixel_tests;
 mod system_notifications;
 mod system_settings;
 mod util;
@@ -24,6 +31,8 @@ pub(crate) use direct_write::*;
 pub(crate) use dispatcher::*;
 pub(crate) use display::*;
 pub(crate) use events::*;
+pub(crate) use frame_schedule::*;
+pub(crate) use graphics::*;
 pub(crate) use keyboard::*;
 pub(crate) use platform::*;
 pub(crate) use system_notifications::*;
@@ -34,6 +43,11 @@ pub(crate) use window::*;
 pub(crate) use wrapper::*;
 
 pub use platform::WindowsPlatform;
+#[doc(hidden)]
+pub use frame_schedule::{FrameCounters, frame_counters, vsync_thread_id};
+
+#[cfg(any(feature = "bench-support", feature = "test-support"))]
+pub use gpui_renderer_d3d11::DirectXHeadlessRenderer;
 
 // `cfg(test)` here doesn't build `gpui_renderer_d3d11`'s headless renderer; only its features do.
 #[cfg(all(feature = "d3d11", feature = "headless-renderer"))]

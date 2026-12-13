@@ -219,6 +219,20 @@ pub struct Style {
     /// style property to limit the potential blast radius.
     pub restrict_scroll_to_axis: bool,
 
+    /// Whether a wheel event this element actually scrolled should stop propagating.
+    ///
+    /// GPUI's default is to let every scroll event keep bubbling, so an ancestor scroller moves
+    /// at the same time as the element under the pointer. Setting this makes the element consume
+    /// events it consumed and pass on the ones it could not act on — a nested scroller scrolls
+    /// alone until it reaches the end of its content, and only then does the gesture chain to
+    /// the parent. This is the behavior browsers give you for free (`overscroll-behavior: auto`).
+    ///
+    /// Only events that moved this element's scroll offset are consumed. Events on an axis this
+    /// element does not scroll, and events that arrive when it is already at that bound, still
+    /// propagate. The element's own `on_scroll_wheel` handlers are unaffected: they are dispatched
+    /// before this listener consumes anything.
+    pub propagate_scroll_at_bounds_only: bool,
+
     // Position properties
     /// What should the `position` value of this struct use as a base offset?
     pub position: Position,
@@ -300,6 +314,17 @@ pub struct Style {
 
     /// The opacity of this element
     pub opacity: Option<f32>,
+
+    /// Whether this element's children are painted as "glass content": their
+    /// fills only blend RGB and preserve the destination alpha, so rounded
+    /// anti-aliased edges drawn on top of a translucent glass surface don't
+    /// punch through it.
+    ///
+    /// Glass mode is inherited by descendants. `Some(true)` turns it on,
+    /// `Some(false)` turns it back off for an opaque subtree (e.g. a crisp
+    /// content panel nested inside a glass surface), and `None` inherits the
+    /// surrounding state. Set via [`crate::Styled::glass`].
+    pub glass_content: Option<bool>,
 
     /// The grid columns of this element
     /// Roughly equivalent to the Tailwind `grid-cols-<number>`
@@ -642,6 +667,34 @@ impl Style {
         }
     }
 
+    pub(crate) fn with_overflow<R>(
+        &self,
+        bounds: Bounds<Pixels>,
+        window: &mut Window,
+        draw: impl FnOnce(&mut Window) -> R,
+    ) -> R {
+        let rem_size = window.rem_size();
+        let mask = self.overflow_mask(bounds, rem_size);
+        window.with_content_mask(mask, |window| {
+            if self.overflow.x == Overflow::Visible || self.overflow.y == Overflow::Visible {
+                return draw(window);
+            }
+            let Some(mask) = mask else { return draw(window); };
+            let corners = self.corner_radii.to_pixels(rem_size)
+                .clamp_radii_for_quad_size(bounds.size);
+            let widths = if self.border_color.is_some_and(|color| !color.is_transparent()) {
+                self.border_widths.to_pixels(rem_size)
+            } else { Edges::default() };
+            let corners = Corners {
+                top_left: (corners.top_left - widths.top.max(widths.left)).max(Pixels::ZERO),
+                top_right: (corners.top_right - widths.top.max(widths.right)).max(Pixels::ZERO),
+                bottom_right: (corners.bottom_right - widths.bottom.max(widths.right)).max(Pixels::ZERO),
+                bottom_left: (corners.bottom_left - widths.bottom.max(widths.left)).max(Pixels::ZERO),
+            };
+            window.with_rounded_clip(mask.bounds, corners, draw)
+        })
+    }
+
     /// Get the content mask for this element style, based on the given bounds.
     /// If the element does not hide its overflow, this will return `None`.
     pub fn overflow_mask(
@@ -725,7 +778,8 @@ impl Style {
                 Some(color) => match color.tag {
                     BackgroundTag::Solid
                     | BackgroundTag::PatternSlash
-                    | BackgroundTag::Checkerboard => color.solid,
+                    | BackgroundTag::Checkerboard
+                    | BackgroundTag::PatternStripe => color.solid,
 
                     BackgroundTag::LinearGradient => color
                         .colors
@@ -788,6 +842,7 @@ impl Default for Style {
             },
             allow_concurrent_scroll: false,
             restrict_scroll_to_axis: false,
+            propagate_scroll_at_bounds_only: false,
             scrollbar_width: AbsoluteLength::default(),
             position: Position::Relative,
             inset: Edges::auto(),
@@ -818,6 +873,7 @@ impl Default for Style {
             text: TextStyleRefinement::default(),
             mouse_cursor: None,
             opacity: None,
+            glass_content: None,
             grid_rows: None,
             grid_cols: None,
             grid_location: None,

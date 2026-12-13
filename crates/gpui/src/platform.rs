@@ -24,7 +24,7 @@ use crate::{
     DEFAULT_WINDOW_SIZE, DevicePixels, DispatchEventResult, Edges, ExternalDragPayload, Font,
     FontId, FontMetrics, FontRun, ForegroundExecutor, Global, GlyphId, GpuSpecs, Hsla, ImageSource,
     Keymap, LineLayout, MissingGlyphSink, Pixels, PlatformGestures, PlatformInput, Point, Priority,
-    RenderGlyphParams, RenderImage, RenderImageParams, RenderSvgParams, Scene, ShapedGlyph,
+    RenderGlyphParams, RenderImage, RenderImageParams, RenderSvgParams, Rgba, Scene, ShapedGlyph,
     ShapedRun, SharedString, Size, SvgRenderer, SystemWindowTab, Task, Window, WindowControlArea,
     hash, point, px, size,
 };
@@ -39,20 +39,21 @@ use gpui_util::collections::FxHashMap;
 #[cfg(any(test, feature = "headless-renderer"))]
 use image::RgbaImage;
 use image::codecs::{gif::GifDecoder, webp::WebPDecoder};
-use image::{DynamicImage, Frame, Rgba};
+use image::{DynamicImage, Frame};
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use schemars::JsonSchema;
 use seahash::SeaHasher;
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
 use std::borrow::Cow;
-use std::collections::hash_map::Entry;
+use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
 use std::io::Cursor;
 use std::ops;
 use std::time::Duration;
 use std::{
     ffi::OsString,
+    any::Any,
     fmt::{self, Debug},
     ops::Range,
     path::{Path, PathBuf},
@@ -62,6 +63,25 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
 };
+
+/// A slot for native content beneath a window's rendered scene, made by the
+/// window on platforms whose native content is a compositor visual. Its
+/// handle is what [`NativeView::new`](crate::NativeView::new) takes there.
+pub trait PlatformNativeSurface {
+    /// Updates the native surface geometry in device pixels. A surface that
+    /// is attached as a native view is placed from the scene, and ignores
+    /// this.
+    fn set_bounds(&self, bounds: Bounds<DevicePixels>) -> Result<()>;
+    /// Updates whether the native surface participates in composition. A
+    /// surface that is attached as a native view is shown where the scene
+    /// paints it, and ignores this.
+    fn set_visible(&self, visible: bool) -> Result<()>;
+    /// Returns the platform attachment object. On Windows it is the portal's
+    /// `IDCompositionVisual` as a raw `IUnknown` pointer (`*mut c_void`),
+    /// borrowed for the surface's lifetime, so a host built against any
+    /// `windows-core` release can recover it; take a reference to keep it.
+    fn platform_handle(&self) -> Box<dyn Any>;
+}
 use strum::EnumIter;
 use uuid::Uuid;
 
@@ -160,8 +180,8 @@ pub enum ActivationPolicy {
 #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
 pub(crate) use test::*;
 
-#[cfg(any(test, feature = "test-support"))]
-pub use test::TestDispatcher;
+#[cfg(any(test, feature = "test-support", feature = "bench-support"))]
+pub use test::{TestDispatcher, TestWindow};
 
 #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
 pub use threaded_dispatcher::ThreadedDispatcher;
@@ -1125,6 +1145,105 @@ impl PlatformFrameSignal {
     }
 }
 
+/// What became of a frame handed to [`PlatformWindow::present`].
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Default)]
+pub enum PresentOutcome {
+    /// The frame was submitted for display.
+    #[default]
+    Presented,
+    /// The platform had no surface to render into (on macOS, `nextDrawable`
+    /// returned none, or had not handed one back within the present's wait)
+    /// and submitted nothing. The frame is still owed: the
+    /// window keeps it pending and re-arms its frame source, and the next
+    /// frame request presents it. Retries run at the rate the platform
+    /// delivers frame requests (macOS: once per display refresh), so an
+    /// error that repeats every frame must be reported as
+    /// [`Self::Dropped`], never as this.
+    Deferred,
+    /// The frame was lost to an error and is not retried.
+    Dropped,
+}
+
+impl PresentOutcome {
+    /// A stable lowercase name for logs and telemetry.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Presented => "presented",
+            Self::Deferred => "deferred",
+            Self::Dropped => "dropped",
+        }
+    }
+}
+
+/// Where the time of one present went, for platforms that measure it.
+///
+/// A platform that reports no breakdown leaves every field zero, so
+/// `layers == 0` means "not measured" rather than "free".
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Default)]
+pub struct PresentBreakdown {
+    /// Waiting for a surface to render into (macOS: `nextDrawable`).
+    pub acquire: Duration,
+    /// Encoding the scene's GPU work.
+    pub encode: Duration,
+    /// Handing the encoded work and the surface to the GPU and compositor,
+    /// including any wait the synchronous (in-transaction) path makes.
+    pub commit: Duration,
+    /// How many surfaces the present covered.
+    pub layers: u8,
+    /// The most surfaces any one layer had submitted but not yet seen
+    /// displayed or discarded when it asked for the next one; a count near
+    /// the layer's maximum means the compositor is holding them.
+    pub drawables_in_flight: u8,
+    /// A layer's in-flight count has read above the most surfaces it can
+    /// have since the count last started afresh, which happens only when the
+    /// notice that one was displayed or discarded never came.
+    /// `drawables_in_flight` is clamped to that maximum, and since clamping
+    /// removes only the excess, it may overstate what the compositor holds
+    /// for as long as this is set.
+    pub drawables_in_flight_clamped: bool,
+}
+
+/// The result of one [`PlatformWindow::present`] call.
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Default)]
+pub struct PresentReport {
+    /// What became of the frame.
+    pub outcome: PresentOutcome,
+    /// Where the present's time went, when the platform measures it.
+    pub breakdown: PresentBreakdown,
+}
+
+/// Whose memory faults a [`ResourceSample`]'s fault counters count.
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Default)]
+pub enum FaultScope {
+    /// The sampling thread's own faults.
+    #[default]
+    Thread,
+    /// The whole process's faults, background threads' included.
+    Process,
+}
+
+/// A reading of the calling thread's CPU time and, where the platform can
+/// read them cheaply, memory-fault counters (see
+/// [`PlatformDispatcher::sample_draw_resources`]). Counters are cumulative;
+/// the difference between two samples is what happened in between.
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Default)]
+pub struct ResourceSample {
+    /// CPU time the thread has spent in user mode.
+    pub user: Duration,
+    /// CPU time the thread has spent in the kernel. On macOS, decompressing
+    /// compressed memory on a fault runs in the faulting thread and is
+    /// charged here.
+    pub system: Duration,
+    /// Page faults, of any kind. `None` when not read.
+    pub faults: Option<u64>,
+    /// Faults that read from disk (macOS: page-ins; Linux: major faults).
+    pub major_faults: Option<u64>,
+    /// Pages decompressed from the memory compressor (macOS only).
+    pub decompressions: Option<u64>,
+    /// Whose faults `faults` and `major_faults` count.
+    pub fault_scope: FaultScope,
+}
+
 /// The application's lifecycle phase, as owned and reported by a mobile OS.
 ///
 /// `Inactive` means visible but not receiving input (a system dialog on
@@ -1203,6 +1322,34 @@ pub enum TextInputStateChange {
     ContentChanged,
 }
 
+/// A bounded PDF snapshot to submit using a platform-native print dialog.
+#[derive(Clone, Debug)]
+pub struct PrintPdfOptions {
+    /// The document title displayed in the native print UI and spool queue.
+    pub title: String,
+    /// The immutable PDF bytes. Cloning options shares this allocation.
+    pub data: std::sync::Arc<[u8]>,
+}
+
+impl PrintPdfOptions {
+    /// Rejects oversized or non-PDF input before opening native UI.
+    pub fn validate(&self) -> Result<()> {
+        anyhow::ensure!(self.data.len() <= 256 * 1024 * 1024, "The PDF exceeds the 256 MiB print limit");
+        anyhow::ensure!(self.data.starts_with(b"%PDF-"), "The print document is not a PDF");
+        anyhow::ensure!(!self.title.trim().is_empty() && self.title.len() <= 1024 && !self.title.contains('\0'), "The print job title must contain between 1 and 1024 bytes without null characters");
+        Ok(())
+    }
+}
+
+/// Completion of a native print interaction.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PrintOutcome {
+    /// The operating system accepted the job; physical output is not guaranteed.
+    Submitted,
+    /// The user or owner cancelled the interaction before completion.
+    Cancelled,
+}
+
 #[expect(missing_docs)]
 pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn bounds(&self) -> Bounds<Pixels>;
@@ -1250,6 +1397,17 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
         detail: Option<&str>,
         answers: &[PromptButton],
     ) -> Option<oneshot::Receiver<usize>>;
+    /// Opens a native PDF print dialog owned by this window.
+    ///
+    /// Dropping the receiver requests cancellation. Native resources remain retained
+    /// until the dialog/job has acknowledged cancellation or otherwise completed.
+    fn print_pdf(&self, _options: PrintPdfOptions) -> oneshot::Receiver<Result<PrintOutcome>> {
+        let (sender, receiver) = oneshot::channel();
+        if sender.send(Err(anyhow::anyhow!("Native PDF printing is not supported on this platform"))).is_err() {
+            log::debug!("Print receiver closed before the unsupported-platform reply");
+        }
+        receiver
+    }
     fn activate(&self);
     /// Requests that the operating system draw attention to this window.
     fn request_attention(&self) {}
@@ -1261,6 +1419,24 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn background_appearance(&self) -> WindowBackgroundAppearance;
     fn set_title(&mut self, title: &str);
     fn set_background_appearance(&self, background_appearance: WindowBackgroundAppearance);
+    /// Pins the window's system appearance (macOS `NSWindow.appearance`) to
+    /// the given value, or restores following the system when `None`.
+    /// This also drives system materials embedded in the window — notably the
+    /// glass/blur background view, so a dark-themed window over a light
+    /// system keeps a dark glass material. Default is a no-op on platforms
+    /// without per-window appearance.
+    fn set_appearance_override(&self, _appearance: Option<WindowAppearance>) {}
+    /// Tints the system glass backdrop (macOS 26+ `NSGlassEffectView`) with
+    /// the given color, or restores the untinted adaptive material when
+    /// `None`. The light glass material aggressively brightens its backdrop;
+    /// a tint replaces that adaptive wash while keeping the backdrop
+    /// translucent. Default is a no-op on platforms without a tintable glass
+    /// backdrop.
+    fn set_background_glass_tint(&self, _tint: Option<Rgba>) {}
+    /// Selects the system glass backdrop style (macOS 26+
+    /// `NSGlassEffectView`). Default is a no-op on platforms without a
+    /// styleable glass backdrop.
+    fn set_background_glass_style(&self, _style: WindowGlassStyle) {}
     fn minimize(&self);
     fn zoom(&self);
     fn toggle_fullscreen(&self);
@@ -1333,6 +1509,41 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn on_button_layout_changed(&self, _callback: Box<dyn FnMut()>) {}
     fn draw(&self, scene: &Scene);
     fn schedule_frame(&self) {}
+    /// Asks for one frame request no earlier than `at`, for demand GPUI
+    /// knows it will not serve sooner: a frame its frame-rate cap refused,
+    /// or the next step of a scene that animates on its own. A platform that
+    /// schedules frames on demand can then sleep until `at` instead of
+    /// delivering requests that are refused one vsync after another.
+    ///
+    /// Any later wake through [`Self::frame_waker`] (a view notified, a
+    /// next-frame callback) supersedes the deadline and asks for the next
+    /// frame as usual, so nothing else waits for `at`.
+    ///
+    /// Returns whether the platform took the request. If not (the default),
+    /// GPUI wakes the frame waker instead, as it does for all other demand.
+    fn request_frame_at(&self, _at: Instant) -> bool {
+        false
+    }
+    /// Tells the platform that this window's frames answer the user (their
+    /// input, or an animation they started) until `until`, so it may ask the
+    /// system to draw them sooner. Frames after it are left on the system's
+    /// default scheduling. The default does nothing.
+    fn set_interactive_until(&self, _until: Instant) {}
+    /// Draws a scene and says what became of the frame.
+    ///
+    /// Every present goes through here, so this is where a platform reports
+    /// what became of the frame and, when it measures it, where the time
+    /// went. The fallback draws with [`Self::draw`] and reports a presented
+    /// frame with no breakdown.
+    fn present(&self, scene: &Scene) -> PresentReport {
+        self.draw(scene);
+        PresentReport::default()
+    }
+    /// Creates a slot for native content beneath the window's rendered scene.
+    fn create_native_surface(&self) -> Result<Rc<dyn PlatformNativeSurface>> {
+        anyhow::bail!("native surface portals are not supported on this platform")
+    }
+    fn completed_frame(&self) {}
     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas>;
     fn is_subpixel_rendering_supported(&self) -> bool;
 
@@ -1371,6 +1582,27 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn move_tab_to_new_window(&self) {}
     fn toggle_window_tab_overview(&self) {}
     fn set_tabbing_identifier(&self, _identifier: Option<String>) {}
+    /// Whether [`PlatformWindow::show_native_context_menu`] presents an OS-drawn
+    /// menu on this platform. Callers should fall back to a GPUI-drawn menu when
+    /// this returns `false`.
+    fn can_show_native_context_menu(&self) -> bool {
+        false
+    }
+    /// Presents a native (OS-drawn) context menu at the given position in window
+    /// content coordinates. Implementations must build the menu synchronously (the
+    /// keymap borrow does not outlive this call) and must invoke `on_select`
+    /// exactly once: with the depth-first index of the chosen entry (counting only
+    /// [`NativeMenuItem::Entry`] items), or `None` if the menu was dismissed. The
+    /// default implementation reports a dismissal.
+    fn show_native_context_menu(
+        &self,
+        _menu: Vec<NativeMenuItem>,
+        _position: Point<Pixels>,
+        _keymap: &Keymap,
+        on_select: Box<dyn FnOnce(Option<usize>)>,
+    ) {
+        on_select(None);
+    }
 
     fn native_window_state(&self) -> Option<Vec<u8>> {
         None
@@ -1571,6 +1803,20 @@ pub trait PlatformDispatcher: Send + Sync {
         ActivityGuard::noop()
     }
 
+    /// Reads the calling thread's CPU time and, when `process_counters` is
+    /// set, the fault counters that cost more to read, for a window draw's
+    /// resource accounting. Platforms that read thread-scoped fault counters
+    /// as cheaply as the CPU time may return them regardless.
+    ///
+    /// Called on the main thread at the start of every draw and at the end
+    /// of a slow one, so it must cost at most a few microseconds. `None`
+    /// means the platform does not measure this; a platform whose thread
+    /// times are too coarse to split one draw (Windows' are 15.6 ms ticks)
+    /// should report `None` rather than mislead.
+    fn sample_draw_resources(&self, _process_counters: bool) -> Option<ResourceSample> {
+        None
+    }
+
     #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
     fn as_test(&self) -> Option<&TestDispatcher> {
         None
@@ -1599,6 +1845,16 @@ pub trait PlatformTextSystem: Send + Sync {
     fn font_metrics(&self, font_id: FontId) -> FontMetrics;
     /// Get typographic bounds for a glyph.
     fn typographic_bounds(&self, font_id: FontId, glyph_id: GlyphId) -> Result<Bounds<f32>>;
+    /// Whether the glyph marks any pixels at all, as opposed to a blank such
+    /// as a space. Consulted only when a raster came back empty, to tell an
+    /// expected blank (cached) from a glyph that failed to rasterize (retried
+    /// next frame). Backends whose `typographic_bounds` are outline extents
+    /// need no override; one that reports advance metrics must, or every
+    /// blank is retried on every frame.
+    fn glyph_has_ink(&self, font_id: FontId, glyph_id: GlyphId) -> Result<bool> {
+        let bounds = self.typographic_bounds(font_id, glyph_id)?;
+        Ok(bounds.size.width > 0.0 && bounds.size.height > 0.0)
+    }
     /// Get the advance width for a glyph.
     fn advance(&self, font_id: FontId, glyph_id: GlyphId) -> Result<Size<f32>>;
     /// Get the glyph ID for a character.
@@ -1613,6 +1869,13 @@ pub trait PlatformTextSystem: Send + Sync {
     ) -> Result<(Size<DevicePixels>, Vec<u8>)>;
     /// Layout a line of text with the given font runs.
     fn layout_line(&self, text: &str, font_size: Pixels, runs: &[FontRun]) -> LineLayout;
+    /// Optional admitted shaping; unsupported backends never fall through to
+    /// the unaccounted legacy shaper.
+    fn layout_line_admitted(
+        &self, _source: crate::AdmittedTextSource, _font_size: Pixels, _runs: &[FontRun],
+    ) -> std::result::Result<crate::AdmittedLineLayout, crate::TextAllocationError> {
+        Err(crate::TextAllocationError::UnsupportedBackend)
+    }
     /// Returns the recommended text rendering mode for the given font and size.
     fn recommended_rendering_mode(&self, _font_id: FontId, _font_size: Pixels)
     -> TextRenderingMode;
@@ -1667,6 +1930,13 @@ impl PlatformTextSystem for NoopTextSystem {
                 },
             },
         }
+    }
+
+    /// The dummy typographic bounds below are non-zero, but this backend
+    /// never rasterizes anything, so every glyph is a blank to be cached as
+    /// such rather than retried on every frame.
+    fn glyph_has_ink(&self, _font_id: FontId, _glyph_id: GlyphId) -> Result<bool> {
+        Ok(false)
     }
 
     fn typographic_bounds(&self, _font_id: FontId, _glyph_id: GlyphId) -> Result<Bounds<f32>> {
@@ -1833,6 +2103,12 @@ impl From<RenderImageParams> for AtlasKey {
     }
 }
 
+/// How many drawn frames a glyph, SVG or image tile may go unreferenced before an atlas
+/// is allowed to reclaim it (about ten seconds at 60Hz). Shared by the atlas that
+/// retires tiles and by [`Window`](crate::Window), which redraws without cached
+/// views when its retained scene is older than this and so may still name them.
+pub const ATLAS_TILE_MAX_IDLE_FRAMES: u64 = 600;
+
 #[expect(missing_docs)]
 pub trait PlatformAtlas {
     /// The builder runs with the atlas locked and must not re-enter the same atlas.
@@ -1842,6 +2118,36 @@ pub trait PlatformAtlas {
         build: &mut dyn FnMut() -> Result<Option<(Size<DevicePixels>, Cow<'a, [u8]>)>>,
     ) -> Result<Option<AtlasTile>>;
     fn remove(&self, key: &AtlasKey);
+
+    /// Advances the atlas's frame counter and records every tile `scene` references
+    /// as used in that frame. A tile reaches a scene either through
+    /// [`get_or_insert_with`](Self::get_or_insert_with) at paint time or by
+    /// [`Scene::replay`] copying a cached view's primitives forward, and only the
+    /// scene sees both, so this — not the lookup — is what keeps a tile alive.
+    /// Atlases that never retire tiles ignore it.
+    fn note_frame_drawn(&self, _scene: &Scene) {}
+
+    /// Frees tiles that no drawn frame has referenced for at least
+    /// `max_idle_frames` frames, and the page they sat on once it holds nothing.
+    /// Image tiles included: an image is painted from its [`RenderImage`],
+    /// which uploads it again if it comes back, and most images are never
+    /// passed to [`Window::drop_image`](crate::Window::drop_image), so keeping
+    /// them until then kept every image a window ever showed. Amortised:
+    /// examines at most one page per call.
+    fn retire_unused(&self, _max_idle_frames: u64) {}
+
+    /// The number of frames passed to [`note_frame_drawn`](Self::note_frame_drawn)
+    /// so far; `0` for atlases that never retire tiles.
+    fn frame_index(&self) -> u64 {
+        0
+    }
+
+    /// Changes whenever the atlas drops every tile at once, as it does when
+    /// its device is lost, so that a tile handed out before may name nothing;
+    /// `0` for atlases that never do.
+    fn generation(&self) -> u64 {
+        0
+    }
 
     fn remove_where(&self, predicate: &mut dyn FnMut(&AtlasKey) -> bool);
 
@@ -1889,14 +2195,41 @@ impl AtlasInvalidationFlag {
 #[doc(hidden)]
 pub struct AtlasState<Backend> {
     tiles_by_key: FxHashMap<AtlasKey, AtlasTile>,
+    /// Every live tile, grouped by the page it sits on, with the frame it was
+    /// last drawn. Ordered so `retire_unused` can walk the pages round-robin.
+    pages: BTreeMap<AtlasPageKey, FxHashMap<TileId, AtlasTileRecord>>,
+    /// Frames seen through `note_frame_drawn`. Never reset, not even by
+    /// `clear`: `Window` compares it against the frame it last presented at to
+    /// decide whether its retained scene may name retired tiles.
+    frame: u64,
+    /// The page the previous `retire_unused` call examined.
+    retire_cursor: Option<AtlasPageKey>,
+    /// Counts `clear` calls; see [`PlatformAtlas::generation`].
+    generation: u64,
     glyphs_invalidated: AtlasInvalidationFlag,
     pub backend: Backend,
+}
+
+/// Orders pages by kind, then by index within the kind.
+type AtlasPageKey = (u32, u32);
+
+fn atlas_page_key(id: AtlasTextureId) -> AtlasPageKey {
+    (id.kind as u32, id.index)
+}
+
+struct AtlasTileRecord {
+    key: AtlasKey,
+    last_used_frame: u64,
 }
 
 impl<Backend> AtlasState<Backend> {
     pub fn new(backend: Backend) -> Self {
         Self {
             tiles_by_key: FxHashMap::default(),
+            pages: BTreeMap::new(),
+            frame: 0,
+            retire_cursor: None,
+            generation: 0,
             glyphs_invalidated: AtlasInvalidationFlag::default(),
             backend,
         }
@@ -1912,8 +2245,107 @@ impl<Backend> AtlasState<Backend> {
 
     pub fn clear(&mut self, reset_backend: impl FnOnce(&mut Backend)) {
         self.tiles_by_key.clear();
+        self.pages.clear();
+        self.retire_cursor = None;
+        self.generation += 1;
         reset_backend(&mut self.backend);
         self.glyphs_invalidated.mark();
+    }
+
+    /// See [`PlatformAtlas::generation`].
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// See [`PlatformAtlas::frame_index`].
+    pub fn frame_index(&self) -> u64 {
+        self.frame
+    }
+
+    /// The number of tiles the atlas holds.
+    pub fn tile_count(&self) -> usize {
+        self.tiles_by_key.len()
+    }
+
+    /// See [`PlatformAtlas::note_frame_drawn`].
+    pub fn note_frame_drawn(&mut self, scene: &Scene) {
+        self.frame += 1;
+        self.mark_scene_tiles(scene);
+    }
+
+    /// Records every tile `scene` references as used in the current frame,
+    /// without advancing it.
+    pub fn mark_scene_tiles(&mut self, scene: &Scene) {
+        let frame = self.frame;
+        // `Scene::finish` sorts each sprite list by texture and then tile id
+        // within a draw order, so a glyph repeated across a line of text
+        // collapses to one lookup, and a run of sprites on one page to one
+        // page lookup.
+        let mut previous: Option<(AtlasTextureId, TileId)> = None;
+        let mut page: Option<(
+            AtlasTextureId,
+            Option<&mut FxHashMap<TileId, AtlasTileRecord>>,
+        )> = None;
+        let tiles = scene
+            .monochrome_sprites
+            .iter()
+            .map(|sprite| sprite.tile)
+            .chain(scene.subpixel_sprites.iter().map(|sprite| sprite.tile))
+            .chain(scene.polychrome_sprites.iter().map(|sprite| sprite.tile));
+        for tile in tiles {
+            let identity = (tile.texture_id, tile.tile_id);
+            if previous == Some(identity) {
+                continue;
+            }
+            previous = Some(identity);
+            if page.as_ref().is_none_or(|(id, _)| *id != tile.texture_id) {
+                page = Some((
+                    tile.texture_id,
+                    self.pages.get_mut(&atlas_page_key(tile.texture_id)),
+                ));
+            }
+            // A scene can name a tile this atlas no longer holds (a retained
+            // scene outliving the idle window before `Window` catches it);
+            // there is nothing to mark then.
+            if let Some((_, Some(records))) = page.as_mut()
+                && let Some(record) = records.get_mut(&tile.tile_id)
+            {
+                record.last_used_frame = frame;
+            }
+        }
+    }
+
+    fn touch(&mut self, tile: AtlasTile) {
+        if let Some(record) = self
+            .pages
+            .get_mut(&atlas_page_key(tile.texture_id))
+            .and_then(|records| records.get_mut(&tile.tile_id))
+        {
+            record.last_used_frame = self.frame;
+        }
+    }
+
+    fn record(&mut self, tile: AtlasTile, key: AtlasKey) {
+        self.pages
+            .entry(atlas_page_key(tile.texture_id))
+            .or_default()
+            .insert(
+                tile.tile_id,
+                AtlasTileRecord {
+                    key,
+                    last_used_frame: self.frame,
+                },
+            );
+    }
+
+    fn forget(&mut self, tile: AtlasTile) {
+        let page_key = atlas_page_key(tile.texture_id);
+        if let Some(records) = self.pages.get_mut(&page_key) {
+            records.remove(&tile.tile_id);
+            if records.is_empty() {
+                self.pages.remove(&page_key);
+            }
+        }
     }
 }
 
@@ -1929,25 +2361,26 @@ impl<Backend: AtlasBackend> AtlasState<Backend> {
         key: AtlasKey,
         build: &mut dyn FnMut() -> Result<Option<(Size<DevicePixels>, Cow<'a, [u8]>)>>,
     ) -> Result<Option<AtlasTile>> {
-        match self.tiles_by_key.entry(key) {
-            Entry::Occupied(entry) => Ok(Some(*entry.get())),
-            Entry::Vacant(entry) => {
-                profiling::scope!("new tile");
-                let Some((size, bytes)) = build()? else {
-                    return Ok(None);
-                };
-                let is_image = matches!(entry.key(), AtlasKey::Image(_));
-                let tile =
-                    self.backend
-                        .insert(entry.key().texture_kind(), is_image, size, &bytes)?;
-                entry.insert(tile);
-                Ok(Some(tile))
-            }
+        if let Some(tile) = self.tiles_by_key.get(&key).copied() {
+            self.touch(tile);
+            return Ok(Some(tile));
         }
+        profiling::scope!("new tile");
+        let Some((size, bytes)) = build()? else {
+            return Ok(None);
+        };
+        let is_image = matches!(key, AtlasKey::Image(_));
+        let tile = self
+            .backend
+            .insert(key.texture_kind(), is_image, size, &bytes)?;
+        self.record(tile, key.clone());
+        self.tiles_by_key.insert(key, tile);
+        Ok(Some(tile))
     }
 
     pub fn remove(&mut self, key: &AtlasKey) {
         if let Some(tile) = self.tiles_by_key.remove(key) {
+            self.forget(tile);
             self.backend.remove(tile);
             if matches!(key, AtlasKey::Glyph(_)) {
                 self.glyphs_invalidated.mark();
@@ -1955,18 +2388,61 @@ impl<Backend: AtlasBackend> AtlasState<Backend> {
         }
     }
 
+    /// See [`PlatformAtlas::retire_unused`]. Examines the page after the one
+    /// the previous call examined and returns how many tiles it retired; the
+    /// backend frees the page itself once its last tile is removed.
+    pub fn retire_unused(&mut self, max_idle_frames: u64) -> usize {
+        let next = match self.retire_cursor {
+            Some(cursor) => self
+                .pages
+                .range((ops::Bound::Excluded(cursor), ops::Bound::Unbounded))
+                .next()
+                .or_else(|| self.pages.iter().next()),
+            None => self.pages.iter().next(),
+        };
+        let Some((&page_key, records)) = next else {
+            return 0;
+        };
+        self.retire_cursor = Some(page_key);
+        let frame = self.frame;
+        let idle: Vec<AtlasKey> = records
+            .values()
+            .filter(|record| frame.saturating_sub(record.last_used_frame) >= max_idle_frames)
+            .map(|record| record.key.clone())
+            .collect();
+        let retired = idle.len();
+        for key in idle {
+            self.remove(&key);
+        }
+        if retired > 0 {
+            log::debug!(
+                "[atlas] retired {retired} idle tile(s) from page {page_key:?} at frame {frame}{}",
+                if self.pages.contains_key(&page_key) {
+                    ""
+                } else {
+                    "; page emptied"
+                }
+            );
+        }
+        retired
+    }
+
     pub fn remove_where(&mut self, mut predicate: impl FnMut(&AtlasKey) -> bool) {
-        let backend = &mut self.backend;
-        let mut removed_glyph = false;
+        let mut removed = Vec::new();
         self.tiles_by_key.retain(|key, tile| {
             if predicate(key) {
-                removed_glyph |= matches!(key, AtlasKey::Glyph(_));
-                backend.remove(*tile);
+                removed.push((matches!(key, AtlasKey::Glyph(_)), *tile));
                 false
             } else {
                 true
             }
         });
+        let mut removed_glyph = false;
+        for (is_glyph, tile) in removed {
+            removed_glyph |= is_glyph;
+            self.forget(tile);
+            self.backend.remove(tile);
+        }
         if removed_glyph {
             self.glyphs_invalidated.mark();
         }
@@ -2154,7 +2630,7 @@ pub enum AtlasTextureKind {
     Subpixel = 2,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(C)]
 #[expect(missing_docs)]
 pub struct TileId(pub u32);
@@ -2826,6 +3302,16 @@ pub struct WindowOptions {
     /// Tab group name, allows opening the window as a native tab on macOS 10.12+. Windows with the same tabbing identifier will be grouped together.
     pub tabbing_identifier: Option<String>,
 
+    /// Whether the window keeps drawing and presenting frames while it is
+    /// hidden: covered by other windows, minimized, on another Space, or
+    /// never shown. A hidden window otherwise stops its frame loop and gives
+    /// up its drawable-sized textures, which saves power and memory but
+    /// leaves nothing to measure, so this is for harnesses that profile
+    /// rendering unattended. While such a window is open the process also
+    /// stays out of App Nap, so its frames are paced as a visible window's
+    /// are. Only macOS stops drawing hidden windows, and only macOS reads
+    /// this.
+    pub render_while_hidden: bool,
     /// Whether to render the window using the Display P3 color space on macOS.
     pub use_display_p3: bool,
 }
@@ -2897,6 +3383,7 @@ pub struct WindowParams {
     pub tabbing_identifier: Option<String>,
 
     #[cfg(target_os = "macos")]
+    pub render_while_hidden: bool,
     pub use_display_p3: bool,
 }
 
@@ -2962,6 +3449,7 @@ impl Default for WindowOptions {
             window_min_size: None,
             window_decorations: None,
             tabbing_identifier: None,
+            render_while_hidden: false,
             use_display_p3: false,
         }
     }
@@ -3063,6 +3551,20 @@ pub enum WindowBackgroundAppearance {
     MicaBackdrop,
     /// The Mica Alt backdrop material, supported on Windows 11.
     MicaAltBackdrop,
+}
+
+/// The style of the system glass backdrop used by
+/// [`WindowBackgroundAppearance::Blurred`] on macOS 26+.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum WindowGlassStyle {
+    /// The standard adaptive material. In light appearance it composites a
+    /// strong brightening wash over the backdrop (pure black behind it reads
+    /// as ~52% grey).
+    #[default]
+    Regular,
+    /// The clearer variant of the material: far less wash, so much more of
+    /// the backdrop shows through (pure black behind it reads as ~28% grey).
+    Clear,
 }
 
 /// The text rendering mode to use for drawing glyphs.
@@ -3312,6 +3814,7 @@ impl ClipboardItem {
             entries: vec![ClipboardEntry::String(ClipboardString {
                 text,
                 metadata: Some(metadata),
+                html: None,
             })],
         }
     }
@@ -3332,13 +3835,32 @@ impl ClipboardItem {
         }
     }
 
+    /// Attach HTML to the first text entry while retaining its text and metadata.
+    pub fn with_html(mut self, html: impl Into<String>) -> Self {
+        let html = html.into();
+        if let Some(ClipboardEntry::String(string)) = self.entries.iter_mut().find(|entry| matches!(entry, ClipboardEntry::String(_))) {
+            string.html = Some(html);
+        } else {
+            self.entries.push(ClipboardEntry::String(ClipboardString::new(String::new()).with_html(html)));
+        }
+        self
+    }
+
+    /// Return the HTML representation, if one is available.
+    pub fn html(&self) -> Option<&str> {
+        self.entries.iter().find_map(|entry| match entry {
+            ClipboardEntry::String(string) => string.html.as_deref(),
+            _ => None,
+        })
+    }
+
     /// Concatenates together all the ClipboardString entries in the item.
     /// Returns None if there were no ClipboardString entries.
     pub fn text(&self) -> Option<String> {
         let mut answer = String::new();
 
         for entry in self.entries.iter() {
-            if let ClipboardEntry::String(ClipboardString { text, metadata: _ }) = entry {
+            if let ClipboardEntry::String(ClipboardString { text, .. }) = entry {
                 answer.push_str(text);
             }
         }
@@ -3621,7 +4143,7 @@ pub(crate) fn decode_webp_image(
     let mut decoder = WebPDecoder::new(Cursor::new(bytes))?;
 
     if decoder.has_animation() {
-        let _ = decoder.set_background_color(Rgba([0, 0, 0, 0]));
+        let _ = decoder.set_background_color(image::Rgba([0, 0, 0, 0]));
         decode_animated_frames(decoder, "WebP", max_frame_bytes)
     } else {
         decode_static_image_from_decoder(decoder, max_decoded_bytes)
@@ -3762,6 +4284,8 @@ pub struct ClipboardString {
     pub text: String,
     /// Optional metadata associated with this clipboard string.
     pub metadata: Option<String>,
+    /// Optional HTML representation of the same text.
+    pub html: Option<String>,
 }
 
 impl ClipboardString {
@@ -3770,6 +4294,7 @@ impl ClipboardString {
         Self {
             text,
             metadata: None,
+            html: None,
         }
     }
 
@@ -3777,6 +4302,12 @@ impl ClipboardString {
     /// after serializing it as JSON.
     pub fn with_json_metadata<T: Serialize>(mut self, metadata: T) -> Self {
         self.metadata = Some(serde_json::to_string(&metadata).unwrap());
+        self
+    }
+
+    /// Attach an HTML representation without changing the text or metadata.
+    pub fn with_html(mut self, html: impl Into<String>) -> Self {
+        self.html = Some(html.into());
         self
     }
 
@@ -3811,10 +4342,7 @@ impl ClipboardString {
 
 impl From<String> for ClipboardString {
     fn from(value: String) -> Self {
-        Self {
-            text: value,
-            metadata: None,
-        }
+        Self::new(value)
     }
 }
 
@@ -4131,6 +4659,375 @@ mod atlas_tests {
         assert_eq!(reset_calls, 1);
         assert!(!state.contains(&other_key));
         assert_eq!(state.backend.removed_tiles, vec![tile]);
+        Ok(())
+    }
+
+    /// Mirrors the wgpu and DirectX backends' page bookkeeping: 1024² pages
+    /// (larger for an oversized tile) packed with etagere, a page freed once
+    /// its last tile is removed and its index reused through the free list.
+    #[derive(Default)]
+    struct PagedAtlasBackend {
+        pages: [AtlasTextureList<SimulatedPage>; 3],
+    }
+
+    struct SimulatedPage {
+        id: AtlasTextureId,
+        allocator: etagere::BucketedAtlasAllocator,
+        live_tiles: u32,
+        byte_size: u64,
+    }
+
+    impl PagedAtlasBackend {
+        fn page_count(&self) -> usize {
+            self.pages
+                .iter()
+                .map(|list| list.textures.iter().flatten().count())
+                .sum()
+        }
+
+        fn allocated_bytes(&self) -> u64 {
+            self.pages
+                .iter()
+                .flat_map(|list| list.textures.iter().flatten())
+                .map(|page| page.byte_size)
+                .sum()
+        }
+
+        fn page_is_live(&self, id: AtlasTextureId) -> bool {
+            self.pages[id.kind as usize]
+                .textures
+                .get(id.index as usize)
+                .is_some_and(|slot| slot.is_some())
+        }
+    }
+
+    impl SimulatedPage {
+        fn allocate(&mut self, size: Size<DevicePixels>) -> Option<AtlasTile> {
+            let allocation = self
+                .allocator
+                .allocate(etagere::size2(size.width.0, size.height.0))?;
+            self.live_tiles += 1;
+            Some(AtlasTile {
+                texture_id: self.id,
+                tile_id: allocation.id.into(),
+                padding: 0,
+                bounds: Bounds {
+                    origin: point(
+                        DevicePixels(allocation.rectangle.min.x),
+                        DevicePixels(allocation.rectangle.min.y),
+                    ),
+                    size,
+                },
+            })
+        }
+    }
+
+    impl AtlasBackend for PagedAtlasBackend {
+        fn insert(
+            &mut self,
+            kind: AtlasTextureKind,
+            _is_image: bool,
+            size: Size<DevicePixels>,
+            _bytes: &[u8],
+        ) -> Result<AtlasTile> {
+            let list = &mut self.pages[kind as usize];
+            if let Some(tile) = list.iter_mut().rev().find_map(|page| page.allocate(size)) {
+                return Ok(tile);
+            }
+            let page_size = size.max(&Size {
+                width: DevicePixels(1024),
+                height: DevicePixels(1024),
+            });
+            let bytes_per_pixel = match kind {
+                AtlasTextureKind::Monochrome => 1,
+                AtlasTextureKind::Polychrome | AtlasTextureKind::Subpixel => 4,
+            };
+            let free_index = list.free_list.pop();
+            let index = free_index.unwrap_or(list.textures.len());
+            let mut page = SimulatedPage {
+                id: AtlasTextureId {
+                    index: index as u32,
+                    kind,
+                },
+                allocator: etagere::BucketedAtlasAllocator::new(etagere::size2(
+                    page_size.width.0,
+                    page_size.height.0,
+                )),
+                live_tiles: 0,
+                byte_size: page_size.width.0 as u64 * page_size.height.0 as u64 * bytes_per_pixel,
+            };
+            let tile = page.allocate(size).context("tile larger than a page")?;
+            if free_index.is_some() {
+                list.textures[index] = Some(page);
+            } else {
+                list.textures.push(Some(page));
+            }
+            Ok(tile)
+        }
+
+        fn remove(&mut self, tile: AtlasTile) {
+            let id = tile.texture_id;
+            let list = &mut self.pages[id.kind as usize];
+            let Some(slot) = list.textures.get_mut(id.index as usize) else {
+                return;
+            };
+            if let Some(page) = slot.as_mut() {
+                page.allocator.deallocate(tile.tile_id.into());
+                page.live_tiles -= 1;
+                if page.live_tiles == 0 {
+                    *slot = None;
+                    list.free_list.push(id.index as usize);
+                }
+            }
+        }
+
+        fn texture_bytes(&self, texture_id: AtlasTextureId) -> usize {
+            self.pages[texture_id.kind as usize]
+                .textures
+                .get(texture_id.index as usize)
+                .and_then(|slot| slot.as_ref())
+                .map_or(0, |page| page.byte_size as usize)
+        }
+    }
+
+    const IDLE: u64 = ATLAS_TILE_MAX_IDLE_FRAMES;
+
+    fn glyph_key(font_id: usize, glyph_id: u32, font_size: f32) -> AtlasKey {
+        AtlasKey::Glyph(RenderGlyphParams {
+            font_id: FontId(font_id),
+            glyph_id: GlyphId(glyph_id),
+            font_size: px(font_size),
+            subpixel_variant: Point::default(),
+            scale_factor: 1.0,
+            is_emoji: false,
+            subpixel_rendering: false,
+            dilation: 0,
+        })
+    }
+
+    fn insert_sized(
+        state: &mut AtlasState<PagedAtlasBackend>,
+        key: AtlasKey,
+        size: Size<DevicePixels>,
+    ) -> Result<AtlasTile> {
+        state
+            .get_or_insert_with(key, &mut || Ok(Some((size, Cow::Borrowed(&[])))))?
+            .context("builder should produce a tile")
+    }
+
+    fn glyph_size() -> Size<DevicePixels> {
+        size(DevicePixels(16), DevicePixels(20))
+    }
+
+    fn scene_drawing(tiles: &[AtlasTile]) -> Scene {
+        let mut scene = Scene::default();
+        for tile in tiles {
+            scene.monochrome_sprites.push(crate::MonochromeSprite {
+                rounded_clip: 0,
+                clip_padding: 0,
+                order: 0,
+                pad: 0,
+                bounds: Default::default(),
+                content_mask: Default::default(),
+                color: crate::transparent_black(),
+                effect: Default::default(),
+                tile: *tile,
+                transformation: crate::TransformationMatrix::unit(),
+            });
+        }
+        scene
+    }
+
+    /// Runs `frames` frames drawing `scene`, retiring after each like the renderers.
+    fn run_frames(state: &mut AtlasState<PagedAtlasBackend>, frames: u64, scene: &Scene) {
+        for _ in 0..frames {
+            state.note_frame_drawn(scene);
+            state.retire_unused(IDLE);
+        }
+    }
+
+    #[test]
+    fn tiles_a_drawn_scene_names_are_never_retired() -> Result<()> {
+        let mut state = AtlasState::new(PagedAtlasBackend::default());
+        let hot_key = glyph_key(0, 1, 14.0);
+        let hot = insert_sized(&mut state, hot_key.clone(), glyph_size())?;
+
+        // Well past the idle window, with no lookups at all: a replayed scene
+        // reaches the renderer without going back to the atlas.
+        run_frames(&mut state, IDLE * 3, &scene_drawing(&[hot]));
+
+        assert!(state.contains(&hot_key));
+        assert!(state.backend.page_is_live(hot.texture_id));
+        assert_eq!(
+            state.get_or_insert_with(hot_key, &mut || {
+                anyhow::bail!("a hot tile must be served from the atlas")
+            })?,
+            Some(hot)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn idle_glyph_tiles_retire_and_free_their_page() -> Result<()> {
+        let mut state = AtlasState::new(PagedAtlasBackend::default());
+        let hot_key = glyph_key(0, 1, 14.0);
+        let cold_key = glyph_key(0, 2, 14.0);
+        let hot = insert_sized(&mut state, hot_key.clone(), glyph_size())?;
+        let cold = insert_sized(&mut state, cold_key.clone(), glyph_size())?;
+        assert_eq!(hot.texture_id, cold.texture_id);
+        let hot_scene = scene_drawing(&[hot]);
+
+        // One frame short of the window: the cold tile survives.
+        run_frames(&mut state, IDLE - 1, &hot_scene);
+        assert!(state.contains(&cold_key));
+
+        // The page holds a live tile, so it stays once `cold` goes.
+        run_frames(&mut state, 2, &hot_scene);
+        assert!(!state.contains(&cold_key));
+        assert!(state.contains(&hot_key));
+        assert!(state.backend.page_is_live(hot.texture_id));
+
+        // Stop drawing the hot tile too: it retires and the page is released.
+        run_frames(&mut state, IDLE + 1, &Scene::default());
+        assert!(!state.contains(&hot_key));
+        assert!(!state.backend.page_is_live(hot.texture_id));
+        assert_eq!(state.backend.page_count(), 0);
+        assert_eq!(state.tile_count(), 0);
+
+        // The next glyph gets a fresh page and a fresh record.
+        let reinserted = insert_sized(&mut state, cold_key.clone(), glyph_size())?;
+        assert!(state.backend.page_is_live(reinserted.texture_id));
+        run_frames(&mut state, IDLE - 1, &Scene::default());
+        assert!(
+            state.contains(&cold_key),
+            "a new tile starts its idle window at insertion"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn lookups_keep_a_tile_alive() -> Result<()> {
+        let mut state = AtlasState::new(PagedAtlasBackend::default());
+        let looked_up = glyph_key(0, 3, 14.0);
+        insert_sized(&mut state, looked_up.clone(), glyph_size())?;
+        for _ in 0..IDLE * 3 {
+            insert_sized(&mut state, looked_up.clone(), glyph_size())?;
+            state.note_frame_drawn(&Scene::default());
+            state.retire_unused(IDLE);
+        }
+        assert!(state.contains(&looked_up));
+
+        run_frames(&mut state, IDLE * 3, &Scene::default());
+        assert!(!state.contains(&looked_up));
+        Ok(())
+    }
+
+    /// Images scrolled out of a long transcript are rarely passed to
+    /// `drop_image`; keeping their tiles until then kept every image the window
+    /// ever showed, a polychrome page or more each.
+    #[test]
+    fn images_no_frame_draws_retire_and_drawn_ones_stay() -> Result<()> {
+        let mut state = AtlasState::new(PagedAtlasBackend::default());
+        let large = size(DevicePixels(1200), DevicePixels(900));
+        let shown = image_key(1);
+        let scrolled_away = image_key(2);
+        let shown_tile = insert_sized(&mut state, shown.clone(), large)?;
+        let scrolled_away_tile = insert_sized(&mut state, scrolled_away.clone(), large)?;
+        assert_ne!(shown_tile.texture_id, scrolled_away_tile.texture_id);
+        let mut scene = Scene::default();
+        scene.polychrome_sprites.push(crate::PolychromeSprite {
+            rounded_clip: 0,
+            clip_padding: 0,
+            order: 0,
+            pad: 0,
+            grayscale: Default::default(),
+            opacity: 1.0,
+            bounds: Default::default(),
+            content_mask: Default::default(),
+            corner_radii: Default::default(),
+            tile: shown_tile,
+        });
+
+        run_frames(&mut state, IDLE * 2 + 2, &scene);
+
+        assert!(state.contains(&shown));
+        assert!(!state.contains(&scrolled_away));
+        assert!(!state.backend.page_is_live(scrolled_away_tile.texture_id));
+        assert_eq!(state.backend.page_count(), 1);
+        // Drawn again, it is uploaded again.
+        insert_sized(&mut state, scrolled_away.clone(), large)?;
+        assert!(state.contains(&scrolled_away));
+        Ok(())
+    }
+
+    #[test]
+    fn clear_keeps_the_frame_counter() -> Result<()> {
+        let mut state = AtlasState::new(PagedAtlasBackend::default());
+        let tile = insert_sized(&mut state, glyph_key(0, 1, 14.0), glyph_size())?;
+        run_frames(&mut state, 5, &scene_drawing(&[tile]));
+        state.clear(|backend| *backend = PagedAtlasBackend::default());
+        assert_eq!(state.frame_index(), 5);
+        assert_eq!(state.generation(), 1);
+        // Nothing left to examine: retirement is a no-op, not a panic.
+        assert_eq!(state.retire_unused(IDLE), 0);
+        run_frames(&mut state, 1, &scene_drawing(&[tile]));
+        assert_eq!(state.frame_index(), 6);
+        Ok(())
+    }
+
+    /// A long chat session: the visible text keeps changing font, size and
+    /// glyphs, so each ten-second phase rasterizes a fresh working set while
+    /// the old one scrolls away for good. Reports what the atlas retains at
+    /// the end with and without retirement; run with `--nocapture` to see it.
+    #[test]
+    fn long_session_retains_only_the_working_set() -> Result<()> {
+        const PHASES: usize = 40;
+        const GLYPHS_PER_PHASE: u32 = 1000;
+        const FRAMES_PER_PHASE: u64 = 900;
+
+        fn simulate(retire: bool) -> Result<(usize, usize, u64, u64)> {
+            let mut state = AtlasState::new(PagedAtlasBackend::default());
+            let mut peak_bytes = 0;
+            for phase in 0..PHASES {
+                let font_size = 10.0 + (phase % 12) as f32;
+                let tiles = (0..GLYPHS_PER_PHASE)
+                    .map(|glyph| {
+                        let key = glyph_key(phase / 12, phase as u32 * 10_000 + glyph, font_size);
+                        insert_sized(&mut state, key, glyph_size())
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                let scene = scene_drawing(&tiles);
+                for _ in 0..FRAMES_PER_PHASE {
+                    state.note_frame_drawn(&scene);
+                    if retire {
+                        state.retire_unused(IDLE);
+                    }
+                }
+                peak_bytes = peak_bytes.max(state.backend.allocated_bytes());
+            }
+            Ok((
+                state.tile_count(),
+                state.backend.page_count(),
+                state.backend.allocated_bytes(),
+                peak_bytes,
+            ))
+        }
+
+        let (tiles_before, pages_before, bytes_before, peak_before) = simulate(false)?;
+        let (tiles_after, pages_after, bytes_after, peak_after) = simulate(true)?;
+        const MIB: f64 = 1024.0 * 1024.0;
+        println!(
+            "atlas after {PHASES} phases x {GLYPHS_PER_PHASE} glyphs x {FRAMES_PER_PHASE} frames: \
+             without retirement {tiles_before} tiles, {pages_before} pages, {:.1} MiB (peak {:.1} MiB); \
+             with retirement {tiles_after} tiles, {pages_after} pages, {:.1} MiB (peak {:.1} MiB)",
+            bytes_before as f64 / MIB,
+            peak_before as f64 / MIB,
+            bytes_after as f64 / MIB,
+            peak_after as f64 / MIB,
+        );
+        assert_eq!(tiles_before, PHASES * GLYPHS_PER_PHASE as usize);
+        assert!(tiles_after <= 2 * GLYPHS_PER_PHASE as usize);
+        assert!(bytes_after * 4 < bytes_before);
         Ok(())
     }
 

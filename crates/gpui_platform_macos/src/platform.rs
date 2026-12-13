@@ -11,9 +11,10 @@ use ctor::ctor;
 use dispatch2::DispatchQueue;
 use futures::channel::oneshot;
 use gpui::{
-    Action, ActivationPolicy, ActivityGuard, AnyWindowHandle, ClipboardItem, CursorStyle,
-    ForegroundExecutor, GraphicalEnvironment, KeyContext, Keymap, Menu, MenuItem, OsMenu,
-    OwnedMenu, PathPromptOptions, Platform, PlatformDisplay, PlatformKeyboardLayout,
+    Action, ActivationPolicy, ActivityGuard, AnyWindowHandle, ClipboardItem,
+    CursorStyle, ForegroundExecutor, GraphicalEnvironment, KeyContext, KeybindingKeystroke, Keymap,
+    Menu, MenuItem,
+    OsMenu, OwnedMenu, PathPromptOptions, Platform, PlatformDisplay, PlatformKeyboardLayout,
     PlatformKeyboardMapper, PlatformTextSystem, PlatformWindow, PowerMode, Result, SystemMenuType,
     Task, ThermalState, WindowAppearance, WindowKind, WindowParams, WindowingRequest,
     popup::PopupNotSupportedError,
@@ -321,6 +322,86 @@ impl MacPlatform {
         }
     }
 
+    /// The keystrokes an application menu shows for `action`: the earliest
+    /// binding whose context matches a default workspace, pane and editor.
+    pub(crate) fn keystrokes_for_menu_action<'a>(
+        action: &'a dyn Action,
+        keymap: &'a Keymap,
+    ) -> Option<&'a [KeybindingKeystroke]> {
+        static DEFAULT_CONTEXT: OnceLock<Vec<KeyContext>> = OnceLock::new();
+
+        // Note that this is intentionally using earlier bindings, whereas typically
+        // later ones take display precedence. See the discussion on
+        // https://github.com/zed-industries/zed/issues/23621
+        keymap
+            .bindings_for_action(action)
+            .find_or_first(|binding| {
+                binding.predicate().is_none_or(|predicate| {
+                    predicate.eval(DEFAULT_CONTEXT.get_or_init(|| {
+                        let mut workspace_context =
+                            KeyContext::new_with_defaults(gpui::OperatingSystem::Mac);
+                        workspace_context.add("Workspace");
+                        let mut pane_context =
+                            KeyContext::new_with_defaults(gpui::OperatingSystem::Mac);
+                        pane_context.add("Pane");
+                        let mut editor_context =
+                            KeyContext::new_with_defaults(gpui::OperatingSystem::Mac);
+                        editor_context.add("Editor");
+
+                        pane_context.extend(&editor_context);
+                        workspace_context.extend(&pane_context);
+                        vec![workspace_context]
+                    }))
+                })
+            })
+            .map(|binding| binding.keystrokes())
+    }
+
+    /// A menu item titled `name` that sends `selector`, showing `keystrokes`
+    /// as its key equivalent when they are a single chord.
+    pub(crate) fn new_menu_item_with_key_equivalent(
+        name: &str,
+        selector: Sel,
+        keystrokes: Option<&[KeybindingKeystroke]>,
+        mtm: MainThreadMarker,
+    ) -> Retained<NSMenuItem> {
+        let item;
+        if let Some([keystroke]) = keystrokes {
+            let mut mask = NSEventModifierFlags::empty();
+            for (modifier, flag) in &[
+                (keystroke.modifiers().platform, NSEventModifierFlags::Command),
+                (keystroke.modifiers().control, NSEventModifierFlags::Control),
+                (keystroke.modifiers().alt, NSEventModifierFlags::Option),
+                (keystroke.modifiers().shift, NSEventModifierFlags::Shift),
+            ] {
+                if *modifier {
+                    mask |= *flag;
+                }
+            }
+
+            // SAFETY: a freshly allocated item, initialized once.
+            item = unsafe { NSMenuItem::initWithTitle_action_keyEquivalent(
+                NSMenuItem::alloc(mtm),
+                &NSString::from_str(name),
+                Some(selector),
+                &NSString::from_str(key_to_menu_equivalent(keystroke.key()).as_ref()),
+            ) };
+            if Self::os_version() >= Version::new(12, 0, 0) {
+                item.setAllowsAutomaticKeyEquivalentLocalization(false);
+            }
+            item.setKeyEquivalentModifierMask(mask);
+        } else {
+            // SAFETY: a freshly allocated item, initialized once.
+            item = unsafe { NSMenuItem::initWithTitle_action_keyEquivalent(
+                NSMenuItem::alloc(mtm),
+                &NSString::from_str(name),
+                Some(selector),
+                &NSString::from_str(""),
+            ) };
+        }
+        item
+    }
+
     unsafe fn create_menu_item(
         &self,
         item: &MenuItem,
@@ -328,8 +409,6 @@ impl MacPlatform {
         actions: &mut Vec<Box<dyn Action>>,
         keymap: &Keymap,
     ) -> Retained<NSMenuItem> {
-        static DEFAULT_CONTEXT: OnceLock<Vec<KeyContext>> = OnceLock::new();
-
         unsafe {
             match item {
                 MenuItem::Separator => NSMenuItem::separatorItem(self.1),
@@ -340,31 +419,7 @@ impl MacPlatform {
                     checked,
                     disabled,
                 } => {
-                    // Note that this is intentionally using earlier bindings, whereas typically
-                    // later ones take display precedence. See the discussion on
-                    // https://github.com/zed-industries/zed/issues/23621
-                    let keystrokes = keymap
-                        .bindings_for_action(action.as_ref())
-                        .find_or_first(|binding| {
-                            binding.predicate().is_none_or(|predicate| {
-                                predicate.eval(DEFAULT_CONTEXT.get_or_init(|| {
-                                    let mut workspace_context =
-                                        KeyContext::new_with_defaults(gpui::OperatingSystem::Mac);
-                                    workspace_context.add("Workspace");
-                                    let mut pane_context =
-                                        KeyContext::new_with_defaults(gpui::OperatingSystem::Mac);
-                                    pane_context.add("Pane");
-                                    let mut editor_context =
-                                        KeyContext::new_with_defaults(gpui::OperatingSystem::Mac);
-                                    editor_context.add("Editor");
-
-                                    pane_context.extend(&editor_context);
-                                    workspace_context.extend(&pane_context);
-                                    vec![workspace_context]
-                                }))
-                            })
-                        })
-                        .map(|binding| binding.keystrokes());
+                    let keystrokes = Self::keystrokes_for_menu_action(action.as_ref(), keymap);
 
                     let selector = match os_action {
                         Some(gpui::OsAction::Cut) => sel!(cut:),
@@ -378,53 +433,7 @@ impl MacPlatform {
                         None => sel!(handleGPUIMenuItem:),
                     };
 
-                    let item;
-                    if let Some(keystrokes) = keystrokes {
-                        if keystrokes.len() == 1 {
-                            let keystroke = &keystrokes[0];
-                            let mut mask = NSEventModifierFlags::empty();
-                            for (modifier, flag) in &[
-                                (
-                                    keystroke.modifiers().platform,
-                                    NSEventModifierFlags::Command,
-                                ),
-                                (keystroke.modifiers().control, NSEventModifierFlags::Control),
-                                (keystroke.modifiers().alt, NSEventModifierFlags::Option),
-                                (keystroke.modifiers().shift, NSEventModifierFlags::Shift),
-                            ] {
-                                if *modifier {
-                                    mask |= *flag;
-                                }
-                            }
-
-                            item = NSMenuItem::initWithTitle_action_keyEquivalent(
-                                NSMenuItem::alloc(self.1),
-                                &NSString::from_str(name),
-                                Some(selector),
-                                &NSString::from_str(
-                                    key_to_menu_equivalent(keystroke.key()).as_ref(),
-                                ),
-                            );
-                            if Self::os_version() >= Version::new(12, 0, 0) {
-                                item.setAllowsAutomaticKeyEquivalentLocalization(false);
-                            }
-                            item.setKeyEquivalentModifierMask(mask);
-                        } else {
-                            item = NSMenuItem::initWithTitle_action_keyEquivalent(
-                                NSMenuItem::alloc(self.1),
-                                &NSString::from_str(name),
-                                Some(selector),
-                                &NSString::from_str(""),
-                            );
-                        }
-                    } else {
-                        item = NSMenuItem::initWithTitle_action_keyEquivalent(
-                            NSMenuItem::alloc(self.1),
-                            &NSString::from_str(name),
-                            Some(selector),
-                            &NSString::from_str(""),
-                        );
-                    }
+                    let item = Self::new_menu_item_with_key_equivalent(name, selector, keystrokes, self.1);
 
                     if *checked {
                         item.setState(NSControlStateValueOn);
@@ -521,6 +530,7 @@ impl Platform for MacPlatform {
     }
 
     fn run(&self, on_finish_launching: Box<dyn FnOnce()>) {
+        install_main_thread_idle_observer();
         let mut state = self.0.lock();
         if state.headless {
             drop(state);
@@ -1642,4 +1652,51 @@ unsafe extern "C" {
     pub(super) static kTISPropertyInputSourceIsASCIICapable: CFStringRef;
     pub(super) static kTISPropertyInputSourceType: CFStringRef;
     pub(super) static kTISTypeKeyboardInputMode: CFStringRef;
+}
+/// Installs a run-loop observer that fires GPUI's idle hook each time the main
+/// run loop is about to sleep.
+///
+/// `kCFRunLoopBeforeWaiting` is the one moment the main thread is reliably
+/// between units of work: every source, timer and block queued for this pass
+/// has run, and the next thing is `mach_msg`. An embedder that has per-thread
+/// bookkeeping to do — an allocator reclaiming the free space inside its
+/// still-used pages, say — has no other honest opportunity, because nothing
+/// else on the main thread knows it has finished rather than paused.
+///
+/// There is deliberately no `kCFRunLoopAfterWaiting` counterpart. Other
+/// observers (AppKit's, Core Animation's) run after this one and do allocate
+/// before the thread actually sleeps, so anything held across the wait would be
+/// held while another observer is still working. The hook does its work
+/// synchronously and returns.
+fn install_main_thread_idle_observer() {
+    use core_foundation::runloop::{
+        CFRunLoopAddObserver, CFRunLoopGetMain, kCFRunLoopBeforeWaiting, kCFRunLoopCommonModes,
+    };
+    use core_foundation_sys::base::CFOptionFlags;
+    use core_foundation_sys::runloop::{CFRunLoopObserverCreate, CFRunLoopObserverRef};
+
+    extern "C" fn observe(_observer: CFRunLoopObserverRef, _activity: CFOptionFlags, _info: *mut c_void) {
+        gpui::thread_idle();
+    }
+
+    // SAFETY: called on the main thread during `run`, before the run loop is
+    // entered. The observer is created with a null context, so nothing is
+    // retained or released through it, and it is intentionally never removed --
+    // it lives as long as the process does.
+    unsafe {
+        let observer = CFRunLoopObserverCreate(
+            std::ptr::null(),
+            kCFRunLoopBeforeWaiting,
+            true as u8,  // repeats
+            0,           // order: run before observers that queue more work
+            observe,
+            std::ptr::null_mut(),
+        );
+        if !observer.is_null() {
+            CFRunLoopAddObserver(CFRunLoopGetMain(), observer, kCFRunLoopCommonModes);
+            // The run loop holds its own reference from here on; the
+            // create-time one would otherwise leak.
+            core_foundation_sys::base::CFRelease(observer as _);
+        }
+    }
 }

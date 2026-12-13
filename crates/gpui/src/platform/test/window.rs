@@ -1,10 +1,10 @@
 use crate::{
-    AnyWindowHandle, Bounds, Decorations, DevicePixels, DispatchEventResult, DisplayId, GpuSpecs,
-    HeadlessAtlas, KeyDownEvent, NativeViewId, Pixels, Platform, PlatformAtlas, PlatformDisplay,
-    PlatformHeadlessRenderer, PlatformInput, PlatformInputHandler, PlatformWindow, Point,
-    PromptButton, RequestFrameOptions, Scene, Size, TestDisplay, TestPlatform,
-    TextInputConfiguration, TextInputStateChange, WindowAppearance, WindowBackgroundAppearance,
-    WindowBounds, WindowControlArea, WindowInsets, WindowParams, WindowVisibility,
+    AnyWindowHandle, Bounds, Decorations, DevicePixels, DispatchEventResult, DisplayId, GpuSpecs, HeadlessAtlas,
+    KeyDownEvent, NativeViewId, Pixels, Platform, PlatformAtlas, PlatformDisplay, PlatformHeadlessRenderer, PlatformInput,
+    PlatformInputHandler, PlatformWindow, Point, PresentOutcome, PresentReport, PromptButton, RequestFrameOptions, Scene, Size,
+    TestDisplay, TestPlatform, TextInputConfiguration, TextInputStateChange, WindowAppearance,
+    WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowInsets, WindowParams,
+    WindowVisibility,
 };
 use gpui_util::ResultExt as _;
 #[cfg(any(test, feature = "test-support"))]
@@ -13,14 +13,30 @@ use parking_lot::Mutex;
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use std::{
     cell::Cell,
+    collections::VecDeque,
     path::PathBuf,
     rc::{Rc, Weak},
     sync::{self, Arc},
 };
 
+thread_local! {
+    /// Whether `TestWindow`s created on this thread report subpixel (ClearType-style) text
+    /// rendering as supported.
+    ///
+    /// Defaults to `false`, which is what macOS reports. Windows reports `true`, and that single
+    /// flag selects an entirely separate glyph pipeline: a third atlas kind backed by an RGBA8
+    /// texture, `SubpixelSprite` primitives instead of `MonochromeSprite`, a different shader, and
+    /// a dual-source blend state. A test running against the default therefore exercises the
+    /// macOS-shaped path even when it is running on Windows hardware, leaving the Windows-only
+    /// path untested. Opt in with [`TestWindow::set_subpixel_rendering_supported`].
+    static SUBPIXEL_RENDERING_SUPPORTED: Cell<bool> = const { Cell::new(false) };
+}
+
 pub(crate) struct TestWindowState {
+    subpixel_rendering_supported: bool,
     a11y_callbacks: Option<crate::A11yCallbacks>,
     pub(crate) bounds: Bounds<Pixels>,
+    mouse_position: Point<Pixels>,
     pub(crate) handle: AnyWindowHandle,
     display: Rc<dyn PlatformDisplay>,
     pub(crate) title: Option<String>,
@@ -56,19 +72,29 @@ pub(crate) struct TestWindowState {
     appearance_change_callback: Option<Box<dyn FnMut()>>,
     request_frame_callback: Option<Box<dyn FnMut(RequestFrameOptions)>>,
     frame_wake_count: Rc<Cell<usize>>,
+    /// Deadlines passed to `request_frame_at`, once a test opts in with
+    /// `accept_frame_deadlines`; until then the request is declined, as on a
+    /// platform without demand-driven frames.
+    frame_deadlines: Option<Vec<gpui_scheduler::Instant>>,
     frame_scheduled: bool,
     frame_callback_pending: bool,
+    queued_present_outcomes: VecDeque<PresentOutcome>,
     input_handler: Option<PlatformInputHandler>,
     text_input_configurations: Vec<TextInputConfiguration>,
     text_input_state_changes: Vec<TextInputStateChange>,
+    interactive_until: Option<gpui_scheduler::Instant>,
     is_fullscreen: bool,
     scale_factor: f32,
     appearance: WindowAppearance,
     decorations: Decorations,
     external_drag_files: Vec<(PathBuf, bool)>,
     start_external_drag_result: bool,
+    print_options: Vec<crate::PrintPdfOptions>,
+    print_pending: VecDeque<futures::channel::oneshot::Sender<anyhow::Result<crate::PrintOutcome>>>,
+    print_reply: Option<Result<crate::PrintOutcome, String>>,
 }
 
+/// A window backed by no platform window at all, used by `TestAppContext`.
 #[derive(Clone)]
 pub struct TestWindow(pub(crate) Rc<Mutex<TestWindowState>>);
 
@@ -99,6 +125,13 @@ impl TestWindow {
         }
     }
 
+    /// Makes `TestWindow`s created afterwards on this thread report subpixel text rendering as
+    /// supported, the way a Windows window does, so a test can drive the `SubpixelSprite` glyph
+    /// pipeline rather than the grayscale one. Applies to windows created after the call.
+    pub fn set_subpixel_rendering_supported(supported: bool) {
+        SUBPIXEL_RENDERING_SUPPORTED.set(supported);
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn simulate_accessibility_activation(&self) {
         let callbacks = self.0.lock().a11y_callbacks.take();
@@ -120,8 +153,10 @@ impl TestWindow {
             None => Arc::new(HeadlessAtlas::default()),
         };
         Self(Rc::new(Mutex::new(TestWindowState {
+            subpixel_rendering_supported: SUBPIXEL_RENDERING_SUPPORTED.get(),
             a11y_callbacks: None,
             bounds: params.window_bounds.get_bounds(),
+            mouse_position: Point::default(),
             display,
             platform,
             handle,
@@ -156,11 +191,14 @@ impl TestWindow {
             key_down_before_native_view_callback: None,
             request_frame_callback: None,
             frame_wake_count: Rc::new(Cell::new(0)),
+            frame_deadlines: None,
             frame_scheduled: false,
             frame_callback_pending: false,
+            queued_present_outcomes: VecDeque::new(),
             input_handler: None,
             text_input_configurations: Vec::new(),
             text_input_state_changes: Vec::new(),
+            interactive_until: None,
             is_fullscreen: false,
             // Preserve the test platform's historical 2x default.
             scale_factor: 2.0,
@@ -168,8 +206,25 @@ impl TestWindow {
             decorations: Decorations::default(),
             external_drag_files: Vec::new(),
             start_external_drag_result: false,
+            print_options: Vec::new(),
+            print_pending: VecDeque::new(),
+            print_reply: Some(Err("Native PDF printing is not configured for this test window".into())),
         })))
     }
+    /// Returns snapshots submitted to this fake native print boundary.
+    pub fn print_options(&self) -> Vec<crate::PrintPdfOptions> { self.0.lock().print_options.clone() }
+
+    /// Sets an immediate native print result, or holds future jobs pending when None.
+    pub fn set_print_reply(&self, reply: Option<Result<crate::PrintOutcome, String>>) { self.0.lock().print_reply = reply; }
+
+    /// Completes the oldest pending fake print request. Returns false after receiver cancellation.
+    pub fn complete_print(&self, result: anyhow::Result<crate::PrintOutcome>) -> bool {
+        let sender = self.0.lock().print_pending.pop_front();
+        sender.is_some_and(|sender| sender.send(result).is_ok())
+    }
+
+    /// Runs the close callback the window registered, as the platform does
+    /// when the native window closes.
     pub fn simulate_close(&self) {
         let callback = self.0.lock().close_callback.take();
         if let Some(callback) = callback {
@@ -177,6 +232,8 @@ impl TestWindow {
         }
     }
 
+    /// Runs the frame callback for a frame the window asked for, as the
+    /// platform's display link would, returning whether one was asked for.
     pub fn simulate_scheduled_frame(&self) -> bool {
         let callback = {
             let mut state = self.0.lock();
@@ -196,10 +253,21 @@ impl TestWindow {
         true
     }
 
+    /// Whether the window asked for a frame not yet run.
     pub fn frame_scheduled(&self) -> bool {
         self.0.lock().frame_scheduled
     }
 
+    /// Makes the next presents report these outcomes, in order, as a
+    /// platform would when it has no surface to render into (`Deferred`) or
+    /// fails to render (`Dropped`). A deferred or dropped present draws
+    /// nothing; once the queue is empty, presents draw and succeed again.
+    pub fn queue_present_outcomes(&self, outcomes: impl IntoIterator<Item = PresentOutcome>) {
+        self.0.lock().queued_present_outcomes.extend(outcomes);
+    }
+
+    /// Changes whether the window is visible and tells it, as the platform
+    /// would.
     pub fn simulate_visibility_change(&self, visibility: WindowVisibility) {
         let callback = {
             let mut state = self.0.lock();
@@ -225,6 +293,8 @@ impl TestWindow {
         }
     }
 
+    /// Changes the window's visual viewport and tells it, as the platform
+    /// would.
     pub fn simulate_visual_viewport_change(&self, bounds: Bounds<Pixels>) {
         let callback = {
             let mut state = self.0.lock();
@@ -237,6 +307,7 @@ impl TestWindow {
         }
     }
 
+    /// Changes the window's insets and tells it, as the platform would.
     pub fn simulate_insets_change(&self, insets: WindowInsets) {
         let callback = {
             let mut state = self.0.lock();
@@ -249,10 +320,12 @@ impl TestWindow {
         }
     }
 
+    /// How many times the window asked for the virtual keyboard.
     pub fn virtual_keyboard_requests(&self) -> usize {
         self.0.lock().virtual_keyboard_requests
     }
 
+    /// How many times the window dismissed the virtual keyboard.
     pub fn virtual_keyboard_dismissals(&self) -> usize {
         self.0.lock().virtual_keyboard_dismissals
     }
@@ -262,10 +335,22 @@ impl TestWindow {
         self.0.lock().text_input_configurations.clone()
     }
 
+    /// Every text input state change the window reported, in order.
     pub fn text_input_state_changes(&self) -> Vec<TextInputStateChange> {
         self.0.lock().text_input_state_changes.clone()
     }
 
+    /// Until when the window last said its frames answer the user.
+    pub fn interactive_until(&self) -> Option<gpui_scheduler::Instant> {
+        self.0.lock().interactive_until
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn set_mouse_position(&self, position: Point<Pixels>) {
+        self.0.lock().mouse_position = position;
+    }
+
+    /// Resizes the window and fires its resize callback, as the platform would.
     pub fn simulate_resize(&mut self, size: Size<Pixels>) {
         let scale_factor = self.scale_factor();
         let mut lock = self.0.lock();
@@ -340,6 +425,18 @@ impl TestWindow {
         self.0.lock().active_status_change_callback = Some(callback);
     }
 
+    #[cfg(test)]
+    pub(crate) fn simulate_hover_status_change(&self, hovered: bool) {
+        let mut lock = self.0.lock();
+        let Some(mut callback) = lock.hover_status_change_callback.take() else {
+            return;
+        };
+        drop(lock);
+        callback(hovered);
+        self.0.lock().hover_status_change_callback = Some(callback);
+    }
+
+    /// Switches the window's appearance (light/dark) and fires its change callback.
     pub fn simulate_appearance_change(&self, appearance: WindowAppearance) {
         let mut lock = self.0.lock();
         lock.appearance = appearance;
@@ -351,6 +448,7 @@ impl TestWindow {
         self.0.lock().appearance_change_callback = Some(callback);
     }
 
+    /// Changes the window's decorations and tells its appearance observer.
     pub fn simulate_decorations_change(&self, decorations: Decorations) {
         let mut lock = self.0.lock();
         lock.decorations = decorations;
@@ -367,6 +465,18 @@ impl TestWindow {
         self.0.lock().frame_wake_count.get()
     }
 
+    /// Makes `request_frame_at` succeed and record its deadlines, as a
+    /// platform that can wait for one does.
+    pub fn accept_frame_deadlines(&self) {
+        self.0.lock().frame_deadlines.get_or_insert_with(Vec::new);
+    }
+
+    /// The deadlines passed to `request_frame_at` since
+    /// `accept_frame_deadlines`.
+    pub fn frame_deadlines(&self) -> Vec<gpui_scheduler::Instant> {
+        self.0.lock().frame_deadlines.clone().unwrap_or_default()
+    }
+
     /// Delivers a frame request to the window, as the platform's frame source
     /// would.
     pub fn simulate_frame_request(&self, options: RequestFrameOptions) {
@@ -379,6 +489,7 @@ impl TestWindow {
         self.0.lock().request_frame_callback = Some(callback);
     }
 
+    /// Delivers an input event to the window, returning whether it was handled.
     pub fn simulate_input(&mut self, event: PlatformInput) -> bool {
         let mut lock = self.0.lock();
         let Some(mut callback) = lock.input_callback.take() else {
@@ -390,10 +501,12 @@ impl TestWindow {
         !result.propagate
     }
 
+    /// Files currently being dragged out of this window, with whether each is a directory.
     pub fn external_drag_files(&self) -> Vec<(PathBuf, bool)> {
         self.0.lock().external_drag_files.clone()
     }
 
+    /// Sets what `start_external_drag` reports back to the caller.
     pub fn set_start_external_drag_result(&self, result: bool) {
         self.0.lock().start_external_drag_result = result;
     }
@@ -465,7 +578,7 @@ impl PlatformWindow for TestWindow {
     }
 
     fn mouse_position(&self) -> Point<Pixels> {
-        Point::default()
+        self.0.lock().mouse_position
     }
 
     fn modifiers(&self) -> crate::Modifiers {
@@ -509,6 +622,17 @@ impl PlatformWindow for TestWindow {
         )
     }
 
+    fn print_pdf(&self, options: crate::PrintPdfOptions) -> futures::channel::oneshot::Receiver<anyhow::Result<crate::PrintOutcome>> {
+        let (sender, receiver) = futures::channel::oneshot::channel();
+        let mut state = self.0.lock();
+        state.print_options.push(options);
+        if let Some(reply) = state.print_reply.as_ref() {
+            let result = match reply { Ok(outcome) => Ok(*outcome), Err(error) => Err(anyhow::anyhow!(error.clone())) };
+            if sender.send(result).is_err() { log::debug!("Fake print receiver was cancelled"); }
+        } else { state.print_pending.push_back(sender); }
+        receiver
+    }
+
     fn activate(&self) {
         self.0
             .lock()
@@ -535,7 +659,7 @@ impl PlatformWindow for TestWindow {
     }
 
     fn is_subpixel_rendering_supported(&self) -> bool {
-        false
+        self.0.lock().subpixel_rendering_supported
     }
 
     fn set_title(&mut self, title: &str) {
@@ -623,6 +747,20 @@ impl PlatformWindow for TestWindow {
         if !state.frame_callback_pending {
             state.frame_scheduled = true;
         }
+    }
+
+    fn request_frame_at(&self, at: gpui_scheduler::Instant) -> bool {
+        match &mut self.0.lock().frame_deadlines {
+            Some(deadlines) => {
+                deadlines.push(at);
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn set_interactive_until(&self, until: gpui_scheduler::Instant) {
+        self.0.lock().interactive_until = Some(until);
     }
 
     fn on_input(&self, callback: Box<dyn FnMut(crate::PlatformInput) -> DispatchEventResult>) {
@@ -716,6 +854,22 @@ impl PlatformWindow for TestWindow {
         let device_size: Size<DevicePixels> = state.bounds.size.to_device_pixels(scale_factor);
         if let Some(renderer) = &mut state.renderer {
             renderer.render_scene(scene, device_size).warn_on_err();
+        }
+    }
+
+    fn present(&self, scene: &Scene) -> PresentReport {
+        let outcome = self
+            .0
+            .lock()
+            .queued_present_outcomes
+            .pop_front()
+            .unwrap_or_default();
+        if outcome == PresentOutcome::Presented {
+            self.draw(scene);
+        }
+        PresentReport {
+            outcome,
+            ..PresentReport::default()
         }
     }
 

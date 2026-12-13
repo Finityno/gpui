@@ -1,12 +1,13 @@
 use crate::{
     Action, AnyView, AnyWindowHandle, App, AppCell, AppContext, AsyncApp, AvailableSpace,
-    BackgroundExecutor, BorrowAppContext, Bounds, Capslock, ClipboardItem, Decorations, DisplayId,
-    DrawPhase, Drawable, Element, Empty, EntityId, EventEmitter, ForegroundExecutor, Global,
-    InputEvent, Keystroke, Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, Pixels, Platform, PlatformTextSystem, Point, Render, Result,
-    SharedString, Size, SystemNotification, SystemNotificationResponse, Task, TestDispatcher,
-    TestPlatform, TestWindow, TextSystem, VisualContext, Window, WindowBounds, WindowHandle,
-    WindowOptions, WindowVisibility, app::GpuiMode, window::ElementArenaScope,
+    BackgroundExecutor, BorrowAppContext, Bounds, Capslock, ClipboardItem, Decorations, DisplayId, DrawPhase,
+    Drawable, Element, Empty, EntityId, EventEmitter, ForegroundExecutor, Global, InputEvent,
+    Keystroke, Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, Pixels, Platform, PlatformTextSystem, Point, Render, Result, SharedString, Size,
+    NoopTextSystem,
+    SystemNotification, SystemNotificationResponse, Task, TestDispatcher, TestPlatform,
+    TestWindow, TextSystem, VisualContext, Window, WindowBounds,
+    WindowHandle, WindowOptions, WindowVisibility, app::GpuiMode, window::ElementArenaScope,
 };
 use anyhow::{anyhow, bail};
 use futures::{Stream, StreamExt, channel::oneshot};
@@ -143,29 +144,44 @@ impl TestAppContext {
 
     /// Creates a new `TestAppContext`. Usually you can rely on `#[gpui::test]` to do this for you.
     pub fn build(dispatcher: TestDispatcher, fn_name: Option<&'static str>) -> Self {
-        let foreground_executor = ForegroundExecutor::new(Arc::new(dispatcher.clone()));
-        let platform = TestPlatform::new(foreground_executor);
-        Self::build_with_platform(dispatcher, fn_name, platform)
+        Self::build_with_platform(dispatcher, fn_name, Arc::new(NoopTextSystem), None)
     }
 
-    /// Creates a test context backed by the provided platform text system.
+    /// Creates a `TestAppContext` backed by a specific text system rather than
+    /// [`NoopTextSystem`](crate::NoopTextSystem).
+    ///
+    /// The noop system reports empty raster bounds for every glyph, which makes
+    /// `Window::paint_glyph` skip them all, so a scene drawn under it contains no glyph
+    /// sprites at all. Tests that need to assert what text actually painted have to supply a
+    /// text system that produces real raster bounds.
     pub fn build_with_text_system(
         dispatcher: TestDispatcher,
         fn_name: Option<&'static str>,
         platform_text_system: Arc<dyn PlatformTextSystem>,
     ) -> Self {
-        let foreground_executor = ForegroundExecutor::new(Arc::new(dispatcher.clone()));
-        let platform = TestPlatform::with_text_system(foreground_executor, platform_text_system);
-        Self::build_with_platform(dispatcher, fn_name, platform)
+        Self::build_with_platform(dispatcher, fn_name, platform_text_system, None)
     }
 
-    fn build_with_platform(
+    /// As [`Self::build_with_text_system`], but also supplying a headless renderer so
+    /// [`Window::render_to_image`] produces real pixels instead of failing.
+    ///
+    /// Needed to assert on what the GPU actually drew rather than on the scene it was given.
+    pub fn build_with_platform(
         dispatcher: TestDispatcher,
         fn_name: Option<&'static str>,
-        platform: Rc<TestPlatform>,
+        platform_text_system: Arc<dyn PlatformTextSystem>,
+        headless_renderer_factory: Option<
+            Box<dyn Fn() -> anyhow::Result<Option<Box<dyn crate::PlatformHeadlessRenderer>>>>,
+        >,
     ) -> Self {
-        let foreground_executor = platform.foreground_executor();
+        let arc_dispatcher = Arc::new(dispatcher.clone());
+        let foreground_executor = ForegroundExecutor::new(arc_dispatcher);
         let background_executor = foreground_executor.background_executor();
+        let platform = TestPlatform::with_platform(
+            foreground_executor.clone(),
+            platform_text_system,
+            headless_renderer_factory,
+        );
         let asset_source = Arc::new(());
         let http_client = http_client::FakeHttpClient::with_404_response();
         let text_system = Arc::new(TextSystem::new(platform.text_system()));
@@ -660,7 +676,7 @@ impl TestAppContext {
     }
 
     /// Returns the `TestWindow` backing the given handle.
-    pub(crate) fn test_window(&self, window: AnyWindowHandle) -> TestWindow {
+    pub fn test_window(&self, window: AnyWindowHandle) -> TestWindow {
         test_window(&self.app, window)
     }
 

@@ -38,7 +38,7 @@ use crate::{
     FocusHandle, InspectorElementId, LayoutId, Pixels, Point, Size, Style, Window,
     util::FluentBuilder, window::with_element_arena,
 };
-use gpui_util::collections::FxHasher;
+use gpui_util::collections::{FxHashMap, FxHasher};
 use std::{
     any::Any,
     fmt::{self, Debug, Display},
@@ -300,6 +300,45 @@ impl std::hash::Hash for GlobalElementId {
     }
 }
 
+/// The global ids a window handed out in this frame and the one before, by
+/// the hash of their path.
+///
+/// Nearly every element has the path it had last frame, and gets the id it
+/// had then back: a reference count, rather than a copy of the whole element
+/// id stack that is dropped id by id once the frame is done.
+#[derive(Default)]
+pub(crate) struct GlobalElementIdCache {
+    previous: FxHashMap<PathHash, GlobalElementId>,
+    current: FxHashMap<PathHash, GlobalElementId>,
+    shrink: crate::util::CapacityShrink,
+}
+
+impl GlobalElementIdCache {
+    /// The global id of `path`, one already handed out if there is one.
+    pub(crate) fn get(&mut self, path: &[ElementId], hash: PathHash) -> GlobalElementId {
+        if let Some(id) = self.current.get(&hash)
+            && *id.ids == *path
+        {
+            return id.clone();
+        }
+        let id = match self.previous.get(&hash) {
+            Some(id) if *id.ids == *path => id.clone(),
+            _ => GlobalElementId::with_hash(path, hash),
+        };
+        // A path whose hash another path's took this frame gets an id of its
+        // own, and the one handed out first stays the one kept.
+        self.current.entry(hash).or_insert_with(|| id.clone());
+        id
+    }
+
+    /// Keeps this frame's ids for the next frame to find, and lets the ones
+    /// from the frame before go.
+    pub(crate) fn finish_frame(&mut self) {
+        mem::swap(&mut self.previous, &mut self.current);
+        self.shrink.clear_map(&mut self.current);
+    }
+}
+
 impl Display for GlobalElementId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         for (i, element_id) in self.ids.iter().enumerate() {
@@ -315,6 +354,8 @@ impl Display for GlobalElementId {
 trait ElementObject {
     fn inner_element(&mut self) -> &mut dyn Any;
 
+    fn element_id(&self) -> Option<ElementId>;
+
     fn request_layout(&mut self, window: &mut Window, cx: &mut App) -> LayoutId;
 
     fn prepaint(&mut self, window: &mut Window, cx: &mut App);
@@ -327,6 +368,8 @@ trait ElementObject {
         window: &mut Window,
         cx: &mut App,
     ) -> Size<Pixels>;
+
+    fn layout_id(&self) -> Option<LayoutId>;
 }
 
 /// A wrapper around an implementer of [`Element`] that allows it to be drawn in a window.
@@ -342,12 +385,14 @@ enum ElementDrawPhase<RequestLayoutState, PrepaintState> {
     Start,
     RequestLayout {
         layout_id: LayoutId,
+        layout_key: u64,
         global_id: Option<GlobalElementId>,
         inspector_id: Option<InspectorElementId>,
         request_layout: RequestLayoutState,
     },
     LayoutComputed {
         layout_id: LayoutId,
+        layout_key: u64,
         global_id: Option<GlobalElementId>,
         inspector_id: Option<InspectorElementId>,
         available_space: Size<AvailableSpace>,
@@ -376,10 +421,11 @@ impl<E: Element> Drawable<E> {
     fn request_layout(&mut self, window: &mut Window, cx: &mut App) -> LayoutId {
         match mem::take(&mut self.phase) {
             ElementDrawPhase::Start => {
-                let global_id = self
-                    .element
-                    .id()
-                    .map(|element_id| prepare_element_id(element_id, window));
+                window.frame_work.stats.elements += 1;
+                let element_id = self.element.id();
+                let layout_key = window.layout_keys.push(element_id.as_ref());
+                let global_id =
+                    element_id.map(|element_id| prepare_element_id(element_id, window));
 
                 let inspector_id;
                 #[cfg(any(feature = "inspector", debug_assertions))]
@@ -407,9 +453,11 @@ impl<E: Element> Drawable<E> {
                 if global_id.is_some() {
                     window.element_id_stack.pop();
                 }
+                window.layout_keys.pop();
 
                 self.phase = ElementDrawPhase::RequestLayout {
                     layout_id,
+                    layout_key,
                     global_id,
                     inspector_id,
                     request_layout,
@@ -427,12 +475,14 @@ impl<E: Element> Drawable<E> {
         match mem::take(&mut self.phase) {
             ElementDrawPhase::RequestLayout {
                 layout_id,
+                layout_key,
                 global_id,
                 inspector_id,
                 mut request_layout,
             }
             | ElementDrawPhase::LayoutComputed {
                 layout_id,
+                layout_key,
                 global_id,
                 inspector_id,
                 mut request_layout,
@@ -483,6 +533,7 @@ impl<E: Element> Drawable<E> {
                 }
 
                 let node_id = window.next_frame.dispatch_tree.push_node();
+                let prepaint_scope = window.layout_keys.enter_prepaint_scope(layout_key);
                 let mut prepaint = self.element.prepaint(
                     global_id.as_ref(),
                     inspector_id.as_ref(),
@@ -491,6 +542,7 @@ impl<E: Element> Drawable<E> {
                     window,
                     cx,
                 );
+                window.layout_keys.exit_prepaint_scope(prepaint_scope);
                 window.next_frame.dispatch_tree.pop_node();
 
                 if pushed_a11y_node {
@@ -596,6 +648,7 @@ impl<E: Element> Drawable<E> {
         let layout_id = match mem::take(&mut self.phase) {
             ElementDrawPhase::RequestLayout {
                 layout_id,
+                layout_key,
                 global_id,
                 inspector_id,
                 request_layout,
@@ -603,6 +656,7 @@ impl<E: Element> Drawable<E> {
                 window.compute_layout(layout_id, available_space, cx);
                 self.phase = ElementDrawPhase::LayoutComputed {
                     layout_id,
+                    layout_key,
                     global_id,
                     inspector_id,
                     available_space,
@@ -612,6 +666,7 @@ impl<E: Element> Drawable<E> {
             }
             ElementDrawPhase::LayoutComputed {
                 layout_id,
+                layout_key,
                 global_id,
                 inspector_id,
                 available_space: prev_available_space,
@@ -622,6 +677,7 @@ impl<E: Element> Drawable<E> {
                 }
                 self.phase = ElementDrawPhase::LayoutComputed {
                     layout_id,
+                    layout_key,
                     global_id,
                     inspector_id,
                     available_space,
@@ -645,6 +701,10 @@ where
 {
     fn inner_element(&mut self) -> &mut dyn Any {
         &mut self.element
+    }
+
+    fn element_id(&self) -> Option<ElementId> {
+        self.element.id()
     }
 
     #[inline]
@@ -671,6 +731,14 @@ where
     ) -> Size<Pixels> {
         Drawable::layout_as_root(self, available_space, window, cx)
     }
+
+    fn layout_id(&self) -> Option<LayoutId> {
+        match &self.phase {
+            ElementDrawPhase::RequestLayout { layout_id, .. }
+            | ElementDrawPhase::LayoutComputed { layout_id, .. } => Some(*layout_id),
+            _ => None,
+        }
+    }
 }
 
 /// A dynamically typed element that can be used to store any element type.
@@ -695,6 +763,17 @@ impl AnyElement {
     /// Attempt to downcast a reference to the boxed element to a specific type.
     pub fn downcast_mut<T: 'static>(&mut self) -> Option<&mut T> {
         self.0.inner_element().downcast_mut::<T>()
+    }
+
+    /// The id of the element stored in this `AnyElement`, if it has one.
+    pub(crate) fn element_id(&self) -> Option<ElementId> {
+        self.0.element_id()
+    }
+
+    /// The node the element was laid out at, between its layout and its
+    /// prepaint.
+    pub(crate) fn layout_id(&self) -> Option<LayoutId> {
+        self.0.layout_id()
     }
 
     /// Request the layout ID of the element stored in this `AnyElement`.
@@ -872,7 +951,7 @@ impl Element for Empty {
 #[inline(never)]
 fn prepare_element_id(element_id: ElementId, window: &mut Window) -> GlobalElementId {
     window.element_id_stack.push(element_id);
-    window.element_id_stack.global_id()
+    window.element_id_stack.global_id(&mut window.global_element_ids)
 }
 
 #[cfg(any(feature = "inspector", debug_assertions))]
@@ -882,7 +961,7 @@ fn prepare_inspector_id(
     window: &mut Window,
 ) -> InspectorElementId {
     let path = InspectorElementPath {
-        global_id: window.element_id_stack.global_id(),
+        global_id: window.element_id_stack.global_id(&mut window.global_element_ids),
         source_location: source,
     };
     window.build_inspector_element_id(path)
@@ -891,7 +970,82 @@ fn prepare_inspector_id(
 #[cfg(test)]
 mod global_element_id_tests {
     use super::*;
-    use std::hash::{Hash, Hasher};
+    use std::hash::{BuildHasher, Hash, Hasher};
+
+    fn cached_path(ids: &[&'static str]) -> Vec<ElementId> {
+        ids.iter().map(|id| ElementId::from(*id)).collect()
+    }
+
+    /// Ids made apart from one path are equal and hash alike, and ids of
+    /// different paths differ even where their hashes are made to meet.
+    #[test]
+    fn global_ids_compare_and_hash_by_path() {
+        let hash = |id: &GlobalElementId| gpui_util::collections::FxBuildHasher.hash_one(id);
+        let row = GlobalElementId::new(&cached_path(&["root", "table", "row"]));
+        let same_row = GlobalElementId::new(&cached_path(&["root", "table", "row"]));
+        assert_eq!(row, same_row);
+        assert_eq!(hash(&row), hash(&same_row));
+
+        let cell = GlobalElementId::new(&cached_path(&["root", "table", "cell"]));
+        assert_ne!(row, cell);
+        let forged = GlobalElementId { ids: cell.ids, hash: row.hash };
+        assert_ne!(row, forged);
+
+        assert_eq!(
+            GlobalElementId::default(),
+            GlobalElementId::new(&cached_path(&[]))
+        );
+    }
+
+    /// A path asked for again in the same frame or the next gets the id
+    /// already made for it; one unused for a whole frame is let go; and a
+    /// path sharing another's hash is never given the other's id.
+    #[test]
+    fn global_ids_are_reused_while_their_path_is_in_use() {
+        let row = cached_path(&["root", "table", "row"]);
+        let cell = cached_path(&["root", "table", "cell"]);
+        let row_hash = row.iter().fold(PathHash::EMPTY, PathHash::extend);
+        let cell_hash = cell.iter().fold(PathHash::EMPTY, PathHash::extend);
+        let mut cache = GlobalElementIdCache::default();
+
+        let first = cache.get(&row, row_hash);
+        assert!(Arc::ptr_eq(&first.ids, &cache.get(&row, row_hash).ids));
+
+        cache.finish_frame();
+        assert!(Arc::ptr_eq(&first.ids, &cache.get(&row, row_hash).ids));
+
+        cache.finish_frame();
+        cache.finish_frame();
+        let later = cache.get(&row, row_hash);
+        assert!(!Arc::ptr_eq(&first.ids, &later.ids));
+        assert_eq!(first, later);
+
+        let hash = row_hash;
+        cache.finish_frame();
+        cache
+            .current
+            .insert(hash, GlobalElementId { ids: Arc::from(&*cell), hash });
+        assert_eq!(&*cache.get(&row, row_hash).ids, &*row);
+        assert_eq!(&*cache.get(&cell, cell_hash).ids, &*cell);
+    }
+    #[test]
+    fn prefix_hashes_and_reused_paths_agree_after_stack_changes() {
+        let mut stack = crate::window::ElementIdStack::default();
+        let mut cache = GlobalElementIdCache::default();
+        stack.push(ElementId::from("root"));
+        stack.push(ElementId::NamedInteger("row".into(), 7));
+        let first = stack.global_id(&mut cache);
+        assert_eq!(first, GlobalElementId::new(&stack));
+        cache.finish_frame();
+        let retained_stack = stack.clone();
+        stack.pop();
+        stack.push(ElementId::NamedInteger("row".into(), 8));
+        assert_ne!(stack.global_id(&mut cache), first);
+        let reused = retained_stack.global_id(&mut cache);
+        assert!(Arc::ptr_eq(&first.ids, &reused.ids));
+        stack.clear();
+        assert_eq!(stack.global_id(&mut cache), GlobalElementId::default());
+    }
 
     fn path(depth: usize, leaf: u64) -> Vec<ElementId> {
         let mut ids: Vec<ElementId> = (0..depth as u64)

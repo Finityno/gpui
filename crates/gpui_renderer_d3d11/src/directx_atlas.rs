@@ -12,8 +12,9 @@ use windows::Win32::Graphics::{
 };
 
 use gpui::{
-    AtlasBackend, AtlasInvalidationFlag, AtlasKey, AtlasState, AtlasTextureId, AtlasTextureKind,
-    AtlasTextureList, AtlasTile, Bounds, DevicePixels, PlatformAtlas, Point, Size,
+    ATLAS_TILE_MAX_IDLE_FRAMES, AtlasBackend, AtlasInvalidationFlag, AtlasKey, AtlasState,
+    AtlasTextureId, AtlasTextureKind, AtlasTextureList, AtlasTile, Bounds, DevicePixels,
+    PlatformAtlas, Point, RenderMemoryGauge, RenderMemoryLedger, Scene, Size,
 };
 
 const DEFAULT_ATLAS_SIZE: Size<DevicePixels> = Size {
@@ -33,7 +34,7 @@ fn is_dedicated_size(size: Size<DevicePixels>) -> bool {
     size.width.0 > DEDICATED_TEXTURE_THRESHOLD || size.height.0 > DEDICATED_TEXTURE_THRESHOLD
 }
 
-pub(crate) struct DirectXAtlas {
+pub struct DirectXAtlas {
     state: Mutex<AtlasState<DirectXAtlasTextures>>,
     glyphs_invalidated: AtlasInvalidationFlag,
 }
@@ -44,6 +45,9 @@ struct DirectXAtlasTextures {
     monochrome_textures: AtlasTextureList<DirectXAtlasTexture>,
     polychrome_textures: AtlasTextureList<DirectXAtlasTexture>,
     subpixel_textures: AtlasTextureList<DirectXAtlasTexture>,
+    /// What this atlas has reported into the process-wide render memory
+    /// gauges; refreshed whenever a page is created or freed.
+    render_memory: RenderMemoryLedger,
 }
 
 struct DirectXAtlasTexture {
@@ -59,19 +63,30 @@ struct DirectXAtlasTexture {
 }
 
 impl DirectXAtlas {
-    pub(crate) fn new(device: &ID3D11Device, device_context: &ID3D11DeviceContext) -> Self {
+    pub fn new(device: &ID3D11Device, device_context: &ID3D11DeviceContext) -> Self {
         let state = AtlasState::new(DirectXAtlasTextures {
             device: device.clone(),
             device_context: device_context.clone(),
             monochrome_textures: Default::default(),
             polychrome_textures: Default::default(),
             subpixel_textures: Default::default(),
+            render_memory: RenderMemoryLedger::default(),
         });
         let glyphs_invalidated = state.glyphs_invalidated_flag();
         DirectXAtlas {
             state: Mutex::new(state),
             glyphs_invalidated,
         }
+    }
+
+    /// The renderer's once-per-frame hook, called once a frame's draws have
+    /// been issued: marks every tile `scene` draws as used this frame, then
+    /// lets one page's idle tiles go. Marking comes first so a
+    /// tile drawn this very frame can never be the one retired.
+    pub(crate) fn on_frame_drawn(&self, scene: &Scene) {
+        let mut lock = self.state.lock();
+        lock.note_frame_drawn(scene);
+        lock.retire_unused(ATLAS_TILE_MAX_IDLE_FRAMES);
     }
 
     /// Returns the view backing `id`, or `None` once every tile in it has been
@@ -98,6 +113,7 @@ impl DirectXAtlas {
             textures.monochrome_textures = AtlasTextureList::default();
             textures.polychrome_textures = AtlasTextureList::default();
             textures.subpixel_textures = AtlasTextureList::default();
+            textures.publish_memory();
         });
     }
 }
@@ -128,6 +144,22 @@ impl PlatformAtlas for DirectXAtlas {
     fn take_glyphs_invalidated(&self) -> bool {
         self.glyphs_invalidated.take()
     }
+
+    fn note_frame_drawn(&self, scene: &Scene) {
+        self.state.lock().note_frame_drawn(scene);
+    }
+
+    fn retire_unused(&self, max_idle_frames: u64) {
+        self.state.lock().retire_unused(max_idle_frames);
+    }
+
+    fn frame_index(&self) -> u64 {
+        self.state.lock().frame_index()
+    }
+
+    fn generation(&self) -> u64 {
+        self.state.lock().generation()
+    }
 }
 
 impl AtlasBackend for DirectXAtlasTextures {
@@ -138,13 +170,33 @@ impl AtlasBackend for DirectXAtlasTextures {
         size: Size<DevicePixels>,
         bytes: &[u8],
     ) -> anyhow::Result<AtlasTile> {
+        // Creating a texture or uploading into one on a removed device
+        // goes through the vendor driver, which is what the renderer is
+        // parked to avoid (see `DirectXRenderer::quiesce_if_device_lost`).
+        // Nothing is cached on this path, so the glyph is simply retried
+        // once `handle_device_lost` has installed the new device.
+        if self.device_is_lost() {
+            anyhow::bail!("sprite atlas upload skipped: the DirectX device has been removed");
+        }
         let tile = self
             .allocate(size, kind, is_image)
             .ok_or_else(|| anyhow::anyhow!("failed to allocate"))?;
         let texture = self
             .texture(tile.texture_id)
             .ok_or_else(|| anyhow::anyhow!("allocated tile refers to a missing texture"))?;
-        texture.upload(&self.device_context, tile.bounds, bytes);
+        let uploaded = texture.upload(&self.device_context, tile.bounds, bytes);
+        if !uploaded {
+            // The tile is on the GPU but blank. Caching it would make this glyph
+            // invisible for the lifetime of the process while its advance stayed in the
+            // layout — a character silently missing from the middle of a word. Give the
+            // space back and report failure so the next frame retries instead.
+            self.remove(tile);
+            anyhow::bail!(
+                "failed to upload a {}x{} tile to the sprite atlas",
+                tile.bounds.size.width.0,
+                tile.bounds.size.height.0,
+            );
+        }
         Ok(tile)
     }
 
@@ -166,6 +218,8 @@ impl AtlasBackend for DirectXAtlasTextures {
             texture.decrement_ref_count();
             if texture.is_unreferenced() {
                 textures.free_list.push(texture.id.index as usize);
+                drop(texture);
+                self.publish_memory();
             } else {
                 *texture_slot = Some(texture);
             }
@@ -179,6 +233,35 @@ impl AtlasBackend for DirectXAtlasTextures {
 }
 
 impl DirectXAtlasTextures {
+    /// Device bytes the pages hold, as (monochrome, polychrome and subpixel).
+    fn allocated_bytes(&self) -> (u64, u64) {
+        fn total(list: &AtlasTextureList<DirectXAtlasTexture>) -> u64 {
+            list.textures
+                .iter()
+                .flatten()
+                .map(|texture| texture.byte_size as u64)
+                .sum()
+        }
+        (
+            total(&self.monochrome_textures),
+            total(&self.polychrome_textures) + total(&self.subpixel_textures),
+        )
+    }
+
+    fn publish_memory(&mut self) {
+        let (monochrome, polychrome) = self.allocated_bytes();
+        self.render_memory
+            .publish(RenderMemoryGauge::AtlasMonochrome, monochrome);
+        self.render_memory
+            .publish(RenderMemoryGauge::AtlasPolychrome, polychrome);
+    }
+
+    /// See `DirectXRenderer::device_is_lost`: a runtime-level query that is
+    /// safe on a removed device, unlike the texture calls below it.
+    fn device_is_lost(&self) -> bool {
+        unsafe { self.device.GetDeviceRemovedReason() }.is_err()
+    }
+
     fn allocate(
         &mut self,
         size: Size<DevicePixels>,
@@ -301,13 +384,23 @@ impl DirectXAtlasTextures {
             view,
             live_atlas_keys: 0,
         };
-        if let Some(ix) = index {
-            texture_list.textures[ix] = Some(atlas_texture);
-            texture_list.textures.get_mut(ix).unwrap().as_mut()
-        } else {
-            texture_list.textures.push(Some(atlas_texture));
-            texture_list.textures.last_mut().unwrap().as_mut()
-        }
+        let ix = match index {
+            Some(ix) => {
+                texture_list.textures[ix] = Some(atlas_texture);
+                ix
+            }
+            None => {
+                texture_list.textures.push(Some(atlas_texture));
+                texture_list.textures.len() - 1
+            }
+        };
+        self.publish_memory();
+        let texture_list = match kind {
+            AtlasTextureKind::Monochrome => &mut self.monochrome_textures,
+            AtlasTextureKind::Polychrome => &mut self.polychrome_textures,
+            AtlasTextureKind::Subpixel => &mut self.subpixel_textures,
+        };
+        texture_list.textures.get_mut(ix)?.as_mut()
     }
 
     fn texture(&self, id: AtlasTextureId) -> Option<&DirectXAtlasTexture> {
@@ -339,12 +432,15 @@ impl DirectXAtlasTexture {
         Some(tile)
     }
 
+    /// Returns whether the tile was actually written. A `false` return means the tile is
+    /// still blank on the GPU and must not be cached — see `AtlasBackend::insert`.
+    #[must_use]
     fn upload(
         &self,
         device_context: &ID3D11DeviceContext,
         bounds: Bounds<DevicePixels>,
         bytes: &[u8],
-    ) {
+    ) -> bool {
         // `UpdateSubresource` reads `row_pitch * height` bytes from `bytes` based on the
         // `D3D11_BOX` below. If the caller hands us a slice shorter than that, the driver would
         // over-read past the end of the source buffer (potentially by multiple megabytes), so bail
@@ -361,7 +457,7 @@ impl DirectXAtlasTexture {
                 bounds.size.height.0,
                 expected,
             );
-            return;
+            return false;
         }
         unsafe {
             device_context.UpdateSubresource(
@@ -380,6 +476,7 @@ impl DirectXAtlasTexture {
                 0,
             );
         }
+        true
     }
 
     fn decrement_ref_count(&mut self) {
@@ -388,6 +485,103 @@ impl DirectXAtlasTexture {
 
     fn is_unreferenced(&mut self) -> bool {
         self.live_atlas_keys == 0
+    }
+}
+
+/// A CPU-side copy of an atlas texture, rows tightly packed.
+#[cfg(any(test, feature = "test-support"))]
+pub struct TextureReadback {
+    pub bytes: Vec<u8>,
+    pub width: u32,
+    pub bytes_per_pixel: u32,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl TextureReadback {
+    /// The bytes actually resident on the GPU for `bounds`, tightly packed, so a test can
+    /// compare them against what was handed to `upload`.
+    pub fn region(&self, bounds: Bounds<DevicePixels>) -> Vec<u8> {
+        let bytes_per_pixel = self.bytes_per_pixel as usize;
+        let row_bytes = self.width as usize * bytes_per_pixel;
+        let tile_row_bytes = bounds.size.width.0 as usize * bytes_per_pixel;
+        let left = bounds.origin.x.0 as usize * bytes_per_pixel;
+        (0..bounds.size.height.0 as usize)
+            .flat_map(|row| {
+                let start = (bounds.origin.y.0 as usize + row) * row_bytes + left;
+                self.bytes[start..start + tile_row_bytes].iter().copied()
+            })
+            .collect()
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl DirectXAtlas {
+    /// Whether a key currently resolves to a tile. `PlatformAtlas::contains` is gated behind
+    /// gpui's `test-support` feature, which is not on for a plain `cargo test -p gpui_platform_windows`,
+    /// so this is an inherent method instead.
+    pub fn contains_key(&self, key: &AtlasKey) -> bool {
+        self.state.lock().contains(key)
+    }
+
+    /// Copies an atlas texture back to the CPU so tests can assert that what the GPU holds
+    /// matches what was uploaded — the only way to catch a tile that was allocated and
+    /// cached but never actually filled, or one that a later upload overwrote.
+    pub fn read_back(&self, id: AtlasTextureId) -> Option<TextureReadback> {
+        use windows::Win32::Graphics::Direct3D11::{
+            D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_USAGE_STAGING,
+        };
+
+        let lock = self.state.lock();
+        let textures = &lock.backend;
+        let texture = textures.texture(id)?;
+
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe { texture.texture.GetDesc(&mut desc) };
+        let staging_desc = D3D11_TEXTURE2D_DESC {
+            Usage: D3D11_USAGE_STAGING,
+            BindFlags: 0,
+            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+            MiscFlags: 0,
+            ..desc
+        };
+
+        if textures.device_is_lost() {
+            return None;
+        }
+        let mut staging: Option<ID3D11Texture2D> = None;
+        unsafe {
+            textures
+                .device
+                .CreateTexture2D(&staging_desc, None, Some(&mut staging))
+        }
+        .ok()?;
+        let staging = staging?;
+
+        let bytes_per_pixel = texture.bytes_per_pixel;
+        let row_bytes = desc.Width as usize * bytes_per_pixel as usize;
+        let mut bytes = vec![0u8; row_bytes * desc.Height as usize];
+        unsafe {
+            textures.device_context.CopyResource(&staging, &texture.texture);
+            let mut mapped = std::mem::zeroed();
+            textures
+                .device_context
+                .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                .ok()?;
+            for row in 0..desc.Height as usize {
+                std::ptr::copy_nonoverlapping(
+                    (mapped.pData as *const u8).add(row * mapped.RowPitch as usize),
+                    bytes.as_mut_ptr().add(row * row_bytes),
+                    row_bytes,
+                );
+            }
+            textures.device_context.Unmap(&staging, 0);
+        }
+
+        Some(TextureReadback {
+            bytes,
+            width: desc.Width,
+            bytes_per_pixel,
+        })
     }
 }
 
@@ -453,6 +647,55 @@ mod tests {
             })
             .expect("allocation should succeed")
             .expect("callback returns Some")
+    }
+
+    /// A tile whose upload was rejected must not be cached. Caching it would leave the glyph
+    /// sampling a blank region of the atlas for the lifetime of the process — painting as a
+    /// character silently missing from the middle of a word while its advance is preserved,
+    /// which is the reported failure this guards against.
+    #[test]
+    fn test_rejected_upload_is_not_cached_and_frees_its_tile() {
+        let atlas = create_atlas();
+
+        let size = Size {
+            width: DevicePixels(64),
+            height: DevicePixels(64),
+        };
+        let key = make_image_key(1);
+        // Polychrome tiles are 4 bytes per pixel; one byte short has to be refused rather
+        // than letting `UpdateSubresource` over-read the source buffer.
+        let short_byte_count = (size.width.0 as usize) * (size.height.0 as usize) * 4 - 1;
+        let mut short_upload = || Ok(Some((size, Cow::Owned(vec![0u8; short_byte_count]))));
+
+        let result = atlas.get_or_insert_with(key.clone(), &mut short_upload);
+        assert!(
+            result.is_err(),
+            "an upload that was skipped must be reported as a failure, not silent success"
+        );
+        assert!(
+            !atlas.contains_key(&key),
+            "a tile that was never written must not be cached, or the glyph is blank forever"
+        );
+
+        // The very same key must still be insertable once the bytes are right.
+        let tile = insert_tile(&atlas, key.clone(), size);
+        assert_eq!(tile.bounds.size, size);
+        assert!(atlas.contains_key(&key));
+
+        // Repeated rejections must hand their space back rather than leaking it.
+        for id in 0..200 {
+            let leak_key = make_image_key(100 + id);
+            assert!(atlas.get_or_insert_with(leak_key, &mut short_upload).is_err());
+        }
+        let big = Size {
+            width: DevicePixels(700),
+            height: DevicePixels(700),
+        };
+        let big_tile = insert_tile(&atlas, make_image_key(2), big);
+        assert_eq!(
+            big_tile.texture_id, tile.texture_id,
+            "rejected uploads leaked atlas space, forcing a new texture"
+        );
     }
 
     #[test]

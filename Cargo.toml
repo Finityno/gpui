@@ -27,9 +27,11 @@ members = [
 version = "0.3.0"
 publish = false
 edition = "2024"
-repository = "https://github.com/zed-industries/gpui"
+repository = "https://github.com/Finityno/gpui"
 
 [workspace.dependencies]
+objc2-pdf-kit = { version = "0.3.2", default-features = false, features = ["std", "PDFDocument", "objc2-app-kit"] }
+tempfile = "3.20.0"
 bench_metrics = { path = "crates/bench_metrics", package = "gpui_bench_metrics", version = "=0.3.0" }
 derive_refineable = { path = "crates/refineable/derive_refineable", package = "gpui_derive_refineable", version = "=0.3.0" }
 gpui = { path = "crates/gpui", version = "=0.3.0", default-features = false }

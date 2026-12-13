@@ -93,7 +93,9 @@ impl FromStr for FontFeatureTag {
 pub struct FontFeatures(Arc<[(FontFeatureTag, u32)]>);
 
 impl Default for FontFeatures {
-    /// Shares one empty list, since a default `TextStyle` is built many times per frame.
+    /// Shares one empty list: `TextStyle::default()` runs for every style
+    /// computed each frame, and a fresh `Arc` there was most of a frame's
+    /// heap allocations.
     fn default() -> Self {
         static EMPTY: std::sync::LazyLock<Arc<[(FontFeatureTag, u32)]>> =
             std::sync::LazyLock::new(|| Arc::new([]));
