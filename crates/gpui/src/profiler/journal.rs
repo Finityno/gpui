@@ -58,11 +58,22 @@ const MIN_DETECTED_SUSPEND: Duration = Duration::from_millis(50);
 // so this bound is only reachable when something is already deeply wrong.
 const MAX_INTERVAL_EVENTS: usize = 16 * 1024;
 
-// Allow 4MiB for the fixed ring allocation, including each slot's atomic
-// metadata. The poll floor and frame cadence bound the event rate to roughly
-// 10k per second in the worst case, so this holds several seconds of
-// worst-case traffic between consumer drains.
-const MAX_JOURNAL_ENTRIES: usize = (4 * 1024 * 1024) / core::mem::size_of::<JournalSlot>();
+// Allow 1MiB for the fixed ring allocation, including each slot's atomic
+// metadata: about 3.2k entries. The ring wraps, so every byte of it becomes
+// resident once the app has run for a while. The slowest regular drain is the
+// hang detector's, once a second. Every retained poll took at least the 100us
+// floor and frames come at the display's cadence, so outrunning that drain
+// takes a foreground near saturated with polls just above the floor. Such a
+// storm costs discontinuity markers, which only suppress budget-only reports
+// for the intervals they touch, not threshold stalls recorded outside the gap.
+const MAX_JOURNAL_ENTRIES: usize = (1024 * 1024) / core::mem::size_of::<JournalSlot>();
+
+// Every byte an entry grows by costs the ring capacity, and the largest
+// entry (a presentation boundary, which carries its drawn frame) sets the
+// slot size for all of them. Grow this deliberately, not by accident.
+// Display timestamps and the upstream phase measurements add 80 bytes to
+// the retained presentation boundary. The ring stays at its fixed 1 MiB.
+const _: () = assert!(core::mem::size_of::<ForegroundJournalEntry>() <= 304);
 
 // Absorbs brief collisions with a collector reading the exact slot being
 // wrapped. The foreground never waits for a reader; queued entries are retried
@@ -460,6 +471,11 @@ impl ForegroundRunnableCounter {
 struct WindowFrameState {
     visibility: WindowVisibility,
     dirty_at: Option<Instant>,
+    /// When the frame a deferred present failed to show was first owed: its
+    /// invalidation, or the first deferral when nothing was invalidated.
+    /// Unlike `dirty_at` it outlives the pending state's expiry, so retries
+    /// measure the owed frame's deadline from here instead of renewing it.
+    owed_since: Option<Instant>,
     visibility_changed_at: Option<Instant>,
 }
 
@@ -468,6 +484,7 @@ impl WindowFrameState {
         Self {
             visibility,
             dirty_at: None,
+            owed_since: None,
             visibility_changed_at: None,
         }
     }
@@ -605,6 +622,7 @@ impl ForegroundJournalWriter {
         self.power_changed_at = Some(at);
         for window in self.windows.values_mut() {
             window.dirty_at = None;
+            window.owed_since = None;
         }
     }
 
@@ -623,6 +641,7 @@ impl ForegroundJournalWriter {
             window.visibility = visibility;
             window.visibility_changed_at = Some(at);
             window.dirty_at = None;
+            window.owed_since = None;
         }
     }
 
@@ -716,8 +735,29 @@ impl ForegroundJournalWriter {
     }
 
     fn record_present(&mut self, timing: PresentTiming, frame: Option<FrameTiming>) {
-        if let Some(window) = self.windows.get_mut(&timing.window_id) {
+        if timing.report.outcome == crate::PresentOutcome::Deferred {
+            // The frame a deferred present failed to show is still owed, so
+            // the window stays pending until a present lands, and an idle
+            // turn does not seal the interval in between. An invalidated
+            // frame keeps its invalidation's pending state; a presentation
+            // asked for without a new draw (a required presentation, a time
+            // animation's tick) has none, and becomes pending here. Retries
+            // hold the window pending from when the frame was first owed, not
+            // from themselves, so a run of deferrals expires at the deadline
+            // any pending frame has rather than renewing it on every retry.
+            let window = self
+                .windows
+                .entry(timing.window_id)
+                .or_insert_with(|| WindowFrameState::new(WindowVisibility::Visible));
+            let owed_since = *window
+                .owed_since
+                .get_or_insert(window.dirty_at.unwrap_or(timing.present_start));
+            if timing.present_start.saturating_duration_since(owed_since) < FRAME_DEADLINE {
+                self.record_frame_pending(timing.window_id, owed_since);
+            }
+        } else if let Some(window) = self.windows.get_mut(&timing.window_id) {
             window.dirty_at = None;
+            window.owed_since = None;
         }
         if self.power_interrupted_since(timing.present_start) {
             return;
@@ -1116,11 +1156,15 @@ pub(crate) fn record_window_closed(window_id: WindowId) {
 
 const SLOT_WRITER: usize = 1 << (usize::BITS - 1);
 const SLOT_READER_MASK: usize = !SLOT_WRITER;
-const EMPTY_SEQUENCE: u64 = u64::MAX;
 
+// An all-zero slot is a valid empty slot, so the ring is allocated zeroed and
+// never written up front. The allocator hands back fresh zero pages for it,
+// and each page of the 1MiB ring becomes resident only when the writer first
+// reaches it instead of at launch.
 struct JournalSlot {
     users: AtomicUsize,
-    sequence: AtomicU64,
+    /// The sequence of the entry in this slot plus one; zero while empty.
+    stored_sequence: AtomicU64,
     entry: UnsafeCell<MaybeUninit<ForegroundJournalEntry>>,
 }
 
@@ -1129,14 +1173,6 @@ struct JournalSlot {
 unsafe impl Sync for JournalSlot {}
 
 impl JournalSlot {
-    fn new() -> Self {
-        Self {
-            users: AtomicUsize::new(0),
-            sequence: AtomicU64::new(EMPTY_SEQUENCE),
-            entry: UnsafeCell::new(MaybeUninit::uninit()),
-        }
-    }
-
     fn try_publish(&self, sequence: u64, entry: ForegroundJournalEntry) -> bool {
         if self
             .users
@@ -1151,14 +1187,14 @@ impl JournalSlot {
         unsafe {
             (*self.entry.get()).write(entry);
         }
-        self.sequence.store(sequence, Ordering::Relaxed);
+        self.stored_sequence.store(sequence + 1, Ordering::Relaxed);
         self.users.store(0, Ordering::Release);
         true
     }
 
     fn try_read(&self, expected_sequence: u64) -> Option<ForegroundJournalEntry> {
         let _guard = JournalSlotReadGuard::try_new(self)?;
-        if self.sequence.load(Ordering::Relaxed) != expected_sequence {
+        if self.stored_sequence.load(Ordering::Relaxed) != expected_sequence + 1 {
             return None;
         }
 
@@ -1224,8 +1260,11 @@ struct JournalRing {
 impl JournalRing {
     fn new(capacity: usize) -> Self {
         let capacity = capacity.max(1);
+        // SAFETY: every field of `JournalSlot` is valid when zeroed: zero
+        // users, a zero stored sequence (empty), and an uninitialized entry.
+        let slots = unsafe { Box::<[JournalSlot]>::new_zeroed_slice(capacity).assume_init() };
         Self {
-            slots: (0..capacity).map(|_| JournalSlot::new()).collect(),
+            slots,
             finalized: AtomicU64::new(0),
             offered: AtomicU64::new(0),
         }
@@ -1390,6 +1429,15 @@ pub struct ForegroundJournalCollector {
 }
 
 impl ForegroundJournalCollector {
+    /// Whether the entries this collector has not read yet fill at least half
+    /// the ring, so a caller that cannot drain on every step knows when it must
+    /// before the writer starts overwriting them.
+    #[cfg(feature = "bench-support")]
+    pub(crate) fn is_half_full(&self) -> bool {
+        let end = self.ring.finalized.load(Ordering::Acquire);
+        end.saturating_sub(self.cursor) >= (self.ring.capacity() / 2).max(1) as u64
+    }
+
     /// Returns entries recorded since the previous call (or since the
     /// collector was created), reporting how many were unavailable before this
     /// drain observed them.
@@ -1733,6 +1781,7 @@ mod tests {
             draw_start: start,
             draw_end: start + Duration::from_millis(20),
             phases: Default::default(),
+            breakdown: Default::default(),
         };
         record_draw(frame);
         record_present(presentation_timing(window_id, frame.draw_end), Some(frame));
@@ -1918,6 +1967,7 @@ mod tests {
             invalidations: 1,
             draw_start: start + Duration::from_millis(3),
             draw_end: start + Duration::from_millis(4),
+            breakdown: Default::default(),
             phases: Default::default(),
         };
         let presentation = PresentTiming {
@@ -1925,6 +1975,7 @@ mod tests {
             present_start: start + Duration::from_millis(5),
             present_end: start + Duration::from_millis(6),
             animation_interval: None,
+            report: Default::default(),
         };
         let mut sealer = IntervalSealer::new(start);
 
@@ -2128,6 +2179,110 @@ mod tests {
             )
         }));
         assert!(has_boundary_at(&entries, presented_at));
+    }
+
+    /// A deferred present is recorded as work, but the frame it failed to
+    /// show is still pending, so the turn does not end the interval idle.
+    #[test]
+    fn a_deferred_present_keeps_the_window_pending() {
+        let start = Instant::now();
+        let deferred_at = start + Duration::from_millis(1);
+        let window_id = WindowId::from(0xD17C);
+        let (mut journal, mut collector) = test_journal(ForegroundRunnableCounter::new());
+        journal.record_frame_pending(window_id, start);
+        journal.begin_turn();
+        let mut deferred = presentation_timing(window_id, deferred_at);
+        deferred.report.outcome = crate::PresentOutcome::Deferred;
+        journal.record_present(deferred, None);
+        journal.end_turn(deferred_at);
+
+        let entries = collector.collect_unseen().entries;
+        assert!(entries.iter().any(|entry| {
+            matches!(
+                entry,
+                ForegroundJournalEntry::Event(ForegroundEvent::Present(timing))
+                    if timing.window_id == window_id
+            )
+        }));
+        assert!(!has_boundary_at(&entries, deferred_at));
+    }
+
+    /// A present asked for without a new draw (a required presentation, a
+    /// time animation's tick) has no invalidation pending. When it defers,
+    /// its frame is still owed, so the window becomes pending and the turn
+    /// does not end the interval idle; the present that lands clears it.
+    #[test]
+    fn a_deferred_present_with_nothing_invalidated_makes_the_window_pending() {
+        let start = Instant::now();
+        let deferred_at = start + Duration::from_millis(1);
+        let presented_at = start + Duration::from_millis(9);
+        let window_id = WindowId::from(0xD17D);
+        let (mut journal, mut collector) = test_journal(ForegroundRunnableCounter::new());
+        journal.begin_turn();
+        let mut deferred = presentation_timing(window_id, deferred_at);
+        deferred.report.outcome = crate::PresentOutcome::Deferred;
+        journal.record_present(deferred, None);
+        journal.end_turn(deferred_at);
+
+        let entries = collector.collect_unseen().entries;
+        assert!(entries.iter().any(|entry| {
+            matches!(
+                entry,
+                ForegroundJournalEntry::FrameState(FrameStateChange::Pending {
+                    window_id: pending_window,
+                    dirty_at,
+                }) if *pending_window == window_id && *dirty_at == deferred_at
+            )
+        }));
+        assert!(!has_boundary_at(&entries, deferred_at));
+
+        journal.begin_turn();
+        journal.record_present(presentation_timing(window_id, presented_at), None);
+        journal.end_turn(presented_at);
+        assert!(has_boundary_at(
+            &collector.collect_unseen().entries,
+            presented_at
+        ));
+    }
+
+    /// Retries of a deferred present hold the window pending from when its
+    /// frame was first owed, so a run of deferrals that outlasts
+    /// [`FRAME_DEADLINE`] lets the interval end idle, as any expired pending
+    /// frame does, instead of each retry renewing the deadline.
+    #[test]
+    fn retries_of_a_deferred_present_do_not_renew_its_deadline() {
+        let start = Instant::now();
+        let window_id = WindowId::from(0xD17E);
+        let (mut journal, mut collector) = test_journal(ForegroundRunnableCounter::new());
+        let defer_at = |journal: &mut ForegroundJournalWriter, at: Instant| {
+            journal.begin_turn();
+            let mut deferred = presentation_timing(window_id, at);
+            deferred.report.outcome = crate::PresentOutcome::Deferred;
+            journal.record_present(deferred, None);
+            journal.end_turn(at);
+        };
+        let early_retry = start + FRAME_DEADLINE - Duration::from_millis(8);
+        let late_retry = start + FRAME_DEADLINE + Duration::from_millis(8);
+        defer_at(&mut journal, start);
+        defer_at(&mut journal, early_retry);
+        defer_at(&mut journal, late_retry);
+
+        let entries = collector.collect_unseen().entries;
+        let pending_marks = entries
+            .iter()
+            .filter(|entry| {
+                matches!(
+                    entry,
+                    ForegroundJournalEntry::FrameState(FrameStateChange::Pending { .. })
+                )
+            })
+            .count();
+        assert_eq!(pending_marks, 1, "only the first deferral marks the window");
+        assert!(!has_boundary_at(&entries, early_retry));
+        assert!(
+            has_boundary_at(&entries, late_retry),
+            "the turn past the deadline ends the interval idle"
+        );
     }
 
     /// A frame that outlives [`FRAME_DEADLINE`] no longer seals an interval
@@ -2478,6 +2633,22 @@ mod tests {
         assert!(ours(&drained.entries).is_empty());
     }
 
+    #[cfg(feature = "bench-support")]
+    #[test]
+    fn collector_reports_half_full_until_drained() {
+        let origin = Instant::now();
+        let (journal, mut publisher) = ForegroundJournal::new(8, 4, test_executor().0);
+        let mut collector = journal.collector();
+        for sequence in 0..3 {
+            publisher.publish([ring_entry(origin, sequence)]);
+        }
+        assert!(!collector.is_half_full());
+        publisher.publish([ring_entry(origin, 3)]);
+        assert!(collector.is_half_full());
+        assert_eq!(collector.collect_unseen().entries.len(), 4);
+        assert!(!collector.is_half_full());
+    }
+
     #[test]
     fn concurrent_collection_preserves_the_complete_logical_sequence() {
         const ENTRY_COUNT: u64 = 20_000;
@@ -2656,6 +2827,23 @@ mod tests {
     fn ring_entry(origin: Instant, sequence: u64) -> ForegroundJournalEntry {
         let at = origin + Duration::from_micros(sequence);
         input_entry(at, at)
+    }
+
+    #[test]
+    fn a_zeroed_ring_slot_reads_as_empty_until_published() {
+        let origin = Instant::now();
+        let ring = JournalRing::new(2);
+        assert!(ring.read(0).is_none());
+        assert!(ring.read(1).is_none());
+
+        assert!(ring.try_publish(0, ring_entry(origin, 0)));
+        assert!(ring.read(0).is_some());
+        assert!(ring.read(1).is_none());
+        assert!(ring.read(2).is_none());
+
+        assert!(ring.try_publish(2, ring_entry(origin, 2)));
+        assert!(ring.read(0).is_none());
+        assert!(ring.read(2).is_some());
     }
 
     fn normalize_ring_drain(
@@ -3562,6 +3750,7 @@ mod tests {
             invalidations: 1,
             draw_start: draw_end,
             draw_end,
+            breakdown: Default::default(),
             phases: Default::default(),
         }
     }
@@ -3572,6 +3761,7 @@ mod tests {
             present_start: present_end,
             present_end,
             animation_interval: None,
+            report: Default::default(),
         }
     }
 

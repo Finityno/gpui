@@ -300,6 +300,23 @@ impl PlatformTextSystem for AppleTextSystem {
         self.0.write().layout_line(text, font_size, font_runs)
     }
 
+    fn layout_line_admitted(
+        &self, source: gpui::AdmittedTextSource, font_size: Pixels, font_runs: &[FontRun],
+    ) -> std::result::Result<gpui::AdmittedLineLayout, gpui::TextAllocationError> {
+        let scratch = match source.platform_coverage() {
+            gpui::TextPlatformCoverage::StrictAdmission => Some(source.admission().native_scratch(gpui::TextShapingInput {
+                text: source.as_str(), backend: "core-text", utf8_bytes: source.as_str().len(),
+                utf16_units: source.as_str().encode_utf16().count(), font_runs, font_size,
+            })?),
+            gpui::TextPlatformCoverage::ObservedUnbounded => None,
+        };
+        #[cfg(feature = "text-allocation-validation")]
+        source.admission().construction(gpui::TextConstructionEvent::NativeEntry);
+        let result = self.0.write().layout_line_admitted(source, font_size, font_runs);
+        drop(scratch);
+        result
+    }
+
     fn recommended_rendering_mode(
         &self,
         _font_id: FontId,
@@ -811,6 +828,167 @@ impl AppleTextSystemState {
             len: text.len(),
         }
     }
+
+    fn layout_line_admitted(
+        &mut self, source: gpui::AdmittedTextSource, font_size: Pixels, font_runs: &[FontRun],
+    ) -> std::result::Result<gpui::AdmittedLineLayout, gpui::TextAllocationError> {
+        use gpui::TextAllocationError;
+        let text = source.as_str();
+        let mut covered = 0usize;
+        for run in font_runs {
+            covered = covered.checked_add(run.len).ok_or(TextAllocationError::Overflow)?;
+            if !text.is_char_boundary(covered) || run.font_id.0 >= self.fonts.len() {
+                return Err(TextAllocationError::UnsupportedTransform);
+            }
+        }
+        if covered != text.len() { return Err(TextAllocationError::UnsupportedTransform); }
+        // Construct the attributed string, converting UTF8 ranges to UTF16 ranges.
+        let mut string = CFMutableAttributedString::new();
+        let mut max_ascent = 0.0f32;
+        let mut max_descent = 0.0f32;
+
+        {
+            let mut text = text;
+            let mut break_ligature = true;
+            for run in font_runs {
+                let text_run;
+                (text_run, text) = text.split_at(run.len);
+
+                let utf16_start = string.char_len(); // insert at end of string
+                // note: replace_str may silently ignore codepoints it dislikes (e.g., BOM at start of string)
+                string.replace_str(&CFString::new(text_run), CFRange::init(utf16_start, 0));
+                let utf16_end = string.char_len();
+
+                let length = utf16_end - utf16_start;
+                let cf_range = CFRange::init(utf16_start, length);
+                let font = &self.fonts[run.font_id.0];
+
+                let font_metrics = font.metrics();
+                let font_scale = f32::from(font_size) / font_metrics.units_per_em as f32;
+                max_ascent = max_ascent.max(font_metrics.ascent * font_scale);
+                max_descent = max_descent.max(-font_metrics.descent * font_scale);
+
+                let font_size = if break_ligature {
+                    px(f32::from(font_size).next_up())
+                } else {
+                    font_size
+                };
+                unsafe {
+                    string.set_attribute(
+                        cf_range,
+                        kCTFontAttributeName,
+                        &self.sized_font(run.font_id, font_size),
+                    );
+                }
+                break_ligature = !break_ligature;
+            }
+        }
+        // Retrieve the glyphs from the shaped line, converting UTF16 offsets to UTF8 offsets.
+        let line = CTLine::new_with_attributed_string(string.as_concrete_TypeRef());
+        let glyph_runs = line.glyph_runs();
+        let run_count = glyph_runs.len() as usize;
+        let mut glyph_count = 0usize;
+        for run in glyph_runs.iter() {
+            glyph_count = glyph_count.checked_add(usize::try_from(run.glyph_count()).map_err(|_| TextAllocationError::Overflow)?)
+                .ok_or(TextAllocationError::Overflow)?;
+        }
+        let reserved = std::mem::size_of::<gpui::AdmittedLineLayout>()
+            .checked_add(std::mem::size_of::<LineLayout>())
+            .and_then(|bytes| bytes.checked_add(4 * std::mem::size_of::<usize>()))
+            .and_then(|bytes| bytes.checked_add(run_count.checked_mul(std::mem::size_of::<ShapedRun>())?))
+            .and_then(|bytes| bytes.checked_add(glyph_count.checked_mul(2)?.checked_mul(std::mem::size_of::<ShapedGlyph>())?))
+            .ok_or(TextAllocationError::Overflow)?;
+        let allocation = gpui::TextAllocationReservation::for_line(&source, reserved)?;
+        let mut runs = Vec::<ShapedRun>::new();
+        #[cfg(feature = "text-allocation-validation")]
+        source.admission().construction(gpui::TextConstructionEvent::RunBuffer);
+        runs.try_reserve_exact(run_count).map_err(|_| TextAllocationError::Denied)?;
+        #[cfg(feature = "text-allocation-validation")]
+        let output_run_capacity = runs.capacity();
+        let mut retained_bytes = std::mem::size_of::<gpui::AdmittedLineLayout>()
+            .checked_add(std::mem::size_of::<LineLayout>())
+            .and_then(|bytes| bytes.checked_add(4 * std::mem::size_of::<usize>()))
+            .and_then(|bytes| bytes.checked_add(runs.capacity().checked_mul(std::mem::size_of::<ShapedRun>())?))
+            .ok_or(TextAllocationError::Overflow)?;
+        let mut ix_converter = StringIndexConverter::new(text);
+        for run in glyph_runs.into_iter() {
+            let attributes = run.attributes().ok_or(TextAllocationError::UnsupportedTransform)?;
+            let font = unsafe {
+                attributes
+                    .get(kCTFontAttributeName)
+                    .downcast::<CTFont>()
+                    .ok_or(TextAllocationError::UnsupportedTransform)?
+            };
+            let postscript_name = font.get_string_by_name_key(CTFontNameSpecifier::PostScript).ok_or(TextAllocationError::MissingNativeMeasurement)?;
+            let font_id = match self.font_ids_by_postscript_name.get(&postscript_name) {
+                Some(font_id) => *font_id,
+                None if source.platform_coverage() == gpui::TextPlatformCoverage::ObservedUnbounded => {
+                    self.id_for_native_font(font, Some(postscript_name.clone()))
+                }
+                None => {
+                    #[cfg(feature = "text-allocation-validation")]
+                    source.admission().native_unavailable_font(&postscript_name);
+                    return Err(TextAllocationError::MissingNativeMeasurement);
+                }
+            };
+
+            // The glyph buffer is grown under the allocation budget as a `Vec`, then handed
+            // back to the run, which records the order of its byte indices.
+            let mut glyphs = match runs.last_mut() {
+                Some(run) if run.font_id == font_id => std::mem::take(&mut run.glyphs).into_vec(),
+                _ => {
+                    runs.push(ShapedRun {
+                        font_id,
+                        glyphs: ShapedGlyphs::default(),
+                    });
+                    Vec::new()
+                }
+            };
+            let glyphs = &mut glyphs;
+            let old_bytes = glyphs.capacity().checked_mul(std::mem::size_of::<ShapedGlyph>())
+                .ok_or(TextAllocationError::Overflow)?;
+            let other_live_bytes = retained_bytes.checked_sub(old_bytes).ok_or(TextAllocationError::Overflow)?;
+            allocation.grow_glyph_buffer(glyphs,
+                usize::try_from(run.glyph_count()).map_err(|_| TextAllocationError::Overflow)?, other_live_bytes)?;
+            retained_bytes = glyphs.capacity().checked_mul(std::mem::size_of::<ShapedGlyph>())
+                .and_then(|bytes| bytes.checked_add(other_live_bytes)).ok_or(TextAllocationError::Overflow)?;
+            for ((&glyph_id, position), &glyph_utf16_ix) in run
+                .glyphs()
+                .iter()
+                .zip(run.positions().iter())
+                .zip(run.string_indices().iter())
+            {
+                let glyph_utf16_ix = usize::try_from(glyph_utf16_ix).map_err(|_| TextAllocationError::Overflow)?;
+                if ix_converter.utf16_ix > glyph_utf16_ix {
+                    // We cannot reuse current index converter, as it can only seek forward. Restart the search.
+                    ix_converter = StringIndexConverter::new(text);
+                }
+                ix_converter.advance_to_utf16_ix(glyph_utf16_ix);
+                glyphs.push(ShapedGlyph {
+                    id: GlyphId(glyph_id as u32),
+                    position: point(position.x as f32, position.y as f32).map(px),
+                    index: ix_converter.utf8_ix,
+                    is_emoji: self.is_color_glyph(font_id, GlyphId(glyph_id.into())),
+                });
+            }
+            #[cfg(feature = "text-allocation-validation")]
+            source.admission().native_output(&postscript_name, glyphs.len(), glyphs.capacity(), output_run_capacity);
+            runs.last_mut().ok_or(TextAllocationError::UnsupportedTransform)?.glyphs =
+                ShapedGlyphs::from_vec(std::mem::take(glyphs));
+        }
+        let typographic_bounds = line.get_typographic_bounds();
+        let layout = LineLayout {
+            runs,
+            font_size,
+            width: typographic_bounds.width.into(),
+            ascent: max_ascent.into(),
+            descent: max_descent.into(),
+            len: text.len(),
+        };
+        drop(line);
+        drop(string);
+        gpui::AdmittedLineLayout::from_native(source, layout, allocation)
+    }
 }
 
 /// The font Core Text falls back to once no other font covers a character. It draws a placeholder
@@ -991,6 +1169,89 @@ mod tests {
     use crate::AppleTextSystem;
     use core_foundation::base::TCFType;
     use gpui::{FontRun, PlatformTextSystem, font, px};
+
+    #[test]
+    fn sized_fonts_are_reused_without_merging_ligature_sizes() -> anyhow::Result<()> {
+        use core_foundation::base::TCFType;
+
+        let fonts = AppleTextSystem::new();
+        let font_id = fonts.font_id(&font("Helvetica"))?;
+        let other_id = fonts.font_id(&font("Times"))?;
+        let mut state = fonts.0.write();
+        let normal = state.sized_font(font_id, px(16.0));
+        let separated_size = px(16.0f32.next_up());
+        let separated = state.sized_font(font_id, separated_size);
+        assert_eq!(normal.pt_size(), 16.0);
+        assert_eq!(separated.pt_size(), f64::from(f32::from(separated_size)));
+        assert_ne!(normal.as_concrete_TypeRef(), separated.as_concrete_TypeRef());
+        let other = state.sized_font(other_id, px(16.0));
+        assert_ne!(normal.postscript_name(), other.postscript_name());
+        for _ in 0..20 {
+            assert_eq!(
+                normal.as_concrete_TypeRef(),
+                state.sized_font(font_id, px(16.0)).as_concrete_TypeRef()
+            );
+            assert_eq!(
+                separated.as_concrete_TypeRef(),
+                state.sized_font(font_id, separated_size).as_concrete_TypeRef()
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn sized_fonts_preserve_coretext_shaping_across_styled_runs() -> anyhow::Result<()> {
+        use super::{CFMutableAttributedString, CFRange, CFString, CTLine, TCFType,
+            kCTFontAttributeName};
+
+        let fonts = AppleTextSystem::new();
+        let regular = fonts.font_id(&font("Helvetica"))?;
+        let italic = fonts.font_id(&font("Times").italic())?;
+        let mut state = fonts.0.write();
+        let fragments = [("office ffi ", regular), ("affinity ", italic),
+            ("مرحبا ", regular), ("😀 e\u{301} ", regular)];
+        let mut shape = |reuse_fonts| {
+            let mut string = CFMutableAttributedString::new();
+            for (index, (text, font_id)) in fragments.iter().cycle().take(64).enumerate() {
+                let start = string.char_len();
+                string.replace_str(&CFString::new(text), CFRange::init(start, 0));
+                let range = CFRange::init(start, string.char_len() - start);
+                let size = px(if index % 2 == 0 { 16.0f32.next_up() } else { 16.0 });
+                let native = if reuse_fonts {
+                    state.sized_font(*font_id, size)
+                } else {
+                    state.fonts[font_id.0].native_font().clone_with_font_size(size.into())
+                };
+                unsafe {
+                    string.set_attribute(range, kCTFontAttributeName, &native);
+                }
+            }
+            let line = CTLine::new_with_attributed_string(string.as_concrete_TypeRef());
+            let glyphs = line.glyph_runs().into_iter().map(|run| (
+                run.glyphs().to_vec(),
+                run.positions().iter().map(|position| (position.x, position.y)).collect::<Vec<_>>(),
+                run.string_indices().to_vec(),
+            )).collect::<Vec<_>>();
+            (line.get_typographic_bounds().width, glyphs)
+        };
+        let reused = shape(true);
+        assert_eq!(reused, shape(false));
+        Ok(())
+    }
+
+    #[test]
+    fn sized_font_eviction_preserves_requested_font_and_size() -> anyhow::Result<()> {
+        let fonts = AppleTextSystem::new();
+        let font_id = fonts.font_id(&font("Helvetica"))?;
+        let mut state = fonts.0.write();
+        let expected_name = state.fonts[font_id.0].native_font().postscript_name();
+        for size in (10..50).chain(10..50) {
+            let native = state.sized_font(font_id, px(size as f32));
+            assert_eq!(native.pt_size(), f64::from(size));
+            assert_eq!(native.postscript_name(), expected_name);
+        }
+        Ok(())
+    }
 
     #[test]
     fn test_layout_line_sets_a_lone_run_at_its_exact_size() {

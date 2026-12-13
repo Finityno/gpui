@@ -19,7 +19,74 @@ use crate::{
     TouchId, TouchPhase, point, px, seal::Sealed,
 };
 
-const SCROLL_EVENT_SEPARATION: Duration = Duration::from_millis(28);
+/// How eagerly a scroll gesture commits to one axis, and how hard the user has to push to
+/// get it back off that axis.
+///
+/// Surfaces differ enough here that one set of numbers does not serve all of them. A small
+/// horizontally-scrolling region embedded in a long vertical document has to pick up sideways
+/// intent almost immediately or it feels stuck, while a viewer that fills the pane must not let
+/// an incidental sideways drift derail vertical reading. Pick the tuning per scroll container
+/// with `scroll_axis_lock` on the container; users notice changes to
+/// these numbers, so prefer a named constant over an inline literal.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ScrollAxisLock {
+    /// Gap after which an event begins a new gesture instead of continuing the current one.
+    ///
+    /// Only a fallback: platforms that report [`TouchPhase`] delimit gestures exactly.
+    pub gesture_separation: Duration,
+    /// Deltas below this on both axes are noise — too small to pick an axis or to reconsider
+    /// the one already picked.
+    pub unlock_lower_bound: Pixels,
+    /// How much the horizontal component must dominate the vertical one for a *new* gesture to
+    /// start out horizontal. Below `1.0` a gesture claims the horizontal axis while still
+    /// drifting slightly downward, which is what a real sideways trackpad swipe looks like.
+    pub start_percent: f32,
+    /// How much the other axis must dominate for an *in-flight* gesture to break its lock.
+    /// Larger values make the lock stickier.
+    pub unlock_percent: f32,
+}
+
+impl Default for ScrollAxisLock {
+    fn default() -> Self {
+        Self::BALANCED
+    }
+}
+
+impl ScrollAxisLock {
+    /// Sticky enough that vertical reading is never derailed by sideways drift. The right
+    /// default for a scroll container that fills its pane.
+    pub const BALANCED: Self = Self {
+        gesture_separation: Duration::from_millis(28),
+        unlock_lower_bound: px(6.),
+        start_percent: 1.0,
+        unlock_percent: 1.9,
+    };
+
+    /// Picks up sideways intent eagerly. For a small horizontally-scrollable region embedded in
+    /// a vertically scrolling document, where the horizontal axis is the whole point and a
+    /// hard-to-reach lock reads as the region being stuck.
+    pub const EAGER_HORIZONTAL: Self = Self {
+        gesture_separation: Duration::from_millis(28),
+        unlock_lower_bound: px(3.),
+        start_percent: 0.85,
+        unlock_percent: 1.05,
+    };
+
+    /// Whether `major` beats `minor` by enough to claim the gesture.
+    ///
+    /// Takes magnitudes: every caller passes `abs()` values, and folding the `abs()` in here is
+    /// what stops a hard leftward flick (a large *negative* delta) reporting "no intent".
+    fn dominates(&self, major: Pixels, minor: Pixels, percent: f32) -> bool {
+        let major = major.abs();
+        let minor = minor.abs();
+        // Strict, so a tie never claims the major axis: vertical is the ambient
+        // axis of nearly every layout, and the balanced start policy (percent
+        // 1.0) must read equal movement as vertical. The ratio applies however
+        // small the minor component is; waiving it under the noise floor let a
+        // locked vertical gesture come off its lock on nearly equal parts.
+        major >= self.unlock_lower_bound && major > minor * percent
+    }
+}
 
 fn dominant_axis(delta: Point<Pixels>) -> Axis {
     if delta.x.abs() <= delta.y.abs() {
@@ -45,24 +112,59 @@ fn movements_oppose(left: Point<Pixels>, right: Point<Pixels>) -> bool {
 pub struct OngoingScroll {
     last_event: Option<Instant>,
     axis: Option<Axis>,
+    /// Travel accumulated since the gesture began, while it has not committed
+    /// to an axis yet. `None` once it has committed, or once it came off a
+    /// lock, in which case the rest of the gesture passes through unfiltered.
+    pending: Option<Point<Pixels>>,
 }
 
 impl OngoingScroll {
+    /// The axis this gesture is currently locked to, if it has committed to one.
+    pub fn axis(&self) -> Option<Axis> {
+        self.axis
+    }
+
+    /// Pin the gesture to `axis` for the rest of its duration, bypassing the usual dominance
+    /// test. Used for input that names its axis outright, such as a Shift-modified wheel.
+    ///
+    /// Takes the event's phase so a gesture that ends while still named this way is closed
+    /// like any other; a lock left behind would otherwise be inherited by the next one.
+    pub fn lock_to(&mut self, axis: Axis, touch_phase: TouchPhase) {
+        if matches!(touch_phase, TouchPhase::Ended | TouchPhase::Cancelled) {
+            self.last_event = None;
+            self.axis = None;
+            self.pending = None;
+            return;
+        }
+        self.last_event = Some(Instant::now());
+        self.axis = Some(axis);
+        self.pending = None;
+    }
+
     /// Filters the given delta to the dominant axis of the current scroll gesture.
     ///
     /// Gestures are delimited by their touch phase when available, with a timeout
     /// fallback for platforms that only emit [`TouchPhase::Moved`].
-    pub fn filter(&mut self, delta: &mut Point<Pixels>, touch_phase: TouchPhase) {
-        self.filter_at(delta, touch_phase, Instant::now())
+    pub fn filter(
+        &mut self,
+        tuning: &ScrollAxisLock,
+        delta: &mut Point<Pixels>,
+        touch_phase: TouchPhase,
+    ) {
+        self.filter_at(tuning, delta, touch_phase, Instant::now())
     }
 
-    fn filter_at(&mut self, delta: &mut Point<Pixels>, touch_phase: TouchPhase, now: Instant) {
-        const UNLOCK_PERCENT: f32 = 1.9;
-        const UNLOCK_LOWER_BOUND: Pixels = px(6.);
-
+    fn filter_at(
+        &mut self,
+        tuning: &ScrollAxisLock,
+        delta: &mut Point<Pixels>,
+        touch_phase: TouchPhase,
+        now: Instant,
+    ) {
         if matches!(touch_phase, TouchPhase::Ended | TouchPhase::Cancelled) {
             self.last_event = None;
             self.axis = None;
+            self.pending = None;
             return;
         }
 
@@ -72,27 +174,54 @@ impl OngoingScroll {
             if touch_phase == TouchPhase::Started {
                 self.last_event = None;
                 self.axis = None;
+                self.pending = None;
             }
             return;
         }
 
         let starts_new_gesture = touch_phase == TouchPhase::Started
-            || self
-                .last_event
-                .is_none_or(|last_event| now.duration_since(last_event) >= SCROLL_EVENT_SEPARATION);
-        let mut axis = self.axis;
+            || self.last_event.is_none_or(|last_event| {
+                now.duration_since(last_event) >= tuning.gesture_separation
+            });
         if starts_new_gesture {
-            axis = Some(dominant_axis(*delta));
-        } else if x.max(y) >= UNLOCK_LOWER_BOUND {
-            match axis {
-                Some(Axis::Vertical) if x > y && x >= y * UNLOCK_PERCENT => {
-                    axis = None;
+            self.axis = None;
+            self.pending = Some(Point::default());
+        }
+        let mut axis = self.axis;
+        match axis {
+            None => {
+                // Not committed yet. Deciding on the first event alone locked a
+                // slow sideways pan vertical for its whole life: every event
+                // stayed under the noise floor, so the floor read each one as
+                // noise, and the lock then zeroed the very axis the user was
+                // moving on. Accumulate instead, and decide on the gesture's
+                // travel once it clears the floor. Until then the delta passes
+                // through on both axes.
+                if let Some(pending) = self.pending.as_mut() {
+                    pending.x += delta.x;
+                    pending.y += delta.y;
+                    let pending_x = pending.x.abs();
+                    let pending_y = pending.y.abs();
+                    if pending_x.max(pending_y) >= tuning.unlock_lower_bound {
+                        axis = if tuning.dominates(pending_x, pending_y, tuning.start_percent) {
+                            Some(Axis::Horizontal)
+                        } else {
+                            Some(Axis::Vertical)
+                        };
+                        self.pending = None;
+                    }
                 }
-                Some(Axis::Horizontal) if y > x && y >= x * UNLOCK_PERCENT => {
-                    axis = None;
-                }
-                _ => {}
             }
+            Some(locked) if x.max(y) >= tuning.unlock_lower_bound => {
+                let unlocks = match locked {
+                    Axis::Vertical => tuning.dominates(x, y, tuning.unlock_percent),
+                    Axis::Horizontal => tuning.dominates(y, x, tuning.unlock_percent),
+                };
+                if unlocks {
+                    axis = None;
+                }
+            }
+            Some(_) => {}
         }
 
         self.last_event = Some(now);
@@ -1082,20 +1211,15 @@ impl TouchGestureRecognizer {
             px(momentum.direction.y * step),
         );
         let position = momentum.position;
-        if elapsed >= momentum.duration {
+        let phase = if elapsed >= momentum.duration {
             self.momentum = None;
-            Some(RecognizedTouchGesture::Scroll(scroll_event(
-                position,
-                delta,
-                TouchPhase::Ended,
-            )))
+            TouchPhase::Ended
         } else {
-            Some(RecognizedTouchGesture::Scroll(scroll_event(
-                position,
-                delta,
-                TouchPhase::Moved,
-            )))
-        }
+            TouchPhase::Moved
+        };
+        let mut event = scroll_event(position, delta, phase);
+        event.is_momentum = true;
+        Some(RecognizedTouchGesture::Scroll(event))
     }
 }
 
@@ -1109,7 +1233,9 @@ fn scroll_event(
         delta: ScrollDelta::Pixels(delta),
         modifiers: Modifiers::default(),
         touch_phase,
+        is_momentum: false,
         source: ScrollSource::Touch,
+        wheel_notches: None,
     }
 }
 
@@ -1222,6 +1348,8 @@ fn quadratic_velocity_at_newest(times: &[f64], values: &[f64]) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const TUNING: ScrollAxisLock = ScrollAxisLock::BALANCED;
     use crate::point;
 
     #[test]
@@ -1229,12 +1357,13 @@ mod tests {
         let now = Instant::now();
         let mut ongoing_scroll = OngoingScroll::default();
         let mut horizontal_delta = point(px(10.), px(2.));
-        ongoing_scroll.filter_at(&mut horizontal_delta, TouchPhase::Started, now);
+        ongoing_scroll.filter_at(&TUNING, &mut horizontal_delta, TouchPhase::Started, now);
         assert_eq!(ongoing_scroll.axis, Some(Axis::Horizontal));
         assert_eq!(horizontal_delta, point(px(10.), px(0.)));
 
         let mut continued_delta = point(px(3.), px(2.));
         ongoing_scroll.filter_at(
+            &TUNING,
             &mut continued_delta,
             TouchPhase::Moved,
             now + Duration::from_millis(1),
@@ -1248,10 +1377,11 @@ mod tests {
         let now = Instant::now();
         let mut ongoing_scroll = OngoingScroll::default();
         let mut horizontal_delta = point(px(10.), px(2.));
-        ongoing_scroll.filter_at(&mut horizontal_delta, TouchPhase::Started, now);
+        ongoing_scroll.filter_at(&TUNING, &mut horizontal_delta, TouchPhase::Started, now);
 
         let mut vertical_delta = point(px(2.), px(10.));
         ongoing_scroll.filter_at(
+            &TUNING,
             &mut vertical_delta,
             TouchPhase::Moved,
             now + Duration::from_millis(1),
@@ -1265,13 +1395,14 @@ mod tests {
         let now = Instant::now();
         let mut ongoing_scroll = OngoingScroll::default();
         let mut horizontal_delta = point(px(10.), px(2.));
-        ongoing_scroll.filter_at(&mut horizontal_delta, TouchPhase::Moved, now);
+        ongoing_scroll.filter_at(&TUNING, &mut horizontal_delta, TouchPhase::Moved, now);
 
         let mut vertical_delta = point(px(2.), px(10.));
         ongoing_scroll.filter_at(
+            &TUNING,
             &mut vertical_delta,
             TouchPhase::Moved,
-            now + SCROLL_EVENT_SEPARATION,
+            now + TUNING.gesture_separation,
         );
         assert_eq!(ongoing_scroll.axis, Some(Axis::Vertical));
         assert_eq!(vertical_delta, point(px(0.), px(10.)));
@@ -1282,24 +1413,38 @@ mod tests {
         let now = Instant::now();
         let mut ongoing_scroll = OngoingScroll::default();
         let mut horizontal_delta = point(px(10.), px(2.));
-        ongoing_scroll.filter_at(&mut horizontal_delta, TouchPhase::Started, now);
+        ongoing_scroll.filter_at(&TUNING, &mut horizontal_delta, TouchPhase::Started, now);
 
         let mut zero_delta = Point::default();
         ongoing_scroll.filter_at(
+            &TUNING,
             &mut zero_delta,
             TouchPhase::Ended,
             now + Duration::from_millis(1),
         );
         assert_eq!(ongoing_scroll.axis, None);
 
-        let mut vertical_delta = point(px(2.), px(3.));
+        // The gesture after the reset starts undecided: a delta under the noise
+        // floor passes through, and the first one to clear it picks the axis.
+        let mut small_delta = point(px(2.), px(3.));
         ongoing_scroll.filter_at(
-            &mut vertical_delta,
+            &TUNING,
+            &mut small_delta,
             TouchPhase::Moved,
             now + Duration::from_millis(2),
         );
+        assert_eq!(ongoing_scroll.axis, None);
+        assert_eq!(small_delta, point(px(2.), px(3.)));
+
+        let mut vertical_delta = point(px(1.), px(9.));
+        ongoing_scroll.filter_at(
+            &TUNING,
+            &mut vertical_delta,
+            TouchPhase::Moved,
+            now + Duration::from_millis(3),
+        );
         assert_eq!(ongoing_scroll.axis, Some(Axis::Vertical));
-        assert_eq!(vertical_delta, point(px(0.), px(3.)));
+        assert_eq!(vertical_delta, point(px(0.), px(9.)));
     }
 
     #[test]
@@ -1307,20 +1452,22 @@ mod tests {
         let now = Instant::now();
         let mut ongoing_scroll = OngoingScroll::default();
         let mut horizontal_delta = point(px(10.), px(2.));
-        ongoing_scroll.filter_at(&mut horizontal_delta, TouchPhase::Started, now);
+        ongoing_scroll.filter_at(&TUNING, &mut horizontal_delta, TouchPhase::Started, now);
 
         let mut zero_delta = Point::default();
         ongoing_scroll.filter_at(
+            &TUNING,
             &mut zero_delta,
             TouchPhase::Moved,
-            now + SCROLL_EVENT_SEPARATION,
+            now + TUNING.gesture_separation,
         );
 
         let mut vertical_delta = point(px(2.), px(10.));
         ongoing_scroll.filter_at(
+            &TUNING,
             &mut vertical_delta,
             TouchPhase::Moved,
-            now + SCROLL_EVENT_SEPARATION,
+            now + TUNING.gesture_separation,
         );
         assert_eq!(ongoing_scroll.axis, Some(Axis::Vertical));
         assert_eq!(vertical_delta, point(px(0.), px(10.)));
@@ -1331,7 +1478,7 @@ mod tests {
         let now = Instant::now();
         let mut ongoing_scroll = OngoingScroll::default();
         let mut horizontal_delta = point(px(10.), px(2.));
-        ongoing_scroll.filter_at(&mut horizontal_delta, TouchPhase::Moved, now);
+        ongoing_scroll.filter_at(&TUNING, &mut horizontal_delta, TouchPhase::Moved, now);
         assert_eq!(ongoing_scroll.axis, Some(Axis::Horizontal));
         assert_eq!(horizontal_delta, point(px(10.), px(0.)));
     }
@@ -2435,5 +2582,188 @@ mod tests {
             force: None,
             timestamp: None,
         }
+    }
+
+    /// Sub-`unlock_lower_bound` movement is noise: it neither commits the gesture to an axis
+    /// nor gets filtered, so a 1px sideways wobble cannot lock a gesture horizontal.
+    #[test]
+    fn balanced_tuning_defers_the_axis_on_tiny_deltas() {
+        let now = Instant::now();
+        let mut ongoing_scroll = OngoingScroll::default();
+        let mut jitter = point(px(2.), px(1.));
+
+        ongoing_scroll.filter_at(&TUNING, &mut jitter, TouchPhase::Started, now);
+
+        assert_eq!(ongoing_scroll.axis, None);
+        assert_eq!(jitter, point(px(2.), px(1.)), "undecided deltas pass through");
+    }
+
+    /// A slow sideways pan never produces a single event over the floor, but its travel adds
+    /// up: the gesture commits to the axis of the accumulated vector, not of the first wobble.
+    #[test]
+    fn slow_sideways_pan_commits_horizontal_once_its_travel_clears_the_floor() {
+        let now = Instant::now();
+        let mut ongoing_scroll = OngoingScroll::default();
+        let mut first = point(px(2.), px(1.));
+        ongoing_scroll.filter_at(&TUNING, &mut first, TouchPhase::Started, now);
+        let mut second = point(px(2.), px(0.));
+        ongoing_scroll.filter_at(&TUNING, &mut second, TouchPhase::Moved, now + Duration::from_millis(1));
+        assert_eq!(ongoing_scroll.axis, None, "4px of travel is still under the floor");
+
+        let mut third = point(px(2.), px(1.));
+        ongoing_scroll.filter_at(&TUNING, &mut third, TouchPhase::Moved, now + Duration::from_millis(2));
+
+        assert_eq!(ongoing_scroll.axis, Some(Axis::Horizontal));
+        assert_eq!(third, point(px(2.), px(0.)), "the committing event is filtered too");
+    }
+
+    /// Equal movement on both axes is vertical under the balanced policy: the strict dominance
+    /// test never lets a tie claim the horizontal axis.
+    #[test]
+    fn balanced_tuning_reads_a_tie_as_vertical() {
+        let now = Instant::now();
+        let mut ongoing_scroll = OngoingScroll::default();
+        let mut tie = point(px(8.), px(8.));
+
+        ongoing_scroll.filter_at(&TUNING, &mut tie, TouchPhase::Started, now);
+
+        assert_eq!(ongoing_scroll.axis, Some(Axis::Vertical));
+    }
+
+    /// A vertical lock is only released by the configured ratio, even when the vertical part
+    /// of the event sits under the noise floor.
+    #[test]
+    fn vertical_lock_holds_against_a_near_diagonal_under_the_floor() {
+        let now = Instant::now();
+        let mut ongoing_scroll = OngoingScroll::default();
+        let mut vertical = point(px(0.), px(30.));
+        ongoing_scroll.filter_at(&TUNING, &mut vertical, TouchPhase::Started, now);
+        assert_eq!(ongoing_scroll.axis, Some(Axis::Vertical));
+
+        let mut near_diagonal = point(px(6.), px(5.));
+        ongoing_scroll.filter_at(
+            &TUNING,
+            &mut near_diagonal,
+            TouchPhase::Moved,
+            now + Duration::from_millis(1),
+        );
+
+        assert_eq!(ongoing_scroll.axis, Some(Axis::Vertical));
+        assert_eq!(near_diagonal, point(px(0.), px(5.)));
+    }
+
+    /// A gesture that ends while Shift still names its axis is closed like any other, so the
+    /// next gesture starts undecided instead of inheriting the horizontal lock.
+    #[test]
+    fn lock_to_closes_the_gesture_on_its_terminal_phase() {
+        let mut ongoing_scroll = OngoingScroll::default();
+        ongoing_scroll.lock_to(Axis::Horizontal, TouchPhase::Moved);
+        assert_eq!(ongoing_scroll.axis(), Some(Axis::Horizontal));
+
+        ongoing_scroll.lock_to(Axis::Horizontal, TouchPhase::Ended);
+
+        assert_eq!(ongoing_scroll.axis(), None);
+        let mut vertical = point(px(0.), px(30.));
+        ongoing_scroll.filter(&TUNING, &mut vertical, TouchPhase::Moved);
+        assert_eq!(ongoing_scroll.axis(), Some(Axis::Vertical));
+    }
+
+    /// The eager tuning is the one a small embedded horizontal region wants: it claims a gesture
+    /// that is still drifting downward, which the balanced tuning reads as vertical.
+    #[test]
+    fn eager_tuning_claims_a_downward_drifting_sideways_swipe() {
+        let now = Instant::now();
+        let mut balanced = OngoingScroll::default();
+        let mut balanced_delta = point(px(8.), px(9.));
+        balanced.filter_at(&TUNING, &mut balanced_delta, TouchPhase::Started, now);
+        assert_eq!(balanced.axis, Some(Axis::Vertical));
+
+        let mut eager = OngoingScroll::default();
+        let mut eager_delta = point(px(8.), px(9.));
+        eager.filter_at(
+            &ScrollAxisLock::EAGER_HORIZONTAL,
+            &mut eager_delta,
+            TouchPhase::Started,
+            now,
+        );
+        assert_eq!(eager.axis, Some(Axis::Horizontal));
+        assert_eq!(eager_delta, point(px(8.), px(0.)));
+    }
+
+    /// The eager tuning also breaks a vertical lock on much weaker sideways intent.
+    #[test]
+    fn eager_tuning_unlocks_a_vertical_gesture_sooner() {
+        let now = Instant::now();
+        let mut vertical = point(px(0.), px(30.));
+        let later = now + Duration::from_millis(1);
+
+        let mut balanced = OngoingScroll::default();
+        balanced.filter_at(&TUNING, &mut vertical.clone(), TouchPhase::Started, now);
+        balanced.filter_at(
+            &TUNING,
+            &mut point(px(9.), px(8.)),
+            TouchPhase::Moved,
+            later,
+        );
+        assert_eq!(
+            balanced.axis,
+            Some(Axis::Vertical),
+            "9 vs 8 is well under the balanced 1.9x unlock ratio"
+        );
+
+        let eager_tuning = ScrollAxisLock::EAGER_HORIZONTAL;
+        let mut eager = OngoingScroll::default();
+        eager.filter_at(&eager_tuning, &mut vertical, TouchPhase::Started, now);
+        eager.filter_at(
+            &eager_tuning,
+            &mut point(px(9.), px(8.)),
+            TouchPhase::Moved,
+            later,
+        );
+        assert_eq!(eager.axis, None, "the eager 1.05x ratio releases the lock");
+    }
+
+    /// Signs must not decide intent: a hard flick left/up is as much intent as right/down.
+    #[test]
+    fn dominance_uses_magnitudes_not_signs() {
+        let now = Instant::now();
+        let mut ongoing_scroll = OngoingScroll::default();
+        let mut leftward = point(px(-24.), px(-6.));
+
+        ongoing_scroll.filter_at(&TUNING, &mut leftward, TouchPhase::Started, now);
+
+        assert_eq!(ongoing_scroll.axis, Some(Axis::Horizontal));
+        assert_eq!(leftward, point(px(-24.), px(0.)));
+    }
+
+    /// `lock_to` names the axis outright, bypassing the dominance test, and counts as an event
+    /// so the following delta continues the same gesture rather than starting a new one.
+    #[test]
+    fn lock_to_pins_the_axis_without_a_dominant_delta() {
+        let mut ongoing_scroll = OngoingScroll::default();
+        ongoing_scroll.lock_to(Axis::Horizontal, TouchPhase::Moved);
+        assert_eq!(ongoing_scroll.axis(), Some(Axis::Horizontal));
+
+        // Vertically dominant, but under the noise floor, so the lock stands and the vertical
+        // component is filtered out. A fresh gesture would have read this as vertical.
+        let mut drifting_delta = point(px(3.), px(4.));
+        ongoing_scroll.filter(&TUNING, &mut drifting_delta, TouchPhase::Moved);
+
+        assert_eq!(ongoing_scroll.axis(), Some(Axis::Horizontal));
+        assert_eq!(drifting_delta, point(px(3.), px(0.)));
+    }
+
+    /// ...but the lock is not permanent: clear intent on the other axis still releases it, which
+    /// is what lets a Shift-locked gesture hand control back once Shift is no longer driving it.
+    #[test]
+    fn lock_to_still_releases_on_clear_opposing_intent() {
+        let mut ongoing_scroll = OngoingScroll::default();
+        ongoing_scroll.lock_to(Axis::Horizontal, TouchPhase::Moved);
+
+        let mut vertical_delta = point(px(1.), px(9.));
+        ongoing_scroll.filter(&TUNING, &mut vertical_delta, TouchPhase::Moved);
+
+        assert_eq!(ongoing_scroll.axis(), None);
+        assert_eq!(vertical_delta, point(px(1.), px(9.)));
     }
 }

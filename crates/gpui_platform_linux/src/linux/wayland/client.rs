@@ -94,7 +94,7 @@ use crate::linux::{
     keystroke_from_xkb, keystroke_underlying_dead_key, modifiers_from_xkb, new_xkb_context,
     open_uri_internal, read_fd_with_timeout, reveal_path_internal,
     wayland::{
-        clipboard::{Clipboard, DataOffer, FILE_LIST_MIME_TYPE, TEXT_MIME_TYPES},
+        clipboard::{Clipboard, DataOffer, FILE_LIST_MIME_TYPE, HTML_MIME_TYPES, TEXT_MIME_TYPES},
         cursor::Cursor,
         serial::{ActivationContext, Serial, SerialKind, SerialTracker},
         to_shape,
@@ -419,7 +419,7 @@ pub(crate) struct WaylandClientState {
     graphical_environment: GraphicalEnvironment,
     /// Long-lived sources this client registered on the loop, removed when it drops.
     registrations: Vec<RegistrationToken>,
-    common: Rc<RefCell<LinuxCommon>>,
+    pub(super) common: Rc<RefCell<LinuxCommon>>,
     ime_enabled: Option<bool>,
 }
 
@@ -638,13 +638,17 @@ impl WaylandClientStatePtr {
     /// Queue a retry tick for `surface_id` one refresh interval from now. An immediate
     /// retry would spin against the frame-rate throttle that deferred the draw in the
     /// first place.
-    pub(super) fn schedule_frame_retry(&self, surface_id: &ObjectId) {
+    pub(crate) fn schedule_frame_retry(&self, surface_id: &ObjectId) {
+        self.schedule_frame_retry_after(surface_id, FRAME_RETRY_INTERVAL);
+    }
+
+    pub(crate) fn schedule_frame_retry_after(&self, surface_id: &ObjectId, delay: Duration) {
         let client = self.get_client();
         let state = client.borrow();
         let surface_id = surface_id.clone();
         let this = self.clone();
         if let Err(err) = state.loop_handle.insert_source(
-            Timer::from_duration(FRAME_RETRY_INTERVAL),
+            Timer::from_duration(delay),
             move |deadline, _, _| {
                 let Some(client) = this.0.upgrade() else {
                     return TimeoutAction::Drop;
@@ -1451,6 +1455,7 @@ impl WaylandConnection {
             return;
         };
         if state.mouse_focused_window.is_some() || state.keyboard_focused_window.is_some() {
+            let has_html = item.html().is_some();
             state.clipboard.set_primary(item);
             let Some(serial) = state.serial_tracker.selection_serial() else {
                 log::warn!(
@@ -1461,6 +1466,11 @@ impl WaylandConnection {
             let data_source = primary_selection_manager.create_source(&state.globals.qh, ());
             for mime_type in TEXT_MIME_TYPES {
                 data_source.offer(mime_type.to_string());
+            }
+            if has_html {
+                for mime_type in HTML_MIME_TYPES {
+                    data_source.offer(mime_type.to_string());
+                }
             }
             data_source.offer(state.clipboard.self_mime());
             primary_selection.set_selection(Some(&data_source), serial.as_raw());
@@ -1476,6 +1486,7 @@ impl WaylandConnection {
             return;
         };
         if state.mouse_focused_window.is_some() || state.keyboard_focused_window.is_some() {
+            let has_html = item.html().is_some();
             state.clipboard.set(item);
             let Some(serial) = state.serial_tracker.selection_serial() else {
                 log::warn!(
@@ -1487,6 +1498,11 @@ impl WaylandConnection {
                 .create_data_source(&state.globals.qh, DataSourceKind::Clipboard);
             for mime_type in TEXT_MIME_TYPES {
                 data_source.offer(mime_type.to_string());
+            }
+            if has_html {
+                for mime_type in HTML_MIME_TYPES {
+                    data_source.offer(mime_type.to_string());
+                }
             }
             data_source.offer(state.clipboard.self_mime());
             data_device.set_selection(Some(&data_source), serial.as_raw());
@@ -2746,7 +2762,9 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                                 delta: ScrollDelta::Pixels(continuous),
                                 modifiers: state.modifiers,
                                 touch_phase: TouchPhase::Moved,
+                                is_momentum: false,
                                 source: ScrollSource::Pointer,
+                                wheel_notches: None,
                             });
                             drop(state);
                             window.handle_input(input);
@@ -2759,7 +2777,10 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                             delta: ScrollDelta::Lines(discrete),
                             modifiers: state.modifiers,
                             touch_phase: TouchPhase::Moved,
+                            is_momentum: false,
                             source: ScrollSource::Pointer,
+                            // Each notch was scaled to SCROLL_LINES lines.
+                            wheel_notches: Some(discrete.map(|lines| lines / SCROLL_LINES)),
                         });
                         drop(state);
                         window.handle_input(input);

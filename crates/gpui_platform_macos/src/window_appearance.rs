@@ -29,6 +29,20 @@ pub(crate) fn window_appearance_from_native(appearance: Option<&NSAppearance>) -
     }
 }
 
+/// Returns the retained `NSAppearance` for the given appearance, for
+/// `-[NSWindow setAppearance:]`.
+pub(crate) unsafe fn window_appearance_to_native(appearance: WindowAppearance) -> *mut AnyObject {
+    unsafe {
+        let name: *const AnyObject = match appearance {
+            WindowAppearance::Light => NSAppearanceNameAqua,
+            WindowAppearance::Dark => NSAppearanceNameDarkAqua,
+            WindowAppearance::VibrantLight => std::ptr::from_ref(NSAppearanceNameVibrantLight).cast(),
+            WindowAppearance::VibrantDark => std::ptr::from_ref(NSAppearanceNameVibrantDark).cast(),
+        };
+        msg_send![objc2::class!(NSAppearance), appearanceNamed: name]
+    }
+}
+
 #[link(name = "AppKit", kind = "framework")]
 unsafe extern "C" {
     static NSAppearanceNameAqua: *mut AnyObject;

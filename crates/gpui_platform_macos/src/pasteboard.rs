@@ -102,12 +102,15 @@ impl Pasteboard {
             // Finally, try the various supported image types.
             for format in ImageFormat::iter() {
                 if let Some(item) = self.read_image(format) {
-                    return Some(item);
+                    return Some(match self.read_html() {
+                        Some(html) => item.with_html(html),
+                        None => item,
+                    });
                 }
             }
         }
 
-        None
+        self.read_html().map(|html| ClipboardItem::new_string(String::new()).with_html(html))
     }
 
     fn read_image(&self, format: ImageFormat) -> Option<ClipboardItem> {
@@ -152,7 +155,24 @@ impl Pasteboard {
                 }
             });
 
-        Some(ClipboardEntry::String(ClipboardString { text, metadata }))
+        Some(ClipboardEntry::String(ClipboardString {
+            text,
+            metadata,
+            html: self.read_html(),
+        }))
+    }
+
+    /// The `public.html` flavor, when present, valid UTF-8 and no larger than
+    /// [`gpui::MAX_CLIPBOARD_HTML_BYTES`].
+    fn read_html(&self) -> Option<String> {
+        let html_type = NSString::from_str("public.html");
+        let data = self.inner.dataForType(&html_type)?;
+        if data.len() > gpui::MAX_CLIPBOARD_HTML_BYTES {
+            return None;
+        }
+        String::from_utf8(data.to_vec())
+            .map_err(|error| log::warn!("Invalid HTML clipboard encoding: {error}"))
+            .ok()
     }
 
     fn data_for_type(&self, kind: &NSString) -> Option<Vec<u8>> {
@@ -183,12 +203,20 @@ impl Pasteboard {
                 let mut combined = ClipboardString {
                     text: String::new(),
                     metadata: None,
+                    html: None,
                 };
+                // HTML survives a combined write only when every string
+                // entry carries it, so the flavors stay the same content.
+                let mut combined_html = Some(String::new());
 
                 for entry in item.entries {
                     match entry {
                         ClipboardEntry::String(text) => {
                             combined.text.push_str(&text.text());
+                            match (text.html.as_deref(), combined_html.as_mut()) {
+                                (Some(html), Some(combined_html)) => combined_html.push_str(html),
+                                _ => combined_html = None,
+                            }
                             if combined.metadata.is_none() {
                                 combined.metadata = text.metadata;
                             }
@@ -197,6 +225,7 @@ impl Pasteboard {
                     }
                 }
 
+                combined.html = combined_html;
                 self.write_plaintext(&combined);
             }
         }
@@ -209,6 +238,12 @@ impl Pasteboard {
             let text_bytes = NSData::with_bytes(string.text.as_bytes());
             self.inner
                 .setData_forType(Some(&text_bytes), NSPasteboardTypeString);
+
+            if let Some(html) = string.html.as_deref() {
+                let html_bytes = NSData::with_bytes(html.as_bytes());
+                self.inner
+                    .setData_forType(Some(&html_bytes), &NSString::from_str("public.html"));
+            }
 
             if let Some(metadata) = string.metadata.as_ref() {
                 let hash_bytes = ClipboardString::text_hash(&string.text).to_be_bytes();
@@ -344,6 +379,15 @@ mod tests {
             pasteboard.write(item.clone());
             assert_eq!(pasteboard.read(), Some(item));
         }
+    }
+
+    #[test]
+    fn test_html_flavor_preserves_text_and_metadata() {
+        let pasteboard = Pasteboard::unique();
+        let item = ClipboardItem::new_string_with_json_metadata("Grüße 東京".into(), vec![1, 2])
+            .with_html("<strong>Grüße 東京</strong>");
+        pasteboard.write(item.clone());
+        assert_eq!(pasteboard.read(), Some(item));
     }
 
     #[test]

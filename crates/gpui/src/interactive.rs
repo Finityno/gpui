@@ -549,8 +549,18 @@ pub struct ScrollEvent {
     /// The phase of the scroll gesture.
     pub touch_phase: TouchPhase,
 
+    /// Whether this packet comes from platform scroll inertia after contact ends.
+    pub is_momentum: bool,
     /// The kind of input that produced this scroll.
     pub source: ScrollSource,
+    /// How many mouse wheel notches the scroll is, on `delta`'s axes, before
+    /// the platform scaled each to its lines-per-notch setting (three by
+    /// default on Windows, X11 and Wayland). Fractional on high-resolution
+    /// wheels. X11's XInput scrolling cannot tell a trackpad from a wheel, so
+    /// there a trackpad reports its device's scroll increments as notches.
+    /// `None` where the platform reports no notches: macOS, the web, Windows
+    /// precision touchpads, Wayland's continuous scrolling and touch.
+    pub wheel_notches: Option<Point<f32>>,
 }
 
 /// The former name of [`ScrollEvent`].

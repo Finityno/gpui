@@ -1,7 +1,7 @@
 use anyhow::{Context as _, anyhow};
 use x11rb::connection::RequestConnection;
 
-use crate::linux::X11ClientStatePtr;
+use crate::linux::{X11ClientStatePtr, X11FrameDemand};
 use gpui::{
     AnyWindowHandle, Bounds, Decorations, DevicePixels, ForegroundExecutor, GpuSpecs, Modifiers,
     Pixels, PlatformAtlas, PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow,
@@ -262,6 +262,7 @@ pub(crate) struct Callbacks {
 }
 
 pub(crate) struct X11WindowState {
+    printing: super::super::printing::PrintOwner,
     parent: Option<X11WindowStatePtr>,
     children: FxHashSet<xproto::Window>,
     client: X11ClientStatePtr,
@@ -288,8 +289,12 @@ pub(crate) struct X11WindowState {
     /// Owned by the client's `WindowRef`, which combines the mapped state with
     /// `VisibilityNotify`; this is the last value it reported.
     visibility: WindowVisibility,
+    /// Whether the client last saw `MapNotify` rather than `UnmapNotify`.
+    mapped: bool,
     hovered: bool,
     force_render_after_recovery: bool,
+    /// Set by the client once the window is registered with it.
+    pub(crate) frame_demand: Option<Rc<X11FrameDemand>>,
     fullscreen: bool,
     client_side_decorations_supported: bool,
     decorations: WindowDecorations,
@@ -300,6 +305,16 @@ pub(crate) struct X11WindowState {
 }
 
 impl X11WindowState {
+    /// Renders the next frame even if nothing in the window is dirty, and
+    /// makes sure that frame is requested: an idle window's refresh timer is
+    /// stopped, and a latched forced render alone would never restart it.
+    fn force_render_next_frame(&mut self) {
+        self.force_render_after_recovery = true;
+        if let Some(frame_demand) = self.frame_demand.as_ref() {
+            frame_demand.request();
+        }
+    }
+
     fn is_transparent(&self) -> bool {
         self.background_appearance != WindowBackgroundAppearance::Opaque
     }
@@ -838,6 +853,7 @@ impl X11WindowState {
             let display = Rc::new(X11Display::new(xcb, scale_factor, x_screen_index)?);
 
             Ok(Self {
+                printing: super::super::printing::PrintOwner::default(),
                 parent,
                 children: FxHashSet::default(),
                 client,
@@ -854,8 +870,10 @@ impl X11WindowState {
                 active: false,
                 // The window is not mapped until the client sees `MapNotify`.
                 visibility: WindowVisibility::Hidden,
+                mapped: false,
                 hovered: false,
                 force_render_after_recovery: false,
+                frame_demand: None,
                 fullscreen: false,
                 maximized_vertical: false,
                 maximized_horizontal: false,
@@ -894,6 +912,7 @@ pub(crate) struct X11Window(pub(super) X11WindowStatePtr);
 impl Drop for X11Window {
     fn drop(&mut self) {
         let mut state = self.0.state.borrow_mut();
+        state.printing.close();
 
         if let Some(parent) = state.parent.as_ref() {
             parent.state.borrow_mut().children.remove(&self.0.x_window);
@@ -1061,6 +1080,59 @@ impl X11Window {
 }
 
 impl X11WindowStatePtr {
+    fn raw_window(&self, state: &X11WindowState) -> RawWindow {
+        RawWindow {
+            connection: as_raw_xcb_connection::AsRawXcbConnection::as_raw_xcb_connection(&*self.xcb)
+                as *mut _,
+            screen_id: state.x_screen_index,
+            window_id: self.x_window,
+            visual_id: state.visual_id,
+        }
+    }
+
+    /// An unmapped window holds no swapchain or window-sized targets: no
+    /// frames are drawn while it is hidden, so nothing would release them.
+    /// Unmapping is the conservative signal: window managers unmap a minimized
+    /// (iconic) window, while one that is only obscured or unfocused stays
+    /// mapped and keeps its surface.
+    pub(crate) fn set_mapped(&self, mapped: bool) {
+        let mut state = self.state.borrow_mut();
+        if std::mem::replace(&mut state.mapped, mapped) == mapped || state.renderer.is_none() {
+            return;
+        }
+        if mapped {
+            // The restored surface is empty; render the next frame rather
+            // than rely on something in the window being dirty. A failed
+            // restore needs that frame too: its draw retries the restore.
+            if state.renderer.as_ref().is_some_and(WgpuRenderer::is_unconfigured) {
+                self.restore_surface(&mut state);
+                state.force_render_next_frame();
+            }
+        } else {
+            if let Some(renderer) = state.renderer.as_mut() {
+                renderer.unconfigure_surface();
+            }
+        }
+    }
+
+    /// Returns whether a released surface was restored.
+    fn restore_surface(&self, state: &mut X11WindowState) -> bool {
+        if !state.renderer.as_ref().is_some_and(WgpuRenderer::is_unconfigured) {
+            return false;
+        }
+        let raw_window = self.raw_window(state);
+        let Some(renderer) = state.renderer.as_mut() else { return false; };
+        match renderer.restore_surface(&raw_window) {
+            Ok(()) => true,
+            Err(error) => {
+                log::warn!(
+                    "Failed to restore the window surface, will retry on next frame: {error:#}"
+                );
+                false
+            }
+        }
+    }
+
     pub(crate) fn should_close(&self) -> bool {
         let mut cb = self.callbacks.borrow_mut();
         if let Some(mut should_close) = cb.should_close.take() {
@@ -1192,6 +1264,7 @@ impl X11WindowStatePtr {
 
     pub(crate) fn close(&self) {
         let state = self.state.borrow();
+        state.printing.close();
         let client = state.client.clone();
         let children = state.children.clone();
         drop(state);
@@ -1215,8 +1288,20 @@ impl X11WindowStatePtr {
         if let Some(mut fun) = callback {
             // Expose events can present a frame before the refresh timer runs,
             // so every frame request must rebuild stale atlas references after recovery.
-            request_frame_options.force_render |=
-                std::mem::take(&mut self.state.borrow_mut().force_render_after_recovery);
+            // A lost device still waiting out its recovery backoff has nothing
+            // to draw, so the request stays latched until the attempt is due.
+            let mut state = self.state.borrow_mut();
+            if state.renderer.as_ref().and_then(WgpuRenderer::recovery_delay).is_none() {
+                request_frame_options.force_render |=
+                    std::mem::take(&mut state.force_render_after_recovery);
+            } else if state.force_render_after_recovery
+                && let Some(frame_demand) = state.frame_demand.as_ref()
+            {
+                // Keep the refresh timer ticking through the backoff so the
+                // latched render is delivered once the attempt is due.
+                frame_demand.request();
+            }
+            drop(state);
             fun(request_frame_options);
             self.callbacks.borrow_mut().request_frame = Some(fun);
         }
@@ -1555,6 +1640,18 @@ impl PlatformWindow for X11Window {
         self.0.state.borrow_mut().input_handler.take()
     }
 
+    fn print_pdf(&self, options: gpui::PrintPdfOptions) -> futures::channel::oneshot::Receiver<anyhow::Result<gpui::PrintOutcome>> {
+        let state = self.0.state.borrow();
+        let owner = state.printing.clone();
+        let identifier = ashpd::WindowIdentifier::from_xid(self.0.x_window.into());
+        if let Some(client) = state.client.get_client() {
+            return client.with_common(|common| super::super::printing::print_pdf(options, owner, std::future::ready(Some(identifier)), &common.foreground_executor, &common.foreground_executor.background_executor()));
+        }
+        let (sender, receiver) = futures::channel::oneshot::channel();
+        if sender.send(Err(anyhow::anyhow!("The print display connection has closed"))).is_err() { log::debug!("Print receiver closed before display lookup"); }
+        receiver
+    }
+
     fn prompt(
         &self,
         _level: PromptLevel,
@@ -1735,6 +1832,15 @@ impl PlatformWindow for X11Window {
         self.0.state.borrow().fullscreen
     }
 
+    fn frame_waker(&self) -> Option<Rc<dyn Fn()>> {
+        // The demand holds no reference to the window (only its id and the
+        // event loop handle), so the waker, stored in GPUI's invalidator,
+        // cannot keep the window alive.
+        let frame_demand = self.0.state.borrow().frame_demand.clone()?;
+        frame_demand.mark_waker_installed();
+        Some(Rc::new(move || frame_demand.request()))
+    }
+
     fn on_request_frame(&self, callback: Box<dyn FnMut(RequestFrameOptions)>) {
         self.0.callbacks.borrow_mut().request_frame = Some(callback);
     }
@@ -1789,11 +1895,11 @@ impl PlatformWindow for X11Window {
     fn draw(&self, scene: &Scene) {
         let mut inner = self.0.state.borrow_mut();
         let inner = &mut *inner;
-        let Some(renderer) = &mut inner.renderer else {
+        if inner.renderer.is_none() {
             return;
-        };
+        }
 
-        if renderer.device_lost() {
+        if let Some(renderer) = inner.renderer.as_mut() && renderer.device_lost() {
             let raw_window = RawWindow {
                 connection: as_raw_xcb_connection::AsRawXcbConnection::as_raw_xcb_connection(
                     &*self.0.xcb,
@@ -1803,20 +1909,35 @@ impl PlatformWindow for X11Window {
                 visual_id: inner.visual_id,
             };
             match renderer.recover(&raw_window) {
+                Ok(()) if !inner.mapped => renderer.unconfigure_surface(),
                 Ok(()) => {}
                 Err(err) => {
                     log::warn!("GPU recovery failed, will retry on next frame: {err}");
                 }
             }
 
-            inner.force_render_after_recovery = true;
+            inner.force_render_next_frame();
             return;
         }
 
+        // A restore that failed when the window was mapped is retried here,
+        // so the first frame of a shown window reconfigures before drawing.
+        // The scene drawn next is complete, so a restore here needs no
+        // forced render afterwards.
+        if inner.mapped {
+            self.0.restore_surface(inner);
+            if inner.renderer.as_ref().is_some_and(WgpuRenderer::is_unconfigured) {
+                // Still released: force the next frame so it retries, since an
+                // idle window would otherwise never draw again.
+                inner.force_render_next_frame();
+                return;
+            }
+        }
+        let Some(renderer) = inner.renderer.as_mut() else { return; };
         renderer.draw(scene);
 
         if renderer.needs_redraw() {
-            inner.force_render_after_recovery = true;
+            inner.force_render_next_frame();
         }
     }
 

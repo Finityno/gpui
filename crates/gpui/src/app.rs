@@ -47,6 +47,7 @@ pub use visual_test_context::*;
 
 #[cfg(any(feature = "inspector", debug_assertions))]
 use crate::InspectorElementRegistry;
+use crate::arena::SHRINK_AFTER_DURATION;
 use crate::asset_cache::CachedLoad;
 use crate::subscription::SingleSubscriberSet;
 use crate::{
@@ -1027,6 +1028,19 @@ pub struct App {
     // the tokio runtime. As any task attempting to spawn a blocking tokio task,
     // might panic.
     pub(crate) globals_by_type: TypeIdHashMap<Box<dyn Any>>,
+    pub(crate) dependencies: crate::window::view_retention::dependencies::AppDependencies,
+    /// Views that opted out of being drawn again from the last frame. See
+    /// [`Context::set_view_retainable`].
+    pub(crate) non_retainable_views: FxHashSet<EntityId>,
+    /// Per view, the entities whose reads while it is drawn are not
+    /// dependencies. See [`Context::untrack_reads_of`].
+    pub(crate) untracked_reads: FxHashMap<EntityId, SmallVec<[EntityId; 1]>>,
+    /// Views that opted out of being drawn again moved. See
+    /// [`Context::set_view_movable`].
+    pub(crate) fixed_views: FxHashSet<EntityId>,
+    /// Whether lists draw rows again from the last frame on frames that only
+    /// scrolled them. See [`App::set_list_row_replay`].
+    pub(crate) list_row_replay: bool,
 
     // assets
     pub(crate) loading_assets: FxHashMap<(TypeId, u64), Box<dyn Any>>,
@@ -1099,7 +1113,8 @@ impl App {
         let synced_animation_epoch = background_executor.now();
 
         let text_system = Arc::new(TextSystem::new(platform.text_system()));
-        let entities = EntityMap::new();
+        let mut entities = EntityMap::new();
+        entities.access_log.enabled = crate::window::view_retention::view_retention_from_environment();
         let keyboard_layout = platform.keyboard_layout();
         let keyboard_mapper = platform.keyboard_mapper();
         let power_mode = platform.power_mode();
@@ -1130,6 +1145,12 @@ impl App {
                 asset_source,
                 http_client,
                 globals_by_type: Default::default(),
+                dependencies: Default::default(),
+                non_retainable_views: FxHashSet::default(),
+                untracked_reads: FxHashMap::default(),
+                fixed_views: FxHashSet::default(),
+                list_row_replay:
+                    crate::window::view_retention::list_rows::list_row_replay_from_environment(),
                 entities,
                 new_entity_observers: SubscriberSet::new(),
                 windows: SlotMap::with_key(),
@@ -1520,6 +1541,13 @@ impl App {
         self.reduce_motion
     }
 
+    /// Bytes the element arena has reserved: every chunk it holds, in use or
+    /// not. It grows to the heaviest draw and the idle release gives chunks
+    /// back, so this is what the windows' elements cost between draws.
+    pub fn element_arena_capacity(&self) -> usize {
+        self.element_arena.borrow().capacity()
+    }
+
     /// Sets whether non-essential animations (e.g. loading spinners) should be
     /// rendered in a static state instead of animating.
     pub fn set_reduce_motion(&mut self, reduce_motion: bool) {
@@ -1784,7 +1812,11 @@ impl App {
         })
     }
 
-    pub(crate) fn open_window_sync<V: 'static + Render>(
+    /// Opens the window before returning, like [`Self::open_window`] without the wait.
+    /// Fincode opens its windows with it because its callers need the handle, and the
+    /// window's first drawn frame, in the same turn; `open_window` remains for callers
+    /// that can wait.
+    pub fn open_window_sync<V: 'static + Render>(
         &mut self,
         options: crate::WindowOptions,
         build_root_view: impl FnOnce(&mut Window, &mut App) -> Entity<V>,
@@ -2480,6 +2512,9 @@ impl App {
                 self.event_listeners.remove(&entity_id);
                 self.window_invalidators_by_entity.remove(&entity_id);
                 self.current_window_by_entity.remove(&entity_id);
+                self.non_retainable_views.remove(&entity_id);
+                self.untracked_reads.remove(&entity_id);
+                self.fixed_views.remove(&entity_id);
                 for release_callback in self.release_listeners.remove(&entity_id) {
                     release_callback(entity.as_mut(), self);
                 }
@@ -2796,12 +2831,14 @@ impl App {
 
     /// Check whether a global of the given type has been assigned.
     pub fn has_global<G: Global>(&self) -> bool {
+        crate::window::view_retention::dependencies::note_global_presence_read::<G>(self);
         self.globals_by_type.contains_key(&TypeId::of::<G>())
     }
 
     /// Access the global of the given type. Panics if a global for that type has not been assigned.
     #[track_caller]
     pub fn global<G: Global>(&self) -> &G {
+        crate::window::view_retention::dependencies::note_global_read(self, TypeId::of::<G>());
         self.globals_by_type
             .get(&TypeId::of::<G>())
             .map(|any_state| any_state.downcast_ref::<G>().unwrap())
@@ -2810,6 +2847,8 @@ impl App {
 
     /// Access the global of the given type if a value has been assigned.
     pub fn try_global<G: Global>(&self) -> Option<&G> {
+        crate::window::view_retention::dependencies::note_global_read(self, TypeId::of::<G>());
+        crate::window::view_retention::dependencies::note_global_presence_read::<G>(self);
         self.globals_by_type
             .get(&TypeId::of::<G>())
             .map(|any_state| any_state.downcast_ref::<G>().unwrap())
@@ -2819,6 +2858,8 @@ impl App {
     #[track_caller]
     pub fn global_mut<G: Global>(&mut self) -> &mut G {
         let global_type = TypeId::of::<G>();
+        crate::window::view_retention::culprits::note_global_type(global_type, std::any::type_name::<G>());
+        crate::window::view_retention::dependencies::global_written_and_read(self, global_type);
         self.push_effect(Effect::NotifyGlobalObservers { global_type });
         self.globals_by_type
             .get_mut(&global_type)
@@ -2830,6 +2871,10 @@ impl App {
     /// yet been assigned.
     pub fn default_global<G: Global + Default>(&mut self) -> &mut G {
         let global_type = TypeId::of::<G>();
+        crate::window::view_retention::culprits::note_global_type(global_type, std::any::type_name::<G>());
+        crate::window::view_retention::dependencies::note_global_inserted::<G>(self);
+        crate::window::view_retention::dependencies::global_written_and_read(self, global_type);
+        crate::window::view_retention::dependencies::note_global_presence_read::<G>(self);
         self.push_effect(Effect::NotifyGlobalObservers { global_type });
         self.globals_by_type
             .entry(global_type)
@@ -2841,6 +2886,9 @@ impl App {
     /// Sets the value of the global of the given type.
     pub fn set_global<G: Global>(&mut self, global: G) {
         let global_type = TypeId::of::<G>();
+        crate::window::view_retention::culprits::note_global_type(global_type, std::any::type_name::<G>());
+        crate::window::view_retention::dependencies::note_global_inserted::<G>(self);
+        crate::window::view_retention::dependencies::global_changed(self, global_type);
         self.push_effect(Effect::NotifyGlobalObservers { global_type });
         self.globals_by_type.insert(global_type, Box::new(global));
     }
@@ -2854,6 +2902,9 @@ impl App {
     /// Remove the global of the given type from the app context. Does not notify global observers.
     pub fn remove_global<G: Global>(&mut self) -> G {
         let global_type = TypeId::of::<G>();
+        crate::window::view_retention::culprits::note_global_type(global_type, std::any::type_name::<G>());
+        crate::window::view_retention::dependencies::note_global_removed::<G>(self);
+        crate::window::view_retention::dependencies::global_changed(self, global_type);
         self.push_effect(Effect::NotifyGlobalObservers { global_type });
         *self
             .globals_by_type
@@ -2893,9 +2944,44 @@ impl App {
     /// Restore the global of the given type after it is moved to the stack.
     pub(crate) fn end_global_lease<G: Global>(&mut self, lease: GlobalLease<G>) {
         let global_type = TypeId::of::<G>();
+        crate::window::view_retention::culprits::note_global_type(global_type, std::any::type_name::<G>());
 
+        crate::window::view_retention::dependencies::global_written_and_read(self, global_type);
         self.push_effect(Effect::NotifyGlobalObservers { global_type });
         self.globals_by_type.insert(global_type, lease.global);
+    }
+
+    /// Sets the global of the given type, as [`Self::set_global`] does, only
+    /// if it differs from the one set, returning whether it did. An unchanged
+    /// global notifies no observers and, with view retention on
+    /// ([`Self::set_view_retention`]), builds no view that read it: for
+    /// state written on every render that rarely changes.
+    pub fn set_global_if_changed<G: Global + PartialEq>(&mut self, global: G) -> bool {
+        if self.try_global::<G>() == Some(&global) {
+            return false;
+        }
+        self.set_global(global);
+        true
+    }
+
+    /// Updates the global of the given type, as `update_global` does, marking
+    /// it written only if `update` changed it: an unchanged global notifies
+    /// no observers and, with view retention on, builds no view that read it.
+    pub fn update_global_if_changed<G: Global + Clone + PartialEq, R>(
+        &mut self,
+        update: impl FnOnce(&mut G, &mut Self) -> R,
+    ) -> R {
+        let mut lease = self.lease_global::<G>();
+        let before = (*lease).clone();
+        let result = update(&mut lease, self);
+        if *lease == before {
+            let global_type = TypeId::of::<G>();
+            self.globals_by_type.insert(global_type, lease.global);
+            crate::window::view_retention::dependencies::note_global_read(self, global_type);
+        } else {
+            self.end_global_lease(lease);
+        }
+        result
     }
 
     pub(crate) fn new_entity_observer(
@@ -3017,6 +3103,7 @@ impl App {
         &mut self,
         listener: impl Fn(&A, &mut Self) + 'static,
     ) -> &mut Self {
+        let new_action = !self.global_action_listeners.contains_key(&TypeId::of::<A>());
         self.global_action_listeners
             .entry(TypeId::of::<A>())
             .or_default()
@@ -3026,6 +3113,14 @@ impl App {
                     listener(action, cx)
                 }
             }));
+        // The available actions include every action with a global handler,
+        // so views that listed them are built again.
+        if new_action && self.view_retention() {
+            crate::window::view_retention::dependencies::ambient_changed::<
+                crate::window::view_retention::dependencies::ambient::Actions,
+            >(self);
+            self.request_frame_in_every_window();
+        }
         self
     }
 
@@ -3444,6 +3539,7 @@ impl App {
 
     /// Tell GPUI that an entity has changed and observers of it should be notified.
     pub fn notify(&mut self, entity_id: EntityId) {
+        crate::window::view_retention::dependencies::note_notify(&mut self.entities, entity_id);
         let window_invalidators = mem::take(
             self.window_invalidators_by_entity
                 .entry(entity_id)
@@ -3492,7 +3588,8 @@ impl App {
 
     /// Removes an image from the sprite atlas on all windows.
     ///
-    /// If the current window is being updated, it will be removed from `App.windows`, you can use `current_window` to specify the current window.
+    /// A window that is being updated is removed from `App.windows`; the
+    /// texture is removed from its atlas when its update ends.
     /// This is a no-op if the image is not in the sprite atlas.
     pub fn drop_image(&mut self, image: Arc<RenderImage>, current_window: Option<&mut Window>) {
         for window in self.windows.values_mut().flatten() {
@@ -3562,6 +3659,26 @@ impl App {
             }
             fn trail(window_id: WindowId, window: Box<Window>, cx: &mut App) -> Option<()> {
                 if window.removed {
+                    // The window's own idle reclaim is dropped with it, so a
+                    // heavy last frame would keep its arena chunks until some
+                    // other window happened to draw.
+                    if window.idle_capacity_reclaim.is_some() {
+                        cx.spawn(async move |cx| {
+                            cx.background_executor().timer(SHRINK_AFTER_DURATION).await;
+                            // Nothing is left to release once the app is
+                            // gone, which it can be when the timer ends: it
+                            // quit, or a benchmark tore it down and cancelled
+                            // its timers.
+                            let Some(app) = cx.app.upgrade() else {
+                                return;
+                            };
+                            app.borrow_mut().update(|cx| {
+                                let now = cx.background_executor().now();
+                                cx.element_arena.borrow_mut().release_idle_chunks(now);
+                            });
+                        })
+                        .detach();
+                    }
                     cx.end_platform_drag(window_id);
                     cx.window_handles.remove(&window_id);
                     cx.windows.remove(window_id);

@@ -1,8 +1,10 @@
 //! Frame pacing for macOS windows.
 //!
-//! On macOS 14 and later a window is paced by its view's `CADisplayLink`
-//! ([`gpui_platform_apple::display_link::DisplayLink`]). Earlier systems use the shared
-//! `CVDisplayLink` registry described below ([`WindowFrameSource`]).
+//! On macOS 14 and later a visible window is paced by its view's
+//! `CADisplayLink` ([`gpui_platform_apple::display_link::DisplayLinkFrames`], shared
+//! with GPUI's frame waker). Earlier systems, and windows that keep rendering
+//! while hidden, use the shared `CVDisplayLink` registry described below
+//! ([`WindowFrameSource`]).
 //!
 //! CVDisplayLink has no safe teardown: `CVDisplayLinkStop` merely flags the
 //! link's io thread to exit "soon" and returns immediately, and there is no
@@ -66,7 +68,10 @@ use gpui_util::ResultExt;
 use std::{
     collections::{BTreeMap, btree_map},
     ffi::c_void,
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
     time::Duration,
 };
 
@@ -96,6 +101,8 @@ struct DisplayLinkSubscriber {
     id: SubscriberId,
     frame_requests: DispatchRetained<DispatchSource>,
     signal: Arc<PlatformFrameSignal>,
+    frame_demand: Arc<AtomicBool>,
+    frame_deadline: Arc<AtomicU64>,
 }
 
 // SAFETY: Both fields wrapping raw pointers are refcounted handles to
@@ -127,7 +134,7 @@ fn debug_assert_main_thread() {
 unsafe extern "C" fn display_link_output_callback(
     _display_link_out: *mut sys::CVDisplayLink,
     current_time: *const sys::CVTimeStamp,
-    _output_time: *const sys::CVTimeStamp,
+    output_time: *const sys::CVTimeStamp,
     _flags_in: i64,
     _flags_out: *mut i64,
     display_id: *mut c_void,
@@ -146,16 +153,24 @@ unsafe extern "C" fn display_link_output_callback(
             received_at,
         )
     });
+    // SAFETY: CoreVideo owns this timestamp for the lifetime of the callback.
+    let output_time = unsafe { output_time.as_ref() };
+    let frame_deadline =
+        frame_deadline_host_time(output_time, objc2_core_video::CVGetHostClockFrequency())
+            .unwrap_or(0);
     let display_id = display_id as usize as CGDirectDisplayID;
     let registry = lock_registry();
     if let Some(entry) = registry.displays.get(&display_id) {
         for subscriber in &entry.subscribers {
-            if let Some(signal_at) = signal_at {
-                subscriber
-                    .signal
-                    .record(signal_at, FrameRequestSource::NativeCallback);
+            if subscriber.frame_demand.swap(false, Ordering::AcqRel) {
+                if let Some(signal_at) = signal_at {
+                    subscriber
+                        .signal
+                        .record(signal_at, FrameRequestSource::NativeCallback);
+                }
+                subscriber.frame_deadline.store(frame_deadline, Ordering::Release);
+                subscriber.frame_requests.merge_data(1);
             }
-            subscriber.frame_requests.merge_data(1);
         }
     }
     0
@@ -187,9 +202,44 @@ fn frame_request_instant(
         .unwrap_or(received_at)
 }
 
+/// The host time by which a frame requested on this callback has to be
+/// drawn. CoreVideo's output time is the refresh that shows a frame drawn
+/// now; the compositor puts it on screen during the refresh before, so the
+/// frame is due when that one starts, as Core Animation expects of an app's
+/// frames. `None` when CoreVideo gave no usable timing.
+fn frame_deadline_host_time(
+    output_time: Option<&sys::CVTimeStamp>,
+    host_clock_frequency: f64,
+) -> Option<u64> {
+    const PERIOD_VALID: u64 =
+        sys::kCVTimeStampHostTimeValid | sys::kCVTimeStampVideoRefreshPeriodValid;
+    let timestamp = output_time.filter(|timestamp| {
+        timestamp.version == 0
+            && timestamp.flags & PERIOD_VALID == PERIOD_VALID
+            && timestamp.video_time_scale > 0
+            && timestamp.video_refresh_period > 0
+    })?;
+    if !host_clock_frequency.is_finite() || host_clock_frequency <= 0.0 {
+        return None;
+    }
+    let period_seconds =
+        timestamp.video_refresh_period as f64 / timestamp.video_time_scale as f64;
+    // No display refreshes faster than 1000 Hz or slower than once a second;
+    // a period outside that is a timestamp to ignore, not a deadline.
+    if !(0.001..=1.0).contains(&period_seconds) {
+        return None;
+    }
+    timestamp
+        .host_time
+        .checked_sub((period_seconds * host_clock_frequency).round() as u64)
+        .filter(|deadline| *deadline != 0)
+}
+
 fn subscribe(
     display_id: CGDirectDisplayID,
     frame_requests: DispatchRetained<DispatchSource>,
+    frame_demand: Arc<AtomicBool>,
+    frame_deadline: Arc<AtomicU64>,
     signal: Arc<PlatformFrameSignal>,
 ) -> Result<SubscriberId> {
     debug_assert_main_thread();
@@ -233,6 +283,8 @@ fn subscribe(
             id: subscriber_id,
             frame_requests,
             signal,
+            frame_demand,
+            frame_deadline,
         });
         let link_to_start = if entry.running {
             None
@@ -295,14 +347,27 @@ fn unsubscribe(display_id: CGDirectDisplayID, subscriber_id: SubscriberId) {
 /// A per-window source of frame requests, paced by the display the window is
 /// on. The wrapped dispatch source coalesces vsync ticks from the display's
 /// io thread and invokes `callback(data)` on the main queue.
+///
+/// Requests are demand-driven: a refresh only reaches the window when its
+/// `frame_demand` flag was set since the last delivered request. The link itself keeps running
+/// while the window is subscribed; starting and stopping it per idle period
+/// would reintroduce the teardown races described above.
 pub(crate) struct WindowFrameSource {
     frame_requests: DispatchRetained<DispatchSource>,
+    frame_demand: Arc<AtomicBool>,
+    frame_deadline: Arc<AtomicU64>,
     registration: Option<(CGDirectDisplayID, SubscriberId)>,
     signal: Arc<PlatformFrameSignal>,
 }
 
 impl WindowFrameSource {
-    pub(crate) fn new(data: *mut c_void, callback: extern "C" fn(*mut c_void)) -> Self {
+    /// `frame_demand` is shared with whoever asks for frames; setting it
+    /// (from any thread) asks for a request on the display's next refresh.
+    pub(crate) fn new(
+        data: *mut c_void,
+        callback: extern "C" fn(*mut c_void),
+        frame_demand: Arc<AtomicBool>,
+    ) -> Self {
         let frame_requests = unsafe {
             let frame_requests = DispatchSource::new(
                 &raw const _dispatch_source_type_data_add as *mut _,
@@ -319,6 +384,8 @@ impl WindowFrameSource {
         };
         Self {
             frame_requests,
+            frame_demand,
+            frame_deadline: Arc::new(AtomicU64::new(0)),
             registration: None,
             signal: Arc::new(PlatformFrameSignal::new()),
         }
@@ -326,8 +393,17 @@ impl WindowFrameSource {
 
     pub(crate) fn start(&mut self, display_id: CGDirectDisplayID) -> Result<()> {
         self.stop();
-        let subscriber_id =
-            subscribe(display_id, self.frame_requests.clone(), self.signal.clone())?;
+        // A (re)subscription follows an occlusion, screen, resize or
+        // activation change; deliver a frame on the first refresh so the
+        // window catches up even if nothing was pending.
+        self.frame_demand.store(true, Ordering::Release);
+        let subscriber_id = subscribe(
+            display_id,
+            self.frame_requests.clone(),
+            self.frame_demand.clone(),
+            self.frame_deadline.clone(),
+            self.signal.clone(),
+        )?;
         self.registration = Some((display_id, subscriber_id));
         Ok(())
     }
@@ -344,12 +420,70 @@ impl WindowFrameSource {
         self.signal.take()
     }
 
+    /// The host time by which the frame this source last requested has to
+    /// be drawn, once: `None` when the display gave no timing, or the
+    /// request was already taken.
+    pub(crate) fn take_frame_deadline(&self) -> Option<u64> {
+        Some(self.frame_deadline.swap(0, Ordering::AcqRel)).filter(|deadline| *deadline != 0)
+    }
+
     pub(crate) fn stop(&mut self) {
         if let Some((display_id, subscriber_id)) = self.registration.take() {
             unsubscribe(display_id, subscriber_id);
         }
         self.signal.take();
+        self.frame_deadline.store(0, Ordering::Release);
     }
+
+    /// Whether this source is subscribed to a display's link, and so
+    /// delivers a frame request on that display's next refresh.
+    pub(crate) fn is_running(&self) -> bool {
+        self.registration.is_some()
+    }
+}
+
+/// The share of the time to a `CADisplayLink` tick's target that an
+/// interactive frame reports as its deadline; see
+/// [`display_link_frame_deadline`].
+const DISPLAY_LINK_FRAME_DEADLINE_SHARE: f64 = 0.3;
+
+/// The deadline an interactive frame drawn for a view `CADisplayLink` tick
+/// reports to the frame work interval, as host times: the slack a
+/// `CVDisplayLink` frame has, not the link's.
+///
+/// CoreVideo calls back about 3.3 ms before a refresh at 120 Hz, and a frame
+/// it paces is due at that refresh, so the main thread starts it about
+/// 2.5 ms (0.3 of the period) before its deadline. A view link's tick comes
+/// at a refresh and targets the next one, a whole period later. Reporting
+/// that target let the performance controller run scroll frames on the
+/// slower cores, with 21% more CPU time and a 74% longer 90th percentile
+/// draw for the same instructions (measured on macOS 27, 2026-11, with a
+/// `CAMetalDisplayLink`, whose updates have the same timing).
+pub(crate) fn display_link_frame_deadline(now: u64, target: u64) -> u64 {
+    match target.checked_sub(now) {
+        Some(slack) if slack > 0 => {
+            now + (slack as f64 * DISPLAY_LINK_FRAME_DEADLINE_SHARE)
+                .round()
+                .max(1.0) as u64
+        }
+        _ => target,
+    }
+}
+
+/// The host time (in `mach_absolute_time` ticks, at `host_clock_frequency`
+/// ticks per second) of a Core Animation media time, which counts seconds on
+/// the same clock. `None` for a time that does not convert to a usable
+/// deadline.
+pub(crate) fn media_time_to_host_time(media_time: f64, host_clock_frequency: f64) -> Option<u64> {
+    if !media_time.is_finite()
+        || media_time <= 0.0
+        || !host_clock_frequency.is_finite()
+        || host_clock_frequency <= 0.0
+    {
+        return None;
+    }
+    let host_time = (media_time * host_clock_frequency).round();
+    (host_time >= 1.0 && host_time < u64::MAX as f64).then_some(host_time as u64)
 }
 
 impl Drop for WindowFrameSource {
@@ -417,7 +551,7 @@ mod sys {
     const kCVTimeStampVideoTimeValid: CVTimeStampFlags = 1 << 0;
     pub(super) const kCVTimeStampHostTimeValid: CVTimeStampFlags = 1 << 1;
     const kCVTimeStampSMPTETimeValid: CVTimeStampFlags = 1 << 2;
-    const kCVTimeStampVideoRefreshPeriodValid: CVTimeStampFlags = 1 << 3;
+    pub(super) const kCVTimeStampVideoRefreshPeriodValid: CVTimeStampFlags = 1 << 3;
     const kCVTimeStampRateScalarValid: CVTimeStampFlags = 1 << 4;
     const kCVTimeStampTopField: CVTimeStampFlags = 1 << 16;
     const kCVTimeStampBottomField: CVTimeStampFlags = 1 << 17;
@@ -557,6 +691,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn display_link_frame_deadline_reports_a_cv_display_link_frames_slack() {
+        // 120 Hz at 24 MHz: a period is 200_000 ticks.
+        assert_eq!(display_link_frame_deadline(1_000_000, 1_200_000), 1_060_000);
+        assert_eq!(
+            display_link_frame_deadline(1_000_000, 1_000_001),
+            1_000_001,
+            "a deadline never lands on the frame's own start"
+        );
+        assert_eq!(
+            display_link_frame_deadline(1_000_000, 1_000_000),
+            1_000_000,
+            "a target already reached is reported as it is"
+        );
+        assert_eq!(display_link_frame_deadline(1_000_000, 900_000), 900_000);
+    }
+
+    #[test]
+    fn media_time_converts_to_host_ticks() {
+        assert_eq!(media_time_to_host_time(2.0, 24e6), Some(48_000_000));
+        assert_eq!(media_time_to_host_time(0.5, 1e9), Some(500_000_000));
+        for (media_time, frequency) in [
+            (0.0, 24e6),
+            (-1.0, 24e6),
+            (f64::NAN, 24e6),
+            (f64::INFINITY, 24e6),
+            (1.0, 0.0),
+            (1.0, f64::NAN),
+            (f64::MAX, 24e6),
+        ] {
+            assert_eq!(media_time_to_host_time(media_time, frequency), None);
+        }
+    }
+
+    #[test]
     fn host_timestamp_preserves_request_age_at_different_clock_rates() {
         let received_at = Instant::now();
         for (host_time, current_host_time, frequency, age) in [
@@ -594,6 +762,61 @@ mod tests {
                 frame_request_instant(Some(&valid), 2_000, frequency, received_at),
                 received_at,
             );
+        }
+    }
+
+    #[test]
+    fn frame_deadline_is_the_refresh_before_the_output_time() {
+        // CoreVideo's own numbers on a 120 Hz panel: a 24 MHz host clock and
+        // a refresh period of 200000 in a 24000000 time scale.
+        let output = refresh_timestamp(1_000_000, 200_000, 24_000_000);
+        assert_eq!(frame_deadline_host_time(Some(&output), 24e6), Some(800_000));
+        let at_60_hz = refresh_timestamp(1_000_000, 1, 60);
+        assert_eq!(frame_deadline_host_time(Some(&at_60_hz), 24e6), Some(600_000));
+    }
+
+    #[test]
+    fn frame_deadline_needs_a_valid_refresh_period() {
+        let valid = refresh_timestamp(1_000_000, 200_000, 24_000_000);
+        let mut no_period = valid;
+        no_period.flags = sys::kCVTimeStampHostTimeValid;
+        let mut no_host_time = valid;
+        no_host_time.flags = sys::kCVTimeStampVideoRefreshPeriodValid;
+        let mut unknown_version = valid;
+        unknown_version.version = 1;
+        let mut zero_scale = valid;
+        zero_scale.video_time_scale = 0;
+        let mut too_long = valid;
+        too_long.video_refresh_period = 48_000_000;
+        let mut too_short = valid;
+        too_short.video_refresh_period = 1;
+        for timestamp in [
+            None,
+            Some(&no_period),
+            Some(&no_host_time),
+            Some(&unknown_version),
+            Some(&zero_scale),
+            Some(&too_long),
+            Some(&too_short),
+        ] {
+            assert_eq!(frame_deadline_host_time(timestamp, 24e6), None);
+        }
+        for frequency in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert_eq!(frame_deadline_host_time(Some(&valid), frequency), None);
+        }
+        for host_time in [0, 200_000] {
+            let before_any_refresh = refresh_timestamp(host_time, 200_000, 24_000_000);
+            assert_eq!(frame_deadline_host_time(Some(&before_any_refresh), 24e6), None);
+        }
+    }
+
+    fn refresh_timestamp(host_time: u64, period: i64, scale: i32) -> sys::CVTimeStamp {
+        sys::CVTimeStamp {
+            host_time,
+            video_refresh_period: period,
+            video_time_scale: scale,
+            flags: sys::kCVTimeStampHostTimeValid | sys::kCVTimeStampVideoRefreshPeriodValid,
+            ..Default::default()
         }
     }
 

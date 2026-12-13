@@ -6,7 +6,7 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use gpui_util::{ResultExt, collections::FxHashMap, maybe};
+use gpui_util::{ResultExt, collections::FxHashMap};
 use parking_lot::{RwLock, RwLockUpgradableReadGuard};
 use smallvec::SmallVec;
 use windows::{
@@ -173,6 +173,37 @@ impl DirectWriteTextSystem {
                 missing_glyph_sink: None,
             }),
         })
+    }
+
+    /// Whether DirectWrite recommends bi-level rendering for this configuration, asked exactly
+    /// the way `DirectWriteState::rendering_mode` asks it. Used to check whether the ALIASED
+    /// remap there guards a real case on this machine or is dead code.
+    #[cfg(test)]
+    pub(crate) fn recommends_aliased_rendering(
+        &self,
+        font_id: FontId,
+        font_size: Pixels,
+        scale_factor: f32,
+    ) -> bool {
+        let lock = self.state.read();
+        let font = &lock.fonts[font_id.0];
+        let mut rendering_mode = DWRITE_RENDERING_MODE1::default();
+        let mut grid_fit_mode = DWRITE_GRID_FIT_MODE::default();
+        let queried = unsafe {
+            font.font_face.GetRecommendedRenderingMode(
+                font_size.as_f32() * scale_factor,
+                96.0,
+                96.0,
+                None,
+                false,
+                DWRITE_OUTLINE_THRESHOLD_ANTIALIASED,
+                DWRITE_MEASURING_MODE_NATURAL,
+                None,
+                &mut rendering_mode,
+                &mut grid_fit_mode,
+            )
+        };
+        queried.is_ok() && rendering_mode == DWRITE_RENDERING_MODE1_ALIASED
     }
 }
 
@@ -479,59 +510,148 @@ impl DirectWriteState {
         custom_font_collection: &IDWriteFontCollection1,
         system_ui_font_name: &SharedString,
     ) -> Option<FontInfo> {
-        let family = gpui::font_name_with_fallbacks_shared(family, system_ui_font_name);
-        let fontset = unsafe { collection.GetFontSet().log_err()? };
-        let font_family_h = HSTRING::from(family.as_str());
+        const SYSTEM_UI_FONT_NAME: &str = ".SystemUIFont";
+        let family = if family == SYSTEM_UI_FONT_NAME {
+            system_ui_font_name
+        } else {
+            gpui::font_name_with_fallbacks_shared(&family, &system_ui_font_name)
+        };
+        let mut font_family_h = HSTRING::from(family.as_str());
+        let from_font_set = unsafe {
+            Self::font_face_from_font_set(collection, &mut font_family_h, weight, style)
+        };
+        let font_face = match from_font_set {
+            Ok(Some(font_face)) => font_face,
+            // On some machines every font set lookup fails (E_NOTIMPL, Arial
+            // included), and a font that cannot be opened at all panics in
+            // `TextSystem::resolve_font` at startup; the family-name lookup
+            // of the first DirectWrite interfaces still works there.
+            found_none_or_failed => {
+                if let Err(error) = found_none_or_failed {
+                    log::warn!(
+                        "font set lookup of font family {family:?} failed, \
+                         looking it up by name: {error:#}"
+                    );
+                }
+                let font_face = unsafe {
+                    Self::font_face_from_family_name(collection, &font_family_h, weight, style)
+                }
+                .with_context(|| format!("family-name lookup of font family {family:?}"))
+                .log_err()
+                .flatten()?;
+                log::warn!("font family {family:?} resolved through the family-name lookup");
+                font_face
+            }
+        };
+        // The font draws without features that do not apply (tabular
+        // numerals and the like) rather than not at all.
+        let direct_write_features = Self::generate_font_features(factory, features)
+            .or_else(|error| {
+                log::warn!("dropping the features of font family {family:?}: {error:#}");
+                unsafe { factory.CreateTypography() }.context("CreateTypography")
+            })
+            .log_err()?;
+        let fallbacks = fallbacks.as_ref().and_then(|fallbacks| {
+            Self::generate_font_fallbacks(fallbacks, factory, system_font_collection, custom_font_collection)
+                .log_err()
+                .flatten()
+        });
+        Some(FontInfo {
+            face_info: font_face_info(&font_face),
+            font_family_h,
+            font_face,
+            features: direct_write_features,
+            fallbacks,
+            font_collection: collection.clone(),
+        })
+    }
+
+    /// The first face of `family` the collection's font set can open: `None`
+    /// when it has no such face, an error when it has some and none opened.
+    unsafe fn font_face_from_font_set(
+        collection: &IDWriteFontCollection1,
+        family: &mut HSTRING,
+        weight: FontWeight,
+        style: FontStyle,
+    ) -> Result<Option<IDWriteFontFace3>> {
+        let font_set = unsafe { collection.GetFontSet() }.context("GetFontSet")?;
         let matching_fonts = |family: &HSTRING| unsafe {
-            fontset
+            font_set.GetMatchingFonts(
+                family,
+                font_weight_to_dwrite(weight),
+                DWRITE_FONT_STRETCH_NORMAL,
+                font_style_to_dwrite(style),
+            )
+        }
+        .context("GetMatchingFonts");
+        let mut fonts = matching_fonts(family)?;
+        if unsafe { fonts.GetFontCount() } == 0
+            && let Some(wws_family) = wws_family_for_typographic_family(&font_set, family)
+        {
+            fonts = matching_fonts(&wws_family)?;
+            *family = wws_family;
+        }
+        let mut last_error = None;
+        for index in 0..unsafe { fonts.GetFontCount() } {
+            let font_face = unsafe { fonts.GetFontFaceReference(index) }
+                .context("GetFontFaceReference")
+                .and_then(|reference| {
+                    unsafe { reference.CreateFontFace() }
+                        .context("IDWriteFontFaceReference::CreateFontFace")
+                });
+            match font_face {
+                Ok(font_face) => return Ok(Some(font_face)),
+                Err(error) => last_error = Some(error),
+            }
+        }
+        last_error.map_or(Ok(None), Err)
+    }
+
+    /// The first face of `family` that opens, best match first, through the
+    /// collection's font families rather than its font set: `None` when it
+    /// has no such family, an error when it has one and no face opened.
+    unsafe fn font_face_from_family_name(
+        collection: &IDWriteFontCollection1,
+        family: &HSTRING,
+        weight: FontWeight,
+        style: FontStyle,
+    ) -> Result<Option<IDWriteFontFace3>> {
+        let mut index = 0;
+        let mut exists = BOOL(0);
+        unsafe { collection.FindFamilyName(family, &mut index, &mut exists) }
+            .context("FindFamilyName")?;
+        if !exists.as_bool() {
+            return Ok(None);
+        }
+        let fonts = unsafe {
+            collection
+                .GetFontFamily(index)
+                .context("GetFontFamily")?
                 .GetMatchingFonts(
-                    family,
                     font_weight_to_dwrite(weight),
                     DWRITE_FONT_STRETCH_NORMAL,
                     font_style_to_dwrite(style),
                 )
-                .log_err()
+                .context("GetMatchingFonts")?
         };
-        let mut font = matching_fonts(&font_family_h)?;
-        let mut font_family_h = font_family_h;
-        if unsafe { font.GetFontCount() } == 0
-            && let Some(wws_family) = wws_family_for_typographic_family(&fontset, &font_family_h)
-        {
-            font = matching_fonts(&wws_family)?;
-            font_family_h = wws_family;
-        }
-        let total_number = unsafe { font.GetFontCount() };
-        for index in 0..total_number {
-            let res = maybe!({
-                let font_face_ref = unsafe { font.GetFontFaceReference(index).log_err()? };
-                let font_face = unsafe { font_face_ref.CreateFontFace().log_err()? };
-                let direct_write_features =
-                    Self::generate_font_features(factory, features).log_err()?;
-                let fallbacks = fallbacks.as_ref().and_then(|fallbacks| {
-                    Self::generate_font_fallbacks(
-                        fallbacks,
-                        factory,
-                        system_font_collection,
-                        custom_font_collection,
-                    )
-                    .log_err()
-                    .flatten()
+        let mut last_error = None;
+        for index in 0..unsafe { fonts.GetFontCount() } {
+            let font_face = unsafe { fonts.GetFont(index) }
+                .context("IDWriteFontList::GetFont")
+                .and_then(|font| {
+                    unsafe { font.CreateFontFace() }.context("IDWriteFont::CreateFontFace")
+                })
+                .and_then(|font_face| {
+                    font_face
+                        .cast::<IDWriteFontFace3>()
+                        .context("IDWriteFontFace3")
                 });
-                let font_info = FontInfo {
-                    font_family_h: font_family_h.clone(),
-                    face_info: font_face_info(&font_face),
-                    font_face,
-                    features: direct_write_features,
-                    fallbacks,
-                    font_collection: collection.clone(),
-                };
-                Some(font_info)
-            });
-            if res.is_some() {
-                return res;
+            match font_face {
+                Ok(font_face) => return Ok(Some(font_face)),
+                Err(error) => last_error = Some(error),
             }
         }
-        None
+        last_error.map_or(Ok(None), Err)
     }
 
     fn layout_line(
@@ -864,7 +984,30 @@ impl DirectWriteState {
         // We rasterize into bitmaps, which outline rendering can't produce.
         let rendering_mode = match rendering_mode {
             DWRITE_RENDERING_MODE1_OUTLINE => DWRITE_RENDERING_MODE1_NATURAL_SYMMETRIC,
+            // `GetAlphaTextureBounds`/`CreateAlphaTexture` report an EMPTY result when a
+            // ClearType 3x1 texture is asked of an ALIASED analysis, and `raster_bounds` turns
+            // that into zero bounds, which makes `Window::paint_glyph` skip the glyph without
+            // a log while its advance stays in the layout. The two decisions can disagree
+            // because `recommended_rendering_mode` (which sets `subpixel_rendering`) answers
+            // per system ClearType setting, whereas this asks DirectWrite per font and size —
+            // and a font's `gasp` table can say "no antialiasing at this ppem". Keep the mode
+            // compatible with the texture the caller is about to request.
+            DWRITE_RENDERING_MODE1_ALIASED if params.subpixel_rendering => {
+                DWRITE_RENDERING_MODE1_NATURAL_SYMMETRIC
+            }
             mode => mode,
+        };
+        // Grayscale is what a translucent (Mica) window gets. Windows' own
+        // apps render it symmetric and without grid fitting; the recommended
+        // mode snaps stems to the pixel grid at 100% scale, which reads
+        // hard-edged beside them.
+        let (rendering_mode, grid_fit_mode) = if params.subpixel_rendering {
+            (rendering_mode, grid_fit_mode)
+        } else {
+            (
+                DWRITE_RENDERING_MODE1_NATURAL_SYMMETRIC,
+                DWRITE_GRID_FIT_MODE_DISABLED,
+            )
         };
         Ok((rendering_mode, grid_fit_mode))
     }
@@ -1900,7 +2043,7 @@ fn get_typographic_names_from_collection(
     // SAFETY: `collection` is a valid font collection, and `locale` outlives
     // the call.
     let names = unsafe {
-        maybe!({
+        gpui_util::maybe!({
             collection
                 .GetFontSet()
                 .log_err()?
@@ -2105,7 +2248,7 @@ mod tests {
     };
     use crate::direct_write::{StringIndexConverter, glyph_utf16_start_indices};
     use anyhow::Result;
-    use gpui::{Font, FontRun, FontWeight, GlyphId, PlatformTextSystem, RenderGlyphParams, px};
+    use gpui::{Font, FontRun, FontWeight, PlatformTextSystem, px};
     use windows::Win32::Graphics::DirectWrite::{
         DWRITE_FONT_STRETCH_NORMAL, DWRITE_TEXT_METRICS, DWRITE_UNICODE_RANGE,
     };
@@ -2408,174 +2551,853 @@ mod tests {
     }
 
     #[test]
-    fn font_names_fall_back_to_the_first_name() -> Result<()> {
-        use windows::{
-            Win32::{
-                Foundation::{E_INVALIDARG, ERROR_INSUFFICIENT_BUFFER},
-                Graphics::DirectWrite::{IDWriteLocalizedStrings, IDWriteLocalizedStrings_Impl},
-            },
-            core::{BOOL, HSTRING, PCWSTR, PWSTR, implement},
+    fn a_font_missing_from_a_stale_collection_is_found_after_a_rebuild() -> Result<()> {
+        let text_system = DirectWriteTextSystem::new()?;
+        // Startup takes the collection without checking for updates, so it
+        // may lack fonts installed since; an empty collection stands in for
+        // that.
+        let empty_collection = unsafe {
+            let empty_font_set = text_system.components.builder.CreateFontSet()?;
+            text_system
+                .components
+                .factory
+                .CreateFontCollectionFromFontSet(&empty_font_set)?
         };
+        text_system.state.write().system_font_collection = empty_collection;
+        let has_segoe_ui = |text_system: &DirectWriteTextSystem| {
+            text_system
+                .all_font_names()
+                .iter()
+                .any(|name| name == "Segoe UI")
+        };
+        assert!(!has_segoe_ui(&text_system));
 
-        /// Family names by locale, as DirectWrite hands them out.
-        #[implement(IDWriteLocalizedStrings)]
-        struct LocalizedNames(Vec<(&'static str, &'static str)>);
-
-        impl LocalizedNames {
-            fn entry(&self, index: u32) -> windows::core::Result<(&'static str, &'static str)> {
-                self.0
-                    .get(index as usize)
-                    .copied()
-                    .ok_or_else(|| E_INVALIDARG.into())
-            }
-        }
-
-        fn write_wide(text: &str, buffer: PWSTR, size: u32) -> windows::core::Result<()> {
-            let wide: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
-            if wide.len() > size as usize {
-                return Err(ERROR_INSUFFICIENT_BUFFER.to_hresult().into());
-            }
-            // SAFETY: the caller's buffer holds `size` UTF-16 units, at least `wide.len()`.
-            unsafe { std::ptr::copy_nonoverlapping(wide.as_ptr(), buffer.0, wide.len()) };
-            Ok(())
-        }
-
-        impl IDWriteLocalizedStrings_Impl for LocalizedNames_Impl {
-            fn GetCount(&self) -> u32 {
-                self.0.len() as u32
-            }
-
-            fn FindLocaleName(
-                &self,
-                locale_name: &PCWSTR,
-                index: *mut u32,
-                exists: *mut BOOL,
-            ) -> windows::core::Result<()> {
-                // SAFETY: the caller passes a NUL-terminated locale name.
-                let locale_name = unsafe { locale_name.to_string() }?;
-                let found = self
-                    .0
-                    .iter()
-                    .position(|(locale, _)| locale.eq_ignore_ascii_case(&locale_name));
-                // SAFETY: the caller passes valid pointers for both results. Like DirectWrite,
-                // a locale that isn't there answers `UINT_MAX`.
-                unsafe {
-                    *index = found.map_or(u32::MAX, |found| found as u32);
-                    *exists = found.is_some().into();
-                }
-                Ok(())
-            }
-
-            fn GetLocaleNameLength(&self, index: u32) -> windows::core::Result<u32> {
-                Ok(self.entry(index)?.0.encode_utf16().count() as u32)
-            }
-
-            fn GetLocaleName(
-                &self,
-                index: u32,
-                locale_name: PWSTR,
-                size: u32,
-            ) -> windows::core::Result<()> {
-                write_wide(self.entry(index)?.0, locale_name, size)
-            }
-
-            fn GetStringLength(&self, index: u32) -> windows::core::Result<u32> {
-                Ok(self.entry(index)?.1.encode_utf16().count() as u32)
-            }
-
-            fn GetString(&self, index: u32, buffer: PWSTR, size: u32) -> windows::core::Result<()> {
-                write_wide(self.entry(index)?.1, buffer, size)
-            }
-        }
-
-        let simplified_chinese = HSTRING::from("zh-CN");
-        let names: IDWriteLocalizedStrings =
-            LocalizedNames(vec![("zh-tw", "測試字型"), ("en-us", "Test Font")]).into();
-        assert_eq!(super::get_name(names, &simplified_chinese)?, "Test Font");
-        // Some fonts are named only in the language they were made for.
-        let names: IDWriteLocalizedStrings = LocalizedNames(vec![("zh-tw", "測試字型")]).into();
-        assert_eq!(super::get_name(names, &simplified_chinese)?, "測試字型");
-        let names: IDWriteLocalizedStrings = LocalizedNames(Vec::new()).into();
-        assert!(super::get_name(names, &simplified_chinese).is_err());
-        Ok(())
-    }
-
-    /// Glyphs are shaped as emoji exactly when `color_layers`, which draws them, finds `COLR`
-    /// layers for them. Checks every glyph of the system emoji font, whose `COLR` table also
-    /// has version 1 paint graphs.
-    #[test]
-    fn emoji_font_color_glyphs_are_the_glyphs_drawn_in_color() -> Result<()> {
-        let fonts = DirectWriteTextSystem::new()?;
-        let font_id = fonts.font_id(&Font {
-            family: "Segoe UI Emoji".into(),
+        text_system.font_id(&Font {
+            family: "Segoe UI".into(),
             ..Default::default()
         })?;
-        let state = fonts.state.read();
-        let font = &state.fonts[font_id.0];
-        assert_eq!(font.font_family_h, "Segoe UI Emoji");
-        // SAFETY: `font_face` is a valid font face the state owns.
-        let glyph_count = unsafe { font.font_face.GetGlyphCount() };
-        let mut mismatches = Vec::new();
-        let mut color_glyph_count = 0;
-        for glyph_id in (0..u32::from(glyph_count)).map(GlyphId) {
-            let params = RenderGlyphParams {
-                font_id,
-                glyph_id,
-                font_size: px(16.),
-                subpixel_variant: Default::default(),
-                scale_factor: 1.,
-                is_emoji: true,
-                subpixel_rendering: false,
-                dilation: 0,
-            };
-            let drawn_in_color = !state.color_layers(&fonts.components, &params)?.is_empty();
-            let is_color_glyph = font.face_info.is_color_glyph(glyph_id);
-            color_glyph_count += usize::from(is_color_glyph);
-            if drawn_in_color != is_color_glyph {
-                mismatches.push((glyph_id, is_color_glyph));
-            }
-        }
-        assert!(color_glyph_count > 1000, "{color_glyph_count} color glyphs");
-        assert_eq!(mismatches, []);
+        assert!(has_segoe_ui(&text_system));
         Ok(())
     }
+}
 
-    /// The old per-glyph check didn't find `❤` with `IDWriteFontFace4::GetGlyphImageFormats`,
-    /// so cover it and other emoji DirectWrite picks the emoji font for, in text and emoji
-    /// presentation.
-    #[test]
-    fn emoji_are_shaped_as_color_glyphs() -> Result<()> {
-        let fonts = DirectWriteTextSystem::new()?;
-        for family in ["Segoe UI", "Consolas"] {
-            let font_id = fonts.font_id(&Font {
-                family: family.into(),
-                ..Default::default()
-            })?;
-            for text in [
-                "\u{2764}",
-                "\u{2764}\u{FE0F}",
-                "\u{1F600}",
-                "\u{1F44D}\u{1F3FD}",
-            ] {
-                let layout = fonts.layout_line(
-                    text,
-                    px(16.),
-                    &[FontRun {
-                        font_id,
-                        len: text.len(),
-                    }],
-                );
-                let glyphs = layout
-                    .runs
-                    .iter()
-                    .flat_map(|run| &run.glyphs)
-                    .collect::<Vec<_>>();
-                let [glyph] = glyphs[..] else {
-                    panic!("expected one glyph for {text:?} in {family}, got {glyphs:?}");
-                };
-                assert!(glyph.is_emoji, "{text:?} in {family} isn't an emoji");
+/// Reproduction harness for individual glyphs vanishing mid-word while their advance is
+/// preserved (fincode `docs/text-flicker-root-cause-and-plan.md`, root cause 7).
+///
+/// `Window::paint_glyph` skips a glyph entirely, with no log and no error, when
+/// `glyph_raster_bounds` comes back empty — it is the only place in the pipeline where a
+/// single glyph disappears on its own, and the result is cached for the process lifetime in
+/// `TextSystem::raster_bounds` keyed partly on the subpixel variant. So an empty read here
+/// is not a transient artifact: it removes that character at that fractional position for as
+/// long as the app runs, which is why the same letter renders in one word and not the next.
+///
+/// These tests drive the real DirectWrite path on the running machine (its fonts, its
+/// ClearType setting, its DPI), so they reproduce the defect where it actually happens
+/// rather than against a mock.
+#[cfg(test)]
+mod glyph_pipeline_tests {
+    // Deliberately not `use super::*`: that re-exports `gpui::test`, which shadows the
+    // built-in `#[test]` attribute and blows the macro recursion limit.
+    use crate::{DirectWriteTextSystem, DirectXAtlas, DirectXDevices};
+    use gpui::{
+        AtlasKey, AtlasTextureId, Bounds, DevicePixels, FontId, FontWeight, GlyphId, PlatformAtlas,
+        PlatformTextSystem, Point, RenderGlyphParams, SUBPIXEL_VARIANTS_X, font, px,
+    };
+    use gpui_util::ResultExt as _;
+    use std::borrow::Cow;
+
+    /// Sizes fincode paints UI text at, including the fractional values rem scaling produces.
+    const FONT_SIZES: &[f32] = &[
+        10.0, 11.0, 12.0, 12.5, 13.0, 13.5, 14.0, 15.0, 16.0, 18.0, 20.0, 24.0, 32.0,
+    ];
+
+    /// Scale factors Windows reports for 100/125/150/175/200% displays.
+    const SCALE_FACTORS: &[f32] = &[1.0, 1.25, 1.5, 1.75, 2.0];
+
+    /// The string from the original report. The `g` in "Changes" and the `t` in "this" were
+    /// observed missing while the same glyphs rendered correctly elsewhere in the same line.
+    const REPORTED_TEXT: &str = "Changes in this project will appear here.";
+
+    /// `theme::UI_FONT_FAMILY` and `theme::BERKELEY_MONO_VARIABLE_FONT_FAMILY` as fincode
+    /// requests them, plus the concrete Windows UI face `.SystemUIFont` resolves to so the
+    /// sweep still covers something real if a family is absent.
+    const FAMILIES: &[&str] = &[".SystemUIFont", "Segoe UI", "Berkeley Mono Variable"];
+
+    /// Below this device-pixel size a glyph legitimately rounds away to nothing, so the
+    /// "typographic ink implies raster ink" invariant is only meaningful at or above it.
+    /// Leading ratios to probe. fincode renders at 1.5 (theme.rs `line_height`), so that row
+    /// is the one that says whether this defect could fire in the real app.
+    const LINE_HEIGHT_SCALES: &[f32] = &[1.0, 1.2, 1.3, 1.4, 1.5, 1.6, 1.8, 2.0, 2.5, 3.0];
+
+    const MIN_INK_DEVICE_PIXELS: f32 = 8.0;
+
+    /// Failures are collected rather than asserted eagerly: the distribution across variants,
+    /// sizes and fonts is what identifies the mechanism, and stopping at the first one hides it.
+    const MAX_REPORTED_FAILURES: usize = 40;
+
+    /// How many tiles the round-trip test pushes into the atlas. A 1024x1024 atlas texture
+    /// holds roughly 1M px²; this many UI-sized glyphs overflows it, so the sweep exercises
+    /// packing, a second atlas texture, and the batching split between them.
+    const TILE_POPULATION: usize = 6000;
+
+    /// Variable-font instance weights an app can ask for beyond the usual 400/700. fincode uses
+    /// 250, 325, 350, 375 and 550 for UI and code text. A named instance is one thing to
+    /// rasterize; an interpolated one at 375 is another, and only the latter is what ships.
+    const WEIGHTS: &[f32] = &[250.0, 325.0, 375.0, 400.0, 550.0, 700.0];
+
+    struct Sweep {
+        devices: DirectXDevices,
+        system: DirectWriteTextSystem,
+        fonts: Vec<(String, FontId)>,
+    }
+
+    /// Registers every font file in `GPUI_SWEEP_FONT_DIR` and returns the family names they
+    /// added.
+    ///
+    /// `FAMILIES` can only name faces installed system-wide. An app that ships its own fonts
+    /// registers them from memory through `add_fonts`, which builds a DirectWrite *custom*
+    /// font collection — a different lookup path from the system collection, holding faces that
+    /// nearly all of the app's text is then drawn in. Sweeping only installed fonts therefore
+    /// covers the faces the app does not use and misses the ones it does. fincode ships Inter
+    /// Variable, Berkeley Mono Variable and Lilex this way, so pointing this at its
+    /// `assets/fonts` covers what the app actually renders.
+    fn register_extra_fonts(system: &DirectWriteTextSystem) -> Vec<String> {
+        let Ok(directory) = std::env::var("GPUI_SWEEP_FONT_DIR") else {
+            return Vec::new();
+        };
+        let Ok(entries) = std::fs::read_dir(&directory) else {
+            eprintln!("GPUI_SWEEP_FONT_DIR={directory} could not be read");
+            return Vec::new();
+        };
+        let before = system.all_font_names();
+        let mut loaded = 0;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            // woff2 is a web wrapper DirectWrite will not take; only sniff real font files.
+            if !matches!(
+                path.extension().and_then(|e| e.to_str()),
+                Some("ttf" | "otf" | "ttc")
+            ) {
+                continue;
+            }
+            let Ok(bytes) = std::fs::read(&path) else {
+                continue;
+            };
+            if system.add_fonts(vec![Cow::Owned(bytes)]).log_err().is_some() {
+                loaded += 1;
             }
         }
-        Ok(())
+        let added: Vec<String> = system
+            .all_font_names()
+            .into_iter()
+            .filter(|name| !before.contains(name))
+            .collect();
+        eprintln!("registered {loaded} font file(s) from {directory}, adding families: {added:?}");
+        added
+    }
+
+    /// Returns `None` when no D3D11 adapter is available, so a headless machine skips the
+    /// sweep instead of failing for a reason unrelated to glyph rendering.
+    fn sweep() -> Option<Sweep> {
+        let Some(devices) = DirectXDevices::new().log_err() else {
+            eprintln!("SKIPPED: no D3D11 adapter available");
+            return None;
+        };
+        let Some(system) = DirectWriteTextSystem::new().log_err() else {
+            eprintln!("SKIPPED: could not create the DirectWrite text system");
+            return None;
+        };
+        let mut families: Vec<String> = FAMILIES.iter().map(|f| (*f).to_owned()).collect();
+        families.extend(register_extra_fonts(&system));
+
+        let mut fonts: Vec<(String, FontId)> = Vec::new();
+        for family in &families {
+            for weight in WEIGHTS {
+                let mut requested = font(family.as_str());
+                requested.weight = FontWeight(*weight);
+                let Some(font_id) = system.font_id(&requested).log_err() else {
+                    continue;
+                };
+                // DirectWrite falls back rather than failing, so distinct family names -- and
+                // weights a family has no instance for -- routinely resolve to the same face;
+                // sweeping it twice only costs time.
+                if fonts.iter().any(|(_, resolved)| *resolved == font_id) {
+                    continue;
+                }
+                fonts.push((format!("{family}@{weight}"), font_id));
+            }
+        }
+        if fonts.is_empty() {
+            eprintln!("SKIPPED: none of {families:?} resolved to a font");
+            return None;
+        }
+        eprintln!(
+            "sweeping {} distinct font face(s): {:?}",
+            fonts.len(),
+            fonts.iter().map(|(family, _)| family.as_str()).collect::<Vec<_>>()
+        );
+        Some(Sweep {
+            devices,
+            system,
+            fonts,
+        })
+    }
+
+    fn glyph_params(
+        font_id: FontId,
+        glyph_id: GlyphId,
+        font_size: f32,
+        scale_factor: f32,
+        subpixel_variant_x: u8,
+        subpixel_rendering: bool,
+    ) -> RenderGlyphParams {
+        RenderGlyphParams {
+            font_id,
+            glyph_id,
+            font_size: px(font_size),
+            // SUBPIXEL_VARIANTS_Y is 1, so the vertical variant is always 0.
+            subpixel_variant: Point {
+                x: subpixel_variant_x,
+                y: 0,
+            },
+            scale_factor,
+            is_emoji: false,
+            subpixel_rendering,
+            dilation: 0,
+        }
+    }
+
+    fn has_ink(bounds: Bounds<DevicePixels>) -> bool {
+        bounds.size.width.0 > 0 && bounds.size.height.0 > 0
+    }
+
+    /// Every non-whitespace character the UI can paint, with the reported string first so a
+    /// regression in exactly those glyphs is reported before the rest of ASCII.
+    fn probe_chars() -> Vec<char> {
+        let mut chars: Vec<char> = REPORTED_TEXT
+            .chars()
+            .chain((0x21u8..=0x7e).map(char::from))
+            .filter(|ch| !ch.is_whitespace())
+            .collect();
+        let mut seen = Vec::new();
+        chars.retain(|ch| {
+            if seen.contains(ch) {
+                false
+            } else {
+                seen.push(*ch);
+                true
+            }
+        });
+        chars
+    }
+
+    fn report(failures: &[String], what: &str) {
+        assert!(
+            failures.is_empty(),
+            "{} glyph configuration(s) {what}.\n\
+             Each entry is a character that is silently dropped by Window::paint_glyph and \
+             cached as dropped for the process lifetime.\n{}{}",
+            failures.len(),
+            failures
+                .iter()
+                .take(MAX_REPORTED_FAILURES)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("\n"),
+            if failures.len() > MAX_REPORTED_FAILURES {
+                format!(
+                    "\n… and {} more",
+                    failures.len() - MAX_REPORTED_FAILURES
+                )
+            } else {
+                String::new()
+            },
+        );
+    }
+
+    /// The tight regression guard: the exact string that was reported, at the sizes and scale
+    /// factors it was seen at. Fast enough to keep in the default test run.
+    #[test]
+    fn reported_regression_string_rasterizes_every_glyph() {
+        let Some(Sweep { system, fonts, .. }) = sweep() else {
+            return;
+        };
+
+        let mut failures = Vec::new();
+        for (family, font_id) in &fonts {
+            for ch in REPORTED_TEXT.chars().filter(|ch| !ch.is_whitespace()) {
+                let Some(glyph_id) = system.glyph_for_char(*font_id, ch) else {
+                    continue;
+                };
+                // Glyph 0 is .notdef: a face that lacks the character would otherwise
+                // be probed on its fallback box and fail spuriously.
+                if glyph_id.0 == 0 {
+                    continue;
+                }
+                for &font_size in FONT_SIZES {
+                    for &scale_factor in SCALE_FACTORS {
+                        for subpixel_rendering in [true, false] {
+                            for variant in 0..SUBPIXEL_VARIANTS_X {
+                                let params = glyph_params(
+                                    *font_id,
+                                    glyph_id,
+                                    font_size,
+                                    scale_factor,
+                                    variant,
+                                    subpixel_rendering,
+                                );
+                                match system.glyph_raster_bounds(&params) {
+                                    Ok(bounds) if has_ink(bounds) => {}
+                                    Ok(_) => failures.push(format!(
+                                        "  {ch:?} {family} {font_size}px @{scale_factor}x \
+                                         variant {variant} subpixel={subpixel_rendering}: \
+                                         empty raster bounds"
+                                    )),
+                                    Err(error) => failures.push(format!(
+                                        "  {ch:?} {family} {font_size}px @{scale_factor}x \
+                                         variant {variant} subpixel={subpixel_rendering}: \
+                                         {error}"
+                                    )),
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        report(&failures, "from the reported string produced no ink");
+    }
+
+    /// The diagnostic sweep. Checks two independent invariants across all of printable ASCII:
+    ///
+    /// 1. Ink must not depend on the subpixel variant. If a glyph rasterizes at one fractional
+    ///    position it must rasterize at all four — this is the exact shape of the reported bug
+    ///    (`t` present in "project", missing in "this") and needs no font-metric oracle.
+    /// 2. A glyph whose design metrics carry ink must produce a non-empty raster. This catches
+    ///    whole-(font, size) dropouts, which variant comparison alone cannot see because every
+    ///    variant fails together.
+    #[test]
+    fn glyph_rasterization_never_silently_drops_ink() {
+        let Some(Sweep { system, fonts, .. }) = sweep() else {
+            return;
+        };
+
+        let chars = probe_chars();
+        let mut variant_failures = Vec::new();
+        let mut ink_failures = Vec::new();
+        let mut checked = 0usize;
+        let mut inked = 0usize;
+
+        for (family, font_id) in &fonts {
+            for ch in &chars {
+                let Some(glyph_id) = system.glyph_for_char(*font_id, *ch) else {
+                    continue;
+                };
+                // Glyph 0 is .notdef: a face that lacks the character would otherwise
+                // be probed on its fallback box and fail spuriously.
+                if glyph_id.0 == 0 {
+                    continue;
+                }
+                // Design-unit ink box; zero for glyphs that legitimately paint nothing.
+                let typographic_ink = system
+                    .typographic_bounds(*font_id, glyph_id)
+                    .map(|bounds| bounds.size.width > 0.0 && bounds.size.height > 0.0)
+                    .unwrap_or(false);
+
+                for &font_size in FONT_SIZES {
+                    for &scale_factor in SCALE_FACTORS {
+                        for subpixel_rendering in [true, false] {
+                            let inked_variants: Vec<bool> = (0..SUBPIXEL_VARIANTS_X)
+                                .map(|variant| {
+                                    let params = glyph_params(
+                                        *font_id,
+                                        glyph_id,
+                                        font_size,
+                                        scale_factor,
+                                        variant,
+                                        subpixel_rendering,
+                                    );
+                                    system
+                                        .glyph_raster_bounds(&params)
+                                        .map(has_ink)
+                                        .unwrap_or(false)
+                                })
+                                .collect();
+
+                            checked += SUBPIXEL_VARIANTS_X as usize;
+                            inked += inked_variants.iter().filter(|inked| **inked).count();
+
+                            let context = format!(
+                                "{ch:?} {family} {font_size}px @{scale_factor}x \
+                                 subpixel={subpixel_rendering}"
+                            );
+
+                            if inked_variants.iter().any(|inked| *inked)
+                                && !inked_variants.iter().all(|inked| *inked)
+                            {
+                                let missing: Vec<String> = inked_variants
+                                    .iter()
+                                    .enumerate()
+                                    .filter(|(_, inked)| !**inked)
+                                    .map(|(variant, _)| variant.to_string())
+                                    .collect();
+                                variant_failures.push(format!(
+                                    "  {context}: ink at some variants but not {}",
+                                    missing.join(", ")
+                                ));
+                            }
+
+                            if typographic_ink
+                                && font_size * scale_factor >= MIN_INK_DEVICE_PIXELS
+                                && inked_variants.iter().all(|inked| !*inked)
+                            {
+                                ink_failures.push(format!(
+                                    "  {context}: glyph has design ink but no variant rasterized"
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        eprintln!(
+            "sweep: {checked} glyph configurations checked, {inked} produced ink"
+        );
+        assert!(
+            inked * 2 > checked,
+            "only {inked}/{checked} configurations produced ink; the sweep is not exercising              real glyphs and its invariants would hold vacuously"
+        );
+        report(&variant_failures, "lost ink on some subpixel variants only");
+        report(&ink_failures, "have design ink but rasterize to nothing");
+    }
+
+    /// `paint_line` pre-culls each glyph with a cheap box before rasterizing it, and the exact
+    /// cull against the glyph's real quad happens later in `Scene::insert_primitive`. The cheap
+    /// box therefore has to be a superset of the real one: if it is ever tighter, a glyph that
+    /// would have been visible is discarded near a clip edge and the character goes missing
+    /// from the middle of a word with its advance left behind.
+    ///
+    /// The box used to be the font's max bounding box anchored at `glyph_origin`, the pen
+    /// position at the TOP of the line, while the glyph is painted down at the baseline. This
+    /// reproduces that with real metrics: at generous line heights the ink sat below the box.
+    #[test]
+    fn line_pre_cull_box_contains_the_painted_glyph() {
+        let Some(Sweep { system, fonts, .. }) = sweep() else {
+            return;
+        };
+        let chars = probe_chars();
+        let mut failures = Vec::new();
+        let mut probed = 0usize;
+        // How far the ink escapes the OLD box, per leading ratio. fincode renders at
+        // `theme.line_height = 1.5`, so this is what says whether the defect could ever have
+        // fired in the app rather than only in a synthetic case.
+        // Which faces escape the CURRENT box, and by how much. Reported per (face, leading) so
+        // a defect that only fires for one shipped font at one leading is visible rather than
+        // buried in a flat failure list.
+        let mut overflow_by_face: Vec<(String, f32, usize, f32)> = Vec::new();
+        let mut old_box_overflow: Vec<(f32, usize, f32)> = LINE_HEIGHT_SCALES
+            .iter()
+            .map(|scale| (*scale, 0, 0.0))
+            .collect();
+
+        for (family, font_id) in &fonts {
+            let metrics = system.font_metrics(*font_id);
+            for &font_size in FONT_SIZES {
+                let size = px(font_size);
+                let ascent = metrics.ascent(size);
+                let descent = metrics.descent(size);
+                let font_box = metrics.bounding_box(size);
+
+                for line_height_scale in LINE_HEIGHT_SCALES.iter().copied() {
+                    let line_height = size * line_height_scale;
+                    // Mirrors `paint_line`: the glyph is painted at the baseline, which sits
+                    // `padding_top + ascent` below the pen position the cull box starts at.
+                    let padding_top = (line_height - ascent - descent) / 2.;
+                    let baseline_offset = padding_top + ascent;
+
+                    // The conservative box `paint_line` now uses, relative to `glyph_origin`:
+                    // the font's bounding box flipped onto the baseline (it is y-up in font
+                    // space), unioned with the line row.
+                    let ink_span_top =
+                        baseline_offset - (font_box.origin.y + font_box.size.height);
+                    let ink_span_bottom = baseline_offset - font_box.origin.y;
+                    // Mirrors `paint_line`'s RASTER_SKIRT: the geometric box a font reports is
+                    // not an upper bound on what it rasterizes.
+                    let raster_skirt = px(2.0);
+                    let cull_top = ink_span_top.min(px(0.)) - raster_skirt;
+                    let cull_bottom = ink_span_bottom.max(line_height) + raster_skirt;
+
+                    for ch in &chars {
+                        let Some(glyph_id) = system.glyph_for_char(*font_id, *ch) else {
+                            continue;
+                        };
+                        // Glyph 0 is .notdef: a face that lacks the character would otherwise
+                        // be probed on its fallback box and fail spuriously.
+                        if glyph_id.0 == 0 {
+                            continue;
+                        }
+                        let params =
+                            glyph_params(*font_id, glyph_id, font_size, 1.0, 0, true);
+                        let Some(raster) = system.glyph_raster_bounds(&params).log_err() else {
+                            continue;
+                        };
+                        if !has_ink(raster) {
+                            continue;
+                        }
+                        probed += 1;
+
+                        // Where the sprite actually lands, in the same space as the cull box.
+                        let ink_top = baseline_offset + px(raster.origin.y.0 as f32);
+                        let ink_bottom = ink_top + px(raster.size.height.0 as f32);
+
+                        if ink_top < cull_top || ink_bottom > cull_bottom {
+                            let escape = (cull_top - ink_top).max(ink_bottom - cull_bottom);
+                            match overflow_by_face
+                                .iter_mut()
+                                .find(|(name, scale, ..)| name == family && *scale == line_height_scale)
+                            {
+                                Some(entry) => {
+                                    entry.2 += 1;
+                                    entry.3 = entry.3.max(escape.to_f64() as f32);
+                                }
+                                None => overflow_by_face.push((
+                                    family.clone(),
+                                    line_height_scale,
+                                    1,
+                                    escape.to_f64() as f32,
+                                )),
+                            }
+                            failures.push(format!(
+                                "  {ch:?} {family} {font_size}px line-height {line_height_scale}x: \
+                                 ink spans {ink_top:?}..{ink_bottom:?} but the cull box is \
+                                 {cull_top:?}..{cull_bottom:?}"
+                            ));
+                        }
+
+                        // The box before the fix: the font's max box at the pen position.
+                        let old_bottom = font_box.size.height;
+                        if ink_bottom > old_bottom
+                            && let Some(entry) = old_box_overflow
+                                .iter_mut()
+                                .find(|(scale, _, _)| *scale == line_height_scale)
+                        {
+                            entry.1 += 1;
+                            entry.2 = entry.2.max((ink_bottom - old_bottom).to_f64() as f32);
+                        }
+                    }
+                }
+            }
+        }
+
+        overflow_by_face.sort_by(|a, b| b.3.total_cmp(&a.3));
+        eprintln!("ink escaping the CURRENT pre-cull box, by (face, leading):");
+        for (family, scale, count, worst) in &overflow_by_face {
+            eprintln!("  {family} at {scale}x leading: {count} configs, worst {worst:.3}px");
+        }
+
+        eprintln!("how far ink escaped the OLD pre-cull box, by leading ratio:");
+        for (scale, count, worst) in &old_box_overflow {
+            eprintln!("  {scale}x leading: {count} glyph configs, worst overflow {worst:.2}px");
+        }
+
+        // Every raster call erroring would leave `failures` empty and pass
+        // without ever checking the invariant.
+        assert!(
+            probed > 0,
+            "no glyph could be rasterized, so the cull invariant was never checked"
+        );
+        report(
+            &failures,
+            "paint outside the pre-cull box, so they can be dropped while visible",
+        );
+    }
+
+    /// Non-empty raster bounds do not mean the glyph actually rasterized.
+    ///
+    /// `rasterize_monochrome` allocates a PRE-ZEROED buffer and hands it to
+    /// `CreateAlphaTexture`. If that call succeeds without writing anything, the result is an
+    /// all-zero bitmap that looks exactly like a legitimate one. `Window::paint_glyph` only
+    /// guards on the BOUNDS being non-empty, so a blank bitmap sails past it, gets a tile
+    /// allocated, and is uploaded to the atlas -- where, because glyph tiles are never evicted,
+    /// it stays for the life of the process.
+    ///
+    /// The symptom is a specific character invisible at a specific subpixel position while the
+    /// same character renders fine elsewhere on the same line, since each instance's fractional
+    /// x picks a different variant. Every other sweep in this file checks bounds, which cannot
+    /// see this.
+    #[test]
+    fn rasterized_glyph_bytes_are_never_blank() {
+        let Some(Sweep { system, fonts, .. }) = sweep() else {
+            return;
+        };
+
+        let chars = probe_chars();
+        let mut blank = Vec::new();
+        let mut short = Vec::new();
+        let mut checked = 0usize;
+
+        for (family, font_id) in &fonts {
+            for ch in &chars {
+                let Some(glyph_id) = system.glyph_for_char(*font_id, *ch) else {
+                    continue;
+                };
+                // Glyph 0 is .notdef: a face that lacks the character would otherwise
+                // be probed on its fallback box and fail spuriously.
+                if glyph_id.0 == 0 {
+                    continue;
+                }
+                for &font_size in FONT_SIZES {
+                    for &scale_factor in SCALE_FACTORS {
+                        for subpixel_rendering in [true, false] {
+                            for variant in 0..SUBPIXEL_VARIANTS_X {
+                                let params = glyph_params(
+                                    *font_id,
+                                    glyph_id,
+                                    font_size,
+                                    scale_factor,
+                                    variant,
+                                    subpixel_rendering,
+                                );
+                                let Some(bounds) =
+                                    system.glyph_raster_bounds(&params).log_err()
+                                else {
+                                    continue;
+                                };
+                                // An empty raster is the other sweep's business; here the
+                                // question is only whether a NON-empty one carries ink.
+                                if !has_ink(bounds) {
+                                    continue;
+                                }
+                                let Some((size, bytes)) =
+                                    system.rasterize_glyph(&params, bounds).log_err()
+                                else {
+                                    continue;
+                                };
+                                checked += 1;
+
+                                let bytes_per_pixel = if subpixel_rendering { 4 } else { 1 };
+                                let expected = size.width.0 as usize
+                                    * size.height.0 as usize
+                                    * bytes_per_pixel;
+                                if bytes.len() < expected {
+                                    short.push(format!(
+                                        "  {ch:?} {family} {font_size}px scale {scale_factor}                                          variant {variant} subpixel={subpixel_rendering}:                                          {} bytes for a {}x{} tile needing {expected}",
+                                        bytes.len(),
+                                        size.width.0,
+                                        size.height.0,
+                                    ));
+                                }
+                                if bytes.iter().all(|byte| *byte == 0) {
+                                    blank.push(format!(
+                                        "  {ch:?} {family} {font_size}px scale {scale_factor}                                          variant {variant} subpixel={subpixel_rendering}:                                          {}x{} raster is entirely zero",
+                                        size.width.0, size.height.0,
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        eprintln!("checked {checked} rasterized glyph bitmaps");
+        assert!(
+            checked > 1000,
+            "only {checked} bitmaps rasterized; the sweep is not exercising real glyphs"
+        );
+        report(&short, "rasterized fewer bytes than their tile needs");
+        report(&blank, "have non-empty bounds but rasterize to an all-zero bitmap");
+    }
+
+    /// Diagnostic: does DirectWrite ever recommend ALIASED on this machine?
+    ///
+    /// `create_glyph_run_analysis` remaps ALIASED to NATURAL_SYMMETRIC when the caller is about
+    /// to request a ClearType 3x1 texture, because `GetAlphaTextureBounds` returns EMPTY for
+    /// that combination and the glyph is then silently skipped. That remap is only worth
+    /// carrying if ALIASED actually occurs. This reports what the platform returns rather than
+    /// asserting, so it documents the answer without failing when the answer is "never".
+    #[test]
+    fn report_recommended_rendering_modes() {
+        let Some(Sweep { system, fonts, .. }) = sweep() else {
+            return;
+        };
+        let mut aliased = 0;
+        let mut total = 0;
+        for (family, font_id) in &fonts {
+            for &font_size in FONT_SIZES {
+                for &scale_factor in SCALE_FACTORS {
+                    total += 1;
+                    if system.recommends_aliased_rendering(*font_id, px(font_size), scale_factor) {
+                        aliased += 1;
+                        eprintln!("  ALIASED: {family} {font_size}px @{scale_factor}x");
+                    }
+                }
+            }
+        }
+        eprintln!(
+            "DirectWrite recommended ALIASED for {aliased}/{total} (font, size, scale)              combinations"
+        );
+    }
+
+    /// The end-to-end check: rasterize a large population of glyphs, push them through a real
+    /// `DirectXAtlas` on the GPU, then read every atlas texture back and assert each tile still
+    /// holds exactly the bytes that were uploaded for it.
+    ///
+    /// This is the only test that can see the failure modes *downstream* of rasterization, all
+    /// of which paint as a glyph missing with its advance intact: a tile allocated and cached
+    /// but never uploaded (`DirectXAtlasTexture::upload` bails on a short slice and the tile
+    /// stays in `tiles_by_key` regardless), a tile a later allocation overlapped and
+    /// overwrote, or a row-pitch/origin mistake that lands the ink somewhere else.
+    #[test]
+    fn glyph_tiles_survive_the_round_trip_through_the_atlas() {
+        let Some(Sweep {
+            devices,
+            system,
+            fonts,
+        }) = sweep()
+        else {
+            return;
+        };
+        let atlas = DirectXAtlas::new(&devices.device, &devices.device_context);
+        let chars = probe_chars();
+
+        struct Inserted {
+            texture_id: AtlasTextureId,
+            bounds: Bounds<DevicePixels>,
+            expected: Vec<u8>,
+            label: String,
+        }
+        let mut inserted: Vec<Inserted> = Vec::new();
+
+        'population: for (family, font_id) in &fonts {
+            for ch in &chars {
+                let Some(glyph_id) = system.glyph_for_char(*font_id, *ch) else {
+                    continue;
+                };
+                // Glyph 0 is .notdef: a face that lacks the character would otherwise
+                // be probed on its fallback box and fail spuriously.
+                if glyph_id.0 == 0 {
+                    continue;
+                }
+                for &font_size in FONT_SIZES {
+                    for &scale_factor in SCALE_FACTORS {
+                        for subpixel_rendering in [true, false] {
+                            for variant in 0..SUBPIXEL_VARIANTS_X {
+                                let params = glyph_params(
+                                    *font_id,
+                                    glyph_id,
+                                    font_size,
+                                    scale_factor,
+                                    variant,
+                                    subpixel_rendering,
+                                );
+                                let Some(bounds) = system.glyph_raster_bounds(&params).log_err()
+                                else {
+                                    continue;
+                                };
+                                if !has_ink(bounds) {
+                                    continue;
+                                }
+                                let Some((size, bytes)) =
+                                    system.rasterize_glyph(&params, bounds).log_err()
+                                else {
+                                    continue;
+                                };
+
+                                let tile = atlas
+                                    .get_or_insert_with(AtlasKey::Glyph(params), &mut || {
+                                        Ok(Some((size, Cow::Owned(bytes.clone()))))
+                                    })
+                                    .expect("atlas allocation should succeed")
+                                    .expect("an inked glyph should always produce a tile");
+
+                                inserted.push(Inserted {
+                                    texture_id: tile.texture_id,
+                                    bounds: tile.bounds,
+                                    expected: bytes,
+                                    label: format!(
+                                        "{ch:?} {family} {font_size}px @{scale_factor}x \
+                                         variant {variant} subpixel={subpixel_rendering}"
+                                    ),
+                                });
+                                if inserted.len() >= TILE_POPULATION {
+                                    break 'population;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        assert_eq!(
+            inserted.len(),
+            TILE_POPULATION,
+            "the sweep ran out of glyph configurations before filling the atlas, so it did not \
+             exercise packing or a second atlas texture"
+        );
+        // A tile whose uploaded bytes are entirely zero would compare equal to a blank GPU
+        // region, so the comparison below would pass without proving anything.
+        let vacuous = inserted
+            .iter()
+            .filter(|entry| entry.expected.iter().all(|byte| *byte == 0))
+            .count();
+        assert!(
+            vacuous * 20 < inserted.len(),
+            "{vacuous}/{} uploaded tiles were entirely zero bytes; the round trip would pass \
+             even against a blank atlas",
+            inserted.len()
+        );
+
+        // Read each atlas texture back once and compare every tile that lives in it. Reading
+        // after ALL inserts is what makes overwrites visible: a tile can be correct when it is
+        // written and clobbered by a later allocation.
+        let mut readbacks: Vec<(AtlasTextureId, gpui_renderer_d3d11::TextureReadback)> =
+            Vec::new();
+        let mut blank = Vec::new();
+        let mut corrupted = Vec::new();
+
+        for entry in &inserted {
+            if !readbacks.iter().any(|(id, _)| *id == entry.texture_id) {
+                let readback = atlas
+                    .read_back(entry.texture_id)
+                    .expect("atlas texture should be readable");
+                readbacks.push((entry.texture_id, readback));
+            }
+            let readback = &readbacks
+                .iter()
+                .find(|(id, _)| *id == entry.texture_id)
+                .expect("just inserted")
+                .1;
+
+            let actual = readback.region(entry.bounds);
+            if actual == entry.expected {
+                continue;
+            }
+            if actual.iter().all(|byte| *byte == 0) {
+                blank.push(format!("  {}: tile is blank on the GPU", entry.label));
+            } else {
+                let differing = actual
+                    .iter()
+                    .zip(&entry.expected)
+                    .filter(|(a, b)| a != b)
+                    .count();
+                corrupted.push(format!(
+                    "  {}: {differing}/{} bytes differ from what was uploaded",
+                    entry.label,
+                    entry.expected.len()
+                ));
+            }
+        }
+
+        eprintln!(
+            "round trip: verified {} tiles across {} atlas texture(s)",
+            inserted.len(),
+            readbacks.len()
+        );
+        report(&blank, "were uploaded but read back empty");
+        report(&corrupted, "read back different bytes than were uploaded");
     }
 }

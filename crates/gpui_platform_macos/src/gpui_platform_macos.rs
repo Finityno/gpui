@@ -7,8 +7,10 @@
 mod display;
 mod display_link;
 mod events;
+mod frame_work_interval;
 mod keyboard;
 mod pasteboard;
+mod printing;
 mod quick_look;
 mod system_notifications;
 
@@ -126,4 +128,12 @@ unsafe impl RefEncode for NSRange {
 
 fn ns_string(string: &str) -> *mut AnyObject {
     Retained::autorelease_ptr(NSString::from_str(string)).cast()
+}
+
+
+/// Construct the actual text backend without opening a window, for the isolated
+/// allocation validation executable only.
+#[cfg(feature = "text-allocation-validation")]
+pub fn admitted_text_validation_backend() -> std::sync::Arc<dyn gpui::PlatformTextSystem> {
+    std::sync::Arc::new(MacTextSystem::new())
 }

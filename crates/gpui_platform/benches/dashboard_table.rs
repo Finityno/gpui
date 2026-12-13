@@ -293,8 +293,7 @@ fn table(scenario: &Scenario, cx: &mut BenchAppContext) {
                     position: point(px(400.), px(400.)),
                     delta: ScrollDelta::Pixels(point(px(0.), px(direction * 10.))),
                     modifiers: Modifiers::default(),
-                    touch_phase: Default::default(),
-                    source: Default::default(),
+                    ..Default::default()
                 }),
                 cx,
             );

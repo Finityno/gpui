@@ -372,8 +372,15 @@ mod property {
 }
 
 impl PartialEq for Hsla {
+    /// The equality of [`Ord`]: `total_cmp` orders by a bijection of the
+    /// bits, so it finds two floats equal exactly when their bits are, and
+    /// comparing the bits skips mapping all eight of them first. Painting
+    /// text compares every glyph's colour with its run's.
     fn eq(&self, other: &Self) -> bool {
-        self.cmp(other).is_eq()
+        self.h.to_bits() == other.h.to_bits()
+            && self.s.to_bits() == other.s.to_bits()
+            && self.l.to_bits() == other.l.to_bits()
+            && self.a.to_bits() == other.a.to_bits()
     }
 }
 
@@ -745,6 +752,7 @@ pub(crate) enum BackgroundTag {
     LinearGradient = 1,
     PatternSlash = 2,
     Checkerboard = 3,
+    PatternStripe = 4,
 }
 
 /// A color space for color interpolation.
@@ -803,6 +811,11 @@ impl std::fmt::Debug for Background {
                 "Checkerboard({:?}, {})",
                 self.solid, self.gradient_angle_or_pattern_height
             ),
+            BackgroundTag::PatternStripe => write!(
+                f,
+                "PatternStripe({:?}, {}, {})",
+                self.solid, self.colors[0].percentage, self.colors[1].percentage
+            ),
         }
     }
 }
@@ -841,6 +854,37 @@ pub fn checkerboard(color: impl Into<Hsla>, size: f32) -> Background {
         tag: BackgroundTag::Checkerboard,
         solid: color.into(),
         gradient_angle_or_pattern_height: size,
+        ..Default::default()
+    }
+}
+
+/// Creates a stripe pattern background.
+///
+/// The stripe runs along the X axis and repeats along the Y axis using
+/// `width + interval` as the period.
+pub fn pattern_stripe(color: impl Into<Hsla>, width: f32, interval: f32) -> Background {
+    // The shader's anti-aliasing reads a zero-width stripe as one faint pixel
+    // per period and gives a zero-interval pattern a half-covered seam, so
+    // both degenerate cases are answered here instead.
+    if width <= 0.0 {
+        return Background::from(Hsla::transparent_black());
+    }
+    if interval <= 0.0 {
+        return solid_background(color);
+    }
+    Background {
+        tag: BackgroundTag::PatternStripe,
+        solid: color.into(),
+        colors: [
+            LinearColorStop {
+                percentage: width.max(0.0),
+                ..Default::default()
+            },
+            LinearColorStop {
+                percentage: interval.max(0.0),
+                ..Default::default()
+            },
+        ],
         ..Default::default()
     }
 }
@@ -906,6 +950,10 @@ impl LinearColorStop {
 }
 
 impl Background {
+    /// Bit flag stored in the otherwise-unused `pad` field marking this
+    /// background as glass content.
+    const GLASS_CONTENT: u32 = 1;
+
     /// Returns the solid color if this is a solid background, None otherwise.
     pub fn as_solid(&self) -> Option<Hsla> {
         if self.tag == BackgroundTag::Solid {
@@ -913,6 +961,61 @@ impl Background {
         } else {
             None
         }
+    }
+
+    /// Marks this background as "glass content": when painted it only blends
+    /// its RGB and preserves the destination alpha channel, so its rounded,
+    /// anti-aliased edges don't punch through a translucent glass surface
+    /// beneath it. Set automatically when an element opts in via
+    /// [`crate::Styled::glass`].
+    pub(crate) fn glass_content(mut self) -> Self {
+        self.pad |= Self::GLASS_CONTENT;
+        self
+    }
+
+    /// Whether this background was marked as glass content via
+    /// [`crate::Styled::glass`].
+    pub fn is_glass_content(&self) -> bool {
+        self.pad & Self::GLASS_CONTENT != 0
+    }
+
+    /// Bits of `pad` holding the opacity animation, above the glass bit.
+    const TIME_ANIMATION_BITS: u32 = 19;
+    const TIME_ANIMATION_MASK: u32 = ((1 << Self::TIME_ANIMATION_BITS) - 1) << 1;
+    /// Bits of `pad` holding the time transition, above the animation.
+    const TIME_TRANSITION_SHIFT: u32 = 1 + Self::TIME_ANIMATION_BITS;
+    /// The largest transition id a background can carry.
+    pub(crate) const MAX_TIME_TRANSITION: u32 = u32::MAX >> Self::TIME_TRANSITION_SHIFT;
+
+    /// One more than the index of the scene's opacity animation driving this
+    /// background, or `0`. Kept in `pad` above the glass bit; no shader reads
+    /// it.
+    pub(crate) fn time_animation(&self) -> u32 {
+        (self.pad & Self::TIME_ANIMATION_MASK) >> 1
+    }
+
+    pub(crate) fn with_time_animation(mut self, animation: u32) -> Self {
+        self.pad = (self.pad & !Self::TIME_ANIMATION_MASK)
+            | ((animation << 1) & Self::TIME_ANIMATION_MASK);
+        self
+    }
+
+    /// One more than the index of the scene's time transition moving this
+    /// background, or `0`. Kept in `pad` above the opacity animation.
+    pub(crate) fn time_transition(&self) -> u32 {
+        self.pad >> Self::TIME_TRANSITION_SHIFT
+    }
+
+    /// Leaves the background unchanged when `transition` does not fit, so an
+    /// overflowing scene paints the quad at rest rather than under another
+    /// transition's id.
+    pub(crate) fn with_time_transition(mut self, transition: u32) -> Self {
+        if transition > Self::MAX_TIME_TRANSITION {
+            return self;
+        }
+        self.pad = (self.pad & !(Self::MAX_TIME_TRANSITION << Self::TIME_TRANSITION_SHIFT))
+            | (transition << Self::TIME_TRANSITION_SHIFT);
+        self
     }
 
     /// Use specified color space for color interpolation.
@@ -941,6 +1044,7 @@ impl Background {
             BackgroundTag::LinearGradient => self.colors.iter().all(|c| c.color.is_transparent()),
             BackgroundTag::PatternSlash => self.solid.is_transparent(),
             BackgroundTag::Checkerboard => self.solid.is_transparent(),
+            BackgroundTag::PatternStripe => self.solid.is_transparent(),
         }
     }
 }
@@ -1039,6 +1143,41 @@ mod tests {
         assert_eq!(background.opacity(0.5).colors[1], to.opacity(0.5));
         assert!(!background.is_transparent());
         assert!(background.opacity(0.0).is_transparent());
+    }
+
+    #[test]
+    fn test_background_pattern_stripe() {
+        let color = Hsla::from(rgba(0xff0099ff));
+        let background = pattern_stripe(color, 3.0, 5.0);
+        assert_eq!(background.tag, BackgroundTag::PatternStripe);
+        assert_eq!(background.solid, color);
+        assert_eq!(background.colors[0].percentage, 3.0);
+        assert_eq!(background.colors[1].percentage, 5.0);
+
+        assert_eq!(background.opacity(0.5).solid, color.opacity(0.5));
+        assert!(!background.is_transparent());
+        assert!(background.opacity(0.0).is_transparent());
+    }
+
+    #[test]
+    fn test_hsla_eq_agrees_with_cmp() {
+        let values = [0.0, -0.0, 0.5, 1.0, f32::NAN, -f32::NAN, f32::INFINITY];
+        for &h in &values {
+            for &a in &values {
+                let left = Hsla { h, s: 0.5, l: 0.5, a };
+                for &other_h in &values {
+                    for &other_a in &values {
+                        let right = Hsla {
+                            h: other_h,
+                            s: 0.5,
+                            l: 0.5,
+                            a: other_a,
+                        };
+                        assert_eq!(left == right, left.cmp(&right).is_eq());
+                    }
+                }
+            }
+        }
     }
 
     #[test]

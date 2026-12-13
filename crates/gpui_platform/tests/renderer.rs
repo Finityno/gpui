@@ -45,6 +45,7 @@ fn gradient_midpoint(
     };
     let mut scene = Scene::default();
     scene.insert_primitive(Quad {
+        rounded_clip: 0, clip_padding: 0,
         order: 0,
         border_style: BorderStyle::Solid,
         bounds,
@@ -217,7 +218,7 @@ fn monochrome_sprites_sample_only_inside_their_tile() -> Result<()> {
         };
         scene.insert_primitive(MonochromeSprite {
             order: 1,
-            animation: Default::default(),
+            rounded_clip: 0, clip_padding: 0, pad: 0, effect: Default::default(),
             tile,
             bounds,
             content_mask: ContentMask { bounds },
@@ -371,6 +372,7 @@ fn solid_quad(x: f32, y: f32, width: f32, height: f32, color: Hsla) -> Quad {
         },
     };
     Quad {
+        rounded_clip: 0, clip_padding: 0,
         order: 0,
         border_style: BorderStyle::Solid,
         bounds,
@@ -393,6 +395,7 @@ fn sprite_scene(tile: AtlasTile, side: f32) -> Scene {
     };
     let mut scene = Scene::default();
     scene.insert_primitive(PolychromeSprite {
+        rounded_clip: 0, clip_padding: 0,
         order: 0,
         pad: 0,
         tile,

@@ -111,7 +111,9 @@ pub(super) fn scroll_event(
         )),
         modifiers: modifiers(recognizer.modifierFlags()),
         touch_phase,
+        is_momentum: false,
         source: ScrollSource::Pointer,
+        wheel_notches: None,
     })
 }
 

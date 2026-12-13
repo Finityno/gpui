@@ -2,6 +2,7 @@ mod font_face_info;
 mod font_fallbacks;
 mod font_features;
 mod line;
+mod justified_line;
 mod line_layout;
 mod line_wrapper;
 
@@ -9,6 +10,7 @@ pub use font_face_info::*;
 pub use font_fallbacks::*;
 pub use font_features::*;
 pub use line::*;
+pub use justified_line::*;
 pub use line_layout::*;
 pub use line_wrapper::*;
 use schemars::JsonSchema;
@@ -295,17 +297,75 @@ impl Drop for MissingGlyphReceiver {
     }
 }
 
+/// Glyph raster bounds the platform has computed, kept in two generations so
+/// that a long session (zoom steps, many scripts, several displays) cannot
+/// grow it past two generations: once `recent` holds [`Self::GENERATION`]
+/// entries, or both together hold two generations, the next new glyph turns
+/// `recent` into `older` and the previous `older` is dropped. A glyph found in `older` moves
+/// back to `recent`, so whatever is still being drawn survives.
+#[derive(Default)]
+struct RasterBoundsCache {
+    recent: FxHashMap<RenderGlyphParams, Bounds<DevicePixels>>,
+    older: FxHashMap<RenderGlyphParams, Bounds<DevicePixels>>,
+}
+
+impl RasterBoundsCache {
+    /// Entries per generation: just under the 7168 an 8192-bucket table
+    /// holds, which, at 49 bytes a bucket, caps the cache near 800 KiB. What
+    /// a window draws at once is a few thousand glyph variants at most, and
+    /// each window's own glyph cache answers most lookups before this one.
+    const GENERATION: usize = 7_000;
+
+    fn get(&self, params: &RenderGlyphParams) -> Option<Bounds<DevicePixels>> {
+        self.recent.get(params).copied()
+    }
+
+    /// Never rotates: rotating here would drop the rest of `older` while a
+    /// working set spanning both generations is part way through being
+    /// revisited, and moving an entry leaves the total unchanged anyway.
+    fn take_older(&mut self, params: &RenderGlyphParams) -> Option<Bounds<DevicePixels>> {
+        let (params, bounds) = self.older.remove_entry(params)?;
+        self.recent.insert(params, bounds);
+        Some(bounds)
+    }
+
+    fn insert(&mut self, params: RenderGlyphParams, bounds: Bounds<DevicePixels>) {
+        if self.recent.len() >= Self::GENERATION
+            || self.recent.len() + self.older.len() >= 2 * Self::GENERATION
+        {
+            let previous = std::mem::take(&mut self.recent);
+            // Promotions can fill `recent` past one generation. Keeping it
+            // whole once it reaches two would let the total creep past the
+            // bound by one entry per rotation; a working set that size no
+            // longer fits anyway.
+            self.older = if previous.len() >= 2 * Self::GENERATION {
+                FxHashMap::default()
+            } else {
+                previous
+            };
+        }
+        self.recent.insert(params, bounds);
+    }
+
+    #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
+    fn len(&self) -> usize {
+        self.recent.len() + self.older.len()
+    }
+}
+
 /// The GPUI text rendering sub system.
 pub struct TextSystem {
     platform_text_system: Arc<dyn PlatformTextSystem>,
     font_ids_by_font: RwLock<FxHashMap<Font, CachedFont>>,
     font_metrics: RwLock<FxHashMap<FontId, FontMetrics>>,
-    raster_bounds: RwLock<FxHashMap<RenderGlyphParams, Bounds<DevicePixels>>>,
+    raster_bounds: RwLock<RasterBoundsCache>,
     wrapper_pool: Mutex<FxHashMap<FontIdWithSize, Vec<CharWidthCache>>>,
     fallback_font_stack: SmallVec<[Font; 2]>,
     font_generation: Arc<AtomicUsize>,
     missing_glyph_reporter: Arc<MissingGlyphReporter>,
     missing_glyph_receiver: Mutex<Option<MissingGlyphReceiver>>,
+    /// Counts glyphs that had design ink but rasterized to nothing, to cap the log volume.
+    empty_raster_reports: AtomicUsize,
 }
 
 #[derive(Clone)]
@@ -326,6 +386,7 @@ impl TextSystem {
             raster_bounds: RwLock::default(),
             font_ids_by_font: RwLock::default(),
             wrapper_pool: Mutex::default(),
+            empty_raster_reports: AtomicUsize::new(0),
             fallback_font_stack: smallvec![
                 // TODO: Remove this when Linux have implemented setting fallbacks.
                 font("Lilex"),
@@ -598,20 +659,110 @@ impl TextSystem {
         }
     }
 
+    /// How many glyphs' raster bounds are remembered, for memory harnesses.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
+    pub fn remembered_raster_bounds_count(&self) -> usize {
+        self.raster_bounds.read().len()
+    }
+
     /// Get the rasterized size and location of a specific, rendered glyph.
     pub(crate) fn raster_bounds(&self, params: &RenderGlyphParams) -> Result<Bounds<DevicePixels>> {
+        self.remembered_raster_bounds(params).map(|(bounds, _)| bounds)
+    }
+
+    /// [`Self::raster_bounds`], and whether they were remembered: bounds
+    /// that are not are asked of the platform again next time, and whoever
+    /// keeps a copy of them must not keep it either.
+    pub(crate) fn remembered_raster_bounds(
+        &self,
+        params: &RenderGlyphParams,
+    ) -> Result<(Bounds<DevicePixels>, bool)> {
         if let Some(bounds) = self.raster_bounds.read().get(params) {
-            return Ok(*bounds);
+            return Ok((bounds, true));
         }
 
         let raster_bounds = self.raster_bounds.upgradable_read();
         if let Some(bounds) = raster_bounds.get(params) {
-            Ok(*bounds)
+            Ok((bounds, true))
         } else {
             let mut raster_bounds = RwLockUpgradableReadGuard::upgrade(raster_bounds);
+            if let Some(bounds) = raster_bounds.take_older(params) {
+                return Ok((bounds, true));
+            }
             let bounds = self.platform_text_system.glyph_raster_bounds(params)?;
+
+            // `Window::paint_glyph` skips a glyph entirely when its raster bounds are empty,
+            // with no error and nothing drawn, while shaping keeps the advance — the glyph
+            // just vanishes from the middle of a word. This cache keeps a glyph for as long as
+            // it stays in use and is keyed partly on the subpixel variant, so caching an empty
+            // result for a glyph that genuinely has ink would drop that character at that
+            // fractional position for as long as it is drawn, and leave it rendering correctly
+            // everywhere else. Refuse to make that stick: an empty result for an inked glyph is
+            // returned but not remembered, so the next frame asks the platform again.
+            //
+            // Legitimately blank glyphs (space and friends) still get cached, so the common
+            // path keeps its single platform call per glyph.
+            // Bounded by size on purpose. Below a few device pixels an inked glyph can round
+            // away to nothing legitimately, and refusing to cache that would re-query the
+            // platform for every such glyph on every frame. Only sizes where an empty raster
+            // is unambiguously wrong are retried.
+            const MIN_RETRY_DEVICE_PIXELS: f32 = 4.0;
+            let rasterized_empty = bounds.size.width.0 == 0 || bounds.size.height.0 == 0;
+            if rasterized_empty
+                && params.font_size.0 * params.scale_factor >= MIN_RETRY_DEVICE_PIXELS
+                && self.glyph_may_have_ink(params)
+            {
+                self.report_empty_raster_bounds(params);
+                return Ok((bounds, false));
+            }
+
             raster_bounds.insert(params.clone(), bounds);
-            Ok(bounds)
+            Ok((bounds, true))
+        }
+    }
+
+    /// Whether the font's design metrics leave open that this glyph paints something. Only
+    /// consulted when rasterization already came back empty, so it costs nothing on the common
+    /// path.
+    ///
+    /// Deliberately answers `true` when the metrics cannot be read at all. The two ways of
+    /// being wrong here are not symmetric: guessing "no ink" caches an empty raster for as
+    /// long as the glyph stays in use, keyed on the subpixel variant, so the character goes
+    /// invisible at that one fractional position while rendering correctly everywhere else
+    /// on the same line. Guessing "has ink" costs one extra platform call per
+    /// frame for a glyph that is genuinely blank. Only the second is recoverable, and a
+    /// `typographic_bounds` failure is exactly the moment the first would be chosen.
+    fn glyph_may_have_ink(&self, params: &RenderGlyphParams) -> bool {
+        self.platform_text_system
+            .glyph_has_ink(params.font_id, params.glyph_id)
+            .unwrap_or(true)
+    }
+
+    /// Reports a glyph that has design ink but rasterized to nothing. Because the result is
+    /// deliberately not cached, this would otherwise fire every frame for the same glyph, so
+    /// the volume is capped while still naming the glyph precisely enough to reproduce it.
+    fn report_empty_raster_bounds(&self, params: &RenderGlyphParams) {
+        const REPORT_LIMIT: usize = 20;
+        let reported = self.empty_raster_reports.fetch_add(1, Ordering::Relaxed);
+        if reported < REPORT_LIMIT {
+            log::warn!(
+                "glyph {:?} of font {:?} rasterized to empty bounds at {}px, scale {}, \
+                 subpixel variant ({}, {}), subpixel rendering {}; it has design ink, so it \
+                 will be missing from the painted text. Not caching, so it retries next frame.",
+                params.glyph_id.0,
+                params.font_id.0,
+                params.font_size.0,
+                params.scale_factor,
+                params.subpixel_variant.x,
+                params.subpixel_variant.y,
+                params.subpixel_rendering,
+            );
+        } else if reported == REPORT_LIMIT {
+            log::warn!(
+                "further empty-raster-bounds reports suppressed after {REPORT_LIMIT} \
+                 occurrences"
+            );
         }
     }
 
@@ -827,6 +978,34 @@ impl WindowTextSystem {
         self.line_layout_cache.layout_index()
     }
 
+    /// Keeps `lines`, held across frames by a text element that did not ask
+    /// for them this frame, in the line layout cache. See
+    /// [`LineLayoutCache::hold_wrapped_lines`].
+    pub(crate) fn hold_lines<'a>(&self, lines: impl IntoIterator<Item = &'a WrappedLine>) {
+        self.line_layout_cache.hold_wrapped_lines(
+            lines
+                .into_iter()
+                .filter_map(|line| {
+                    let (key, font_generation) = line.cache_key.as_ref()?;
+                    Some((key, &line.layout, *font_generation))
+                }),
+        )
+    }
+
+    /// The lines this window shaped since [`Self::reset_shaping_stats`], and
+    /// the time that took if it was being kept.
+    pub(crate) fn shaping_stats(&self) -> (u64, std::time::Duration) {
+        self.line_layout_cache.shaping_stats()
+    }
+
+    pub(crate) fn restore_shaping_stats(&self, stats: (u64, std::time::Duration)) {
+        self.line_layout_cache.restore_shaping_stats(stats)
+    }
+
+    pub(crate) fn reset_shaping_stats(&self, timed: bool) {
+        self.line_layout_cache.reset_shaping_stats(timed)
+    }
+
     pub(crate) fn reuse_layouts(&self, index: Range<LineLayoutIndex>) {
         self.line_layout_cache.reuse_layouts(index)
     }
@@ -835,9 +1014,11 @@ impl WindowTextSystem {
         self.line_layout_cache.truncate_layouts(index)
     }
 
-    #[cfg(test)]
-    pub(crate) fn last_frame_wrapped_line_count(&self) -> usize {
-        self.line_layout_cache.last_frame_wrapped_line_count()
+    pub(crate) fn shape_line_admitted(
+        &self, source: crate::AdmittedTextSource, font_size: Pixels, font_id: FontId,
+    ) -> Result<Arc<crate::AdmittedLineLayout>, crate::TextAllocationError> {
+        let run = FontRun { len: source.as_str().len(), font_id };
+        self.line_layout_cache.layout_line_admitted(source, font_size, run)
     }
 
     /// Shape the given line, at the given font_size, for painting to the screen.
@@ -908,7 +1089,9 @@ impl WindowTextSystem {
         let mut process_line = |line_text: SharedString, line_start, line_end| {
             font_runs.clear();
 
-            let mut decoration_runs = <Vec<DecorationRun>>::new();
+            // Most lines carry one decoration run and highlighted ones a
+            // handful; reserving 32 allocated kilobytes on every line shaped.
+            let mut decoration_runs = <Vec<DecorationRun>>::with_capacity(4);
             let mut run_start = line_start;
             while run_start < line_end {
                 let Some(run) = runs.peek_mut() else {
@@ -958,7 +1141,10 @@ impl WindowTextSystem {
                 run_start += run_len_within_line;
             }
 
-            let layout = self.line_layout_cache.layout_wrapped_line(
+            // Read before shaping, so fonts added meanwhile leave the line
+            // stamped older than it is, and it is not held; never newer.
+            let font_generation = self.font_generation();
+            let (layout, cache_key) = self.line_layout_cache.layout_wrapped_line(
                 &line_text,
                 font_size,
                 &font_runs,
@@ -971,6 +1157,7 @@ impl WindowTextSystem {
                 layout,
                 decoration_runs,
                 text: line_text,
+                cache_key: Some((cache_key, font_generation)),
             });
 
             // Skip `\n` character.
@@ -1739,5 +1926,336 @@ mod missing_glyph_tests {
 
     fn missing_glyph(grapheme: &'static str) -> MissingGlyph {
         MissingGlyph::new(grapheme.into(), FallbackFontClass::Proportional)
+    }
+}
+
+#[cfg(test)]
+mod raster_bounds_cache_tests {
+    use super::{RenderGlyphParams, TextSystem};
+    use crate::{
+        Bounds, DevicePixels, Font, FontId, FontMetrics, FontRun, GlyphId, Hsla, LineLayout,
+        NoopTextSystem, Pixels, PlatformTextSystem, Point, Size, TextRenderingMode, px, size,
+    };
+    use anyhow::Result;
+    use std::{
+        borrow::Cow,
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+    };
+
+    /// The glyph this fake claims has design ink; every other glyph is treated as blank.
+    const INKED_GLYPH: GlyphId = GlyphId(1);
+    const BLANK_GLYPH: GlyphId = GlyphId(2);
+    /// A glyph whose design metrics cannot be read at all.
+    const UNREADABLE_GLYPH: GlyphId = GlyphId(3);
+
+    /// Always rasterizes to empty bounds, which is the failure being guarded against, and
+    /// counts how many times it was asked so the test can tell caching from re-querying.
+    struct AlwaysEmptyRasterizer {
+        inner: NoopTextSystem,
+        raster_bounds_calls: AtomicUsize,
+    }
+
+    impl AlwaysEmptyRasterizer {
+        fn new() -> Self {
+            Self {
+                inner: NoopTextSystem,
+                raster_bounds_calls: AtomicUsize::new(0),
+            }
+        }
+
+        fn calls(&self) -> usize {
+            self.raster_bounds_calls.load(Ordering::Relaxed)
+        }
+    }
+
+    impl PlatformTextSystem for AlwaysEmptyRasterizer {
+        fn glyph_raster_bounds(&self, _params: &RenderGlyphParams) -> Result<Bounds<DevicePixels>> {
+            self.raster_bounds_calls.fetch_add(1, Ordering::Relaxed);
+            Ok(Bounds::default())
+        }
+
+        fn typographic_bounds(&self, _font_id: FontId, glyph_id: GlyphId) -> Result<Bounds<f32>> {
+            if glyph_id == UNREADABLE_GLYPH {
+                anyhow::bail!("design metrics unavailable for this glyph");
+            }
+            Ok(Bounds {
+                origin: Point { x: 0.0, y: 0.0 },
+                size: if glyph_id == INKED_GLYPH {
+                    size(392.0, 528.0)
+                } else {
+                    size(0.0, 0.0)
+                },
+            })
+        }
+
+        fn add_fonts(&self, fonts: Vec<Cow<'static, [u8]>>) -> Result<()> {
+            self.inner.add_fonts(fonts)
+        }
+        fn all_font_names(&self) -> Vec<String> {
+            self.inner.all_font_names()
+        }
+        fn font_id(&self, descriptor: &Font) -> Result<FontId> {
+            self.inner.font_id(descriptor)
+        }
+        fn font_metrics(&self, font_id: FontId) -> FontMetrics {
+            self.inner.font_metrics(font_id)
+        }
+        fn advance(&self, font_id: FontId, glyph_id: GlyphId) -> Result<Size<f32>> {
+            self.inner.advance(font_id, glyph_id)
+        }
+        fn glyph_for_char(&self, font_id: FontId, ch: char) -> Option<GlyphId> {
+            self.inner.glyph_for_char(font_id, ch)
+        }
+        fn rasterize_glyph(
+            &self,
+            params: &RenderGlyphParams,
+            raster_bounds: Bounds<DevicePixels>,
+        ) -> Result<(Size<DevicePixels>, Vec<u8>)> {
+            self.inner.rasterize_glyph(params, raster_bounds)
+        }
+        fn layout_line(&self, text: &str, font_size: Pixels, runs: &[FontRun]) -> LineLayout {
+            self.inner.layout_line(text, font_size, runs)
+        }
+        fn recommended_rendering_mode(
+            &self,
+            font_id: FontId,
+            font_size: Pixels,
+        ) -> TextRenderingMode {
+            self.inner.recommended_rendering_mode(font_id, font_size)
+        }
+        fn glyph_dilation_for_color(&self, color: Hsla) -> u8 {
+            self.inner.glyph_dilation_for_color(color)
+        }
+    }
+
+    fn params(glyph_id: GlyphId) -> RenderGlyphParams {
+        RenderGlyphParams {
+            font_id: FontId(0),
+            glyph_id,
+            font_size: px(14.0),
+            subpixel_variant: Point { x: 0, y: 0 },
+            scale_factor: 1.0,
+            is_emoji: false,
+            subpixel_rendering: true,
+            dilation: 0,
+        }
+    }
+
+    /// An empty raster for a glyph that has ink makes `paint_glyph` skip that character while
+    /// its advance stays in the layout. Caching that would make the character missing for the
+    /// lifetime of the process at that subpixel position, so it has to be retried instead.
+    #[test]
+    fn empty_raster_bounds_are_retried_for_glyphs_that_have_ink() {
+        let platform = Arc::new(AlwaysEmptyRasterizer::new());
+        let text_system = TextSystem::new(platform.clone());
+
+        let inked = params(INKED_GLYPH);
+        text_system.raster_bounds(&inked).unwrap();
+        text_system.raster_bounds(&inked).unwrap();
+        text_system.raster_bounds(&inked).unwrap();
+
+        assert_eq!(
+            platform.calls(),
+            3,
+            "an inked glyph that rasterized empty must be re-queried every time, not cached"
+        );
+    }
+
+    /// When the design metrics cannot be read, the empty raster must NOT be cached.
+    ///
+    /// This is the fail-safe direction, and the asymmetry is the whole point. Caching decides
+    /// the character's fate permanently: the raster-bounds cache keeps it while the glyph is
+    /// drawn and is keyed on the subpixel variant, so one unreadable-metrics answer makes that character invisible
+    /// at that one fractional x for the life of the process while every other instance of it on
+    /// the same line renders correctly. Not caching costs one platform call per frame.
+    #[test]
+    fn empty_raster_bounds_are_retried_when_design_metrics_cannot_be_read() {
+        let platform = Arc::new(AlwaysEmptyRasterizer::new());
+        let text_system = TextSystem::new(platform.clone());
+
+        let unreadable = params(UNREADABLE_GLYPH);
+        text_system.raster_bounds(&unreadable).unwrap();
+        text_system.raster_bounds(&unreadable).unwrap();
+        text_system.raster_bounds(&unreadable).unwrap();
+
+        assert_eq!(
+            platform.calls(),
+            3,
+            "a glyph whose metrics could not be read must be retried, not written off as blank"
+        );
+    }
+
+    /// Glyphs that legitimately paint nothing (space and friends) must still be cached, or the
+    /// common path pays a platform call per space per frame.
+    #[test]
+    fn empty_raster_bounds_are_cached_for_glyphs_without_ink() {
+        let platform = Arc::new(AlwaysEmptyRasterizer::new());
+        let text_system = TextSystem::new(platform.clone());
+
+        let blank = params(BLANK_GLYPH);
+        text_system.raster_bounds(&blank).unwrap();
+        text_system.raster_bounds(&blank).unwrap();
+        text_system.raster_bounds(&blank).unwrap();
+
+        assert_eq!(
+            platform.calls(),
+            1,
+            "a glyph with no design ink rasterizes empty legitimately and must stay cached"
+        );
+    }
+
+    /// A long session meets ever more glyph variants (zoom steps, scripts,
+    /// displays); the cache must stay bounded without forgetting what is
+    /// still being drawn.
+    #[test]
+    fn raster_bounds_stay_bounded_and_keep_glyphs_in_use() {
+        let platform = Arc::new(AlwaysEmptyRasterizer::new());
+        let text_system = TextSystem::new(platform.clone());
+        let generation = super::RasterBoundsCache::GENERATION;
+        let hot = params(GlyphId(4));
+        text_system.raster_bounds(&hot).unwrap();
+        for glyph in 0..generation as u32 * 3 {
+            text_system.raster_bounds(&params(GlyphId(100 + glyph))).unwrap();
+            if glyph % 1000 == 0 {
+                text_system.raster_bounds(&hot).unwrap();
+            }
+        }
+        assert!(text_system.raster_bounds.read().len() <= 2 * generation);
+
+        let calls = platform.calls();
+        text_system.raster_bounds(&hot).unwrap();
+        assert_eq!(platform.calls(), calls, "a glyph still drawn is not asked again");
+        text_system.raster_bounds(&params(GlyphId(100))).unwrap();
+        assert_eq!(platform.calls(), calls + 1, "a glyph long out of use was let go");
+    }
+
+    /// Revisiting a working set that fills both generations, in the order it
+    /// was first drawn, must not rotate away the half still waiting in `older`.
+    #[test]
+    fn a_working_set_spanning_both_generations_is_kept() {
+        let platform = Arc::new(AlwaysEmptyRasterizer::new());
+        let text_system = TextSystem::new(platform.clone());
+        let working_set = 2 * super::RasterBoundsCache::GENERATION as u32;
+        for glyph in 0..working_set {
+            text_system.raster_bounds(&params(GlyphId(100 + glyph))).unwrap();
+        }
+        let calls = platform.calls();
+        for _ in 0..3 {
+            for glyph in 0..working_set {
+                text_system.raster_bounds(&params(GlyphId(100 + glyph))).unwrap();
+            }
+        }
+        assert_eq!(platform.calls(), calls, "every glyph in the working set stays");
+        assert!(text_system.raster_bounds.read().len() <= working_set as usize);
+
+        for new_glyph in 0..3 {
+            text_system
+                .raster_bounds(&params(GlyphId(100 + working_set + new_glyph)))
+                .unwrap();
+            for glyph in 0..working_set {
+                text_system.raster_bounds(&params(GlyphId(100 + glyph))).unwrap();
+            }
+            assert!(
+                text_system.raster_bounds.read().len() <= working_set as usize,
+                "promotions must not let rotations grow the cache past two generations"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod font_lookup_tests {
+    use super::{RenderGlyphParams, TextSystem};
+    use crate::{
+        Bounds, DevicePixels, Font, FontId, FontMetrics, FontRun, GlyphId, LineLayout,
+        NoopTextSystem, Pixels, PlatformTextSystem, Size, TextRenderingMode, font,
+    };
+    use anyhow::Result;
+    use parking_lot::Mutex;
+    use std::{borrow::Cow, sync::Arc};
+
+    /// Fails to load one family and records every family it was asked for.
+    struct OneMissingFamily {
+        inner: NoopTextSystem,
+        requests: Mutex<Vec<String>>,
+    }
+
+    impl PlatformTextSystem for OneMissingFamily {
+        fn add_fonts(&self, fonts: Vec<Cow<'static, [u8]>>) -> Result<()> {
+            self.inner.add_fonts(fonts)
+        }
+        fn all_font_names(&self) -> Vec<String> {
+            self.inner.all_font_names()
+        }
+        fn font_id(&self, descriptor: &Font) -> Result<FontId> {
+            self.requests.lock().push(descriptor.family.to_string());
+            if descriptor.family.as_ref() == "Missing" {
+                anyhow::bail!("no such family");
+            }
+            Ok(FontId(7))
+        }
+        fn font_metrics(&self, font_id: FontId) -> FontMetrics {
+            self.inner.font_metrics(font_id)
+        }
+        fn typographic_bounds(&self, font_id: FontId, glyph_id: GlyphId) -> Result<Bounds<f32>> {
+            self.inner.typographic_bounds(font_id, glyph_id)
+        }
+        fn advance(&self, font_id: FontId, glyph_id: GlyphId) -> Result<Size<f32>> {
+            self.inner.advance(font_id, glyph_id)
+        }
+        fn glyph_for_char(&self, font_id: FontId, ch: char) -> Option<GlyphId> {
+            self.inner.glyph_for_char(font_id, ch)
+        }
+        fn glyph_raster_bounds(&self, params: &RenderGlyphParams) -> Result<Bounds<DevicePixels>> {
+            self.inner.glyph_raster_bounds(params)
+        }
+        fn rasterize_glyph(
+            &self,
+            params: &RenderGlyphParams,
+            raster_bounds: Bounds<DevicePixels>,
+        ) -> Result<(Size<DevicePixels>, Vec<u8>)> {
+            self.inner.rasterize_glyph(params, raster_bounds)
+        }
+        fn layout_line(&self, text: &str, font_size: Pixels, runs: &[FontRun]) -> LineLayout {
+            self.inner.layout_line(text, font_size, runs)
+        }
+        fn recommended_rendering_mode(
+            &self,
+            font_id: FontId,
+            font_size: Pixels,
+        ) -> TextRenderingMode {
+            self.inner.recommended_rendering_mode(font_id, font_size)
+        }
+    }
+
+    #[test]
+    fn a_missing_font_resolves_to_its_memoized_fallback_without_asking_again() {
+        let platform = Arc::new(OneMissingFamily {
+            inner: NoopTextSystem,
+            requests: Mutex::default(),
+        });
+        let text_system = TextSystem::new(platform.clone());
+        let missing = font("Missing");
+
+        assert_eq!(text_system.resolve_font(&missing), FontId(7));
+        let after_first = platform.requests.lock().len();
+        assert_eq!(text_system.resolve_font(&missing), FontId(7));
+        assert_eq!(text_system.resolve_font(&missing), FontId(7));
+        assert_eq!(
+            platform.requests.lock().len(),
+            after_first,
+            "repeat lookups of a missing font must not reach the platform"
+        );
+
+        text_system.add_fonts(Vec::new()).unwrap();
+        assert_eq!(text_system.resolve_font(&missing), FontId(7));
+        assert_eq!(
+            platform.requests.lock()[after_first],
+            "Missing",
+            "adding fonts must forget the failure so the family is looked up again"
+        );
     }
 }

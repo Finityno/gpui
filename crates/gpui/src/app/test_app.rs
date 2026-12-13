@@ -452,7 +452,9 @@ impl<V: 'static + Render> TestAppWindow<V> {
             delta: crate::ScrollDelta::Pixels(delta),
             modifiers: Default::default(),
             touch_phase: crate::TouchPhase::Moved,
+            is_momentum: false,
             source: crate::ScrollSource::Pointer,
+            wheel_notches: None,
         });
     }
 

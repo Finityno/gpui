@@ -100,10 +100,6 @@ impl WindowsDisplay {
         self.scale_factor
     }
 
-    pub(crate) fn dpi(&self) -> u32 {
-        (self.scale_factor * USER_DEFAULT_SCREEN_DPI as f32).round() as u32
-    }
-
     /// Check if the center point of given bounds is inside this monitor
     pub(crate) fn check_given_bounds(&self, bounds: Bounds<Pixels>) -> bool {
         let center = bounds.center();
@@ -157,10 +153,29 @@ impl PlatformDisplay for WindowsDisplay {
     }
 
     fn refresh_interval(&self) -> Option<std::time::Duration> {
-        get_monitor_info(self.handle)
-            .log_err()
-            .and_then(|info| refresh_interval_for_device(&info.szDevice))
+        monitor_refresh_interval(self.handle)
     }
+}
+
+pub(crate) fn monitor_refresh_interval(hmonitor: HMONITOR) -> Option<std::time::Duration> {
+    get_monitor_info(hmonitor)
+        .log_err()
+        .and_then(|info| refresh_interval_for_device(&info.szDevice))
+}
+
+pub(crate) fn monitors_under(rect: RECT) -> SmallVec<[HMONITOR; 4]> {
+    let mut monitors: SmallVec<[HMONITOR; 4]> = SmallVec::new();
+    unsafe {
+        EnumDisplayMonitors(
+            None,
+            Some(&rect),
+            Some(monitor_enum_proc),
+            LPARAM(&mut monitors as *mut _ as _),
+        )
+        .ok()
+        .log_err();
+    }
+    monitors
 }
 
 /// The refresh rate of the monitor's current mode. With variable refresh
@@ -215,7 +230,7 @@ unsafe extern "system" fn monitor_enum_proc(
     BOOL(1)
 }
 
-fn get_monitor_info(hmonitor: HMONITOR) -> anyhow::Result<MONITORINFOEXW> {
+pub(crate) fn get_monitor_info(hmonitor: HMONITOR) -> anyhow::Result<MONITORINFOEXW> {
     let mut monitor_info: MONITORINFOEXW = unsafe { std::mem::zeroed() };
     monitor_info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
     let status = unsafe {

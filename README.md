@@ -1,5 +1,7 @@
 # GPUI
 
+This is the [Finityno fork](https://github.com/Finityno/gpui) of [standalone GPUI](https://github.com/zed-industries/gpui). It carries retained rendering, scrolling, native window integration and GPU profiling changes. Pin all workspace crates to the same revision of this fork.
+
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](https://github.com/zed-industries/gpui/blob/main/LICENSE-APACHE)
 [![Crates.io](https://img.shields.io/crates/v/gpui.svg)](https://crates.io/crates/gpui)
 [![Downloads](https://img.shields.io/crates/d/gpui.svg)](https://crates.io/crates/gpui)

@@ -16,16 +16,18 @@
 //! constructed by combining these two systems into an all-in-one element.
 
 use crate::{
-    Action, AnyDrag, AnyElement, AnyTooltip, AnyView, App, BackGestureEvent, Bounds, ClickEvent,
-    DispatchPhase, Display, Element, ElementId, Entity, EntityId, ExternalDragPayload,
-    ExternalDragPayloadSource, FileDropEvent, FocusHandle, Global, GlobalElementId, Hitbox,
-    HitboxBehavior, HitboxId, InspectorElementId, IsZero, KeyContext, KeyDownEvent, KeyUpEvent,
-    KeyboardButton, KeyboardClickEvent, LayoutId, LongPressEvent, ModifiersChangedEvent,
-    MouseButton, MouseClickEvent, MouseDownEvent, MouseExitEvent, MouseMoveEvent,
-    MousePressureEvent, MouseUpEvent, OngoingScroll, Overflow, ParentElement, PinchEvent, Pixels,
-    Point, Render, ScrollEvent, SharedString, Size, Style, StyleRefinement, Styled, Task,
-    TooltipId, TouchPhase, Visibility, Window, WindowControlArea, point, px, size,
+    Action, AnyDrag, AnyElement, AnyTooltip, AnyView, App, Axis, BackGestureEvent, Bounds,
+    ClickEvent, DispatchPhase, Display, Element, ElementId, Entity, EntityId, ExternalDragPayload,
+    ExternalDragPayloadSource, FileDropEvent, FocusHandle, GlobalElementId, Hitbox,
+    HitboxBehavior, HitboxId, InspectorElementId, IsZero, KeyContext, KeyDownEvent,
+    KeyUpEvent, KeyboardButton, KeyboardClickEvent, LayoutId, LongPressEvent,
+    ModifiersChangedEvent, MouseButton, MouseClickEvent, MouseDownEvent, MouseExitEvent,
+    MouseMoveEvent, MousePressureEvent, MouseUpEvent, OngoingScroll, Overflow, ParentElement,
+    PinchEvent, Pixels, Point, Render, ScrollAxisLock, ScrollEvent, SharedString,
+    Size, Style, StyleRefinement, Styled, Task, TooltipId, TouchPhase, Visibility, Window,
+    WindowControlArea, point, px, size,
 };
+use crate::window::{ActiveListener, HoverListener};
 use gpui_util::{ResultExt, collections::FxHashMap};
 use refineable::Refineable;
 use smallvec::SmallVec;
@@ -36,6 +38,7 @@ use std::{
     fmt::Debug,
     marker::PhantomData,
     mem,
+    ops::{Deref, DerefMut},
     rc::Rc,
     sync::Arc,
     time::Duration,
@@ -648,13 +651,13 @@ impl Interactivity {
             self.drag_listener.is_none(),
             "calling on_drag more than once on the same element is not supported"
         );
-        self.drag_listener = Some(DragListener {
+        self.drag_listener = Some(Box::new(DragListener {
             value: Arc::new(value),
             render: Box::new(move |value, offset, window, cx| {
                 constructor(value.downcast_ref().unwrap(), offset, window, cx).into()
             }),
             external_payload: None,
-        });
+        }));
     }
 
     /// Registers a callback resolving a payload to offer the platform if a drag started by this
@@ -726,10 +729,10 @@ impl Interactivity {
             self.tooltip_builder.is_none(),
             "calling tooltip more than once on the same element is not supported"
         );
-        self.tooltip_builder = Some(TooltipBuilder {
+        self.tooltip_builder = Some(Box::new(TooltipBuilder {
             build: Rc::new(build_tooltip),
             hoverable: false,
-        });
+        }));
     }
 
     /// Constructs a tooltip when the element is hovered or long-pressed.
@@ -745,10 +748,10 @@ impl Interactivity {
             self.tooltip_builder.is_none(),
             "calling tooltip more than once on the same element is not supported"
         );
-        self.tooltip_builder = Some(TooltipBuilder {
+        self.tooltip_builder = Some(Box::new(TooltipBuilder {
             build: Rc::new(build_tooltip),
             hoverable: true,
-        });
+        }));
     }
 
     /// Sets the delay before this element's tooltip is shown on hover.
@@ -881,10 +884,10 @@ pub trait InteractiveElement: Sized {
         group_name: impl Into<SharedString>,
         f: impl FnOnce(StyleRefinement) -> StyleRefinement,
     ) -> Self {
-        self.interactivity().group_hover_style = Some(GroupStyle {
+        self.interactivity().group_hover_style = Some(Box::new(GroupStyle {
             group: group_name.into(),
             style: Box::new(f(StyleRefinement::default())),
-        });
+        }));
         self
     }
 
@@ -1356,7 +1359,7 @@ pub trait InteractiveElement: Sized {
 pub trait StatefulInteractiveElement: InteractiveElement {
     /// Set the accessible role for this element.
     ///
-    /// See the [accessibility guide](https://gpui.rs/docs/app/accessibility/) for an overview.
+    /// See the [accessibility guide](crate::_accessibility) for an overview.
     fn role(mut self, role: accesskit::Role) -> Self {
         debug_assert!(
             role != accesskit::Role::GenericContainer,
@@ -1557,7 +1560,7 @@ pub trait StatefulInteractiveElement: InteractiveElement {
     /// Register a handler for an accessibility action on this element.
     /// The handler is called when a screen reader requests the given action.
     ///
-    /// See the [accessibility guide](https://gpui.rs/docs/app/accessibility/) for an overview.
+    /// See the [accessibility guide](crate::_accessibility) for an overview.
     #[inline(always)]
     fn on_a11y_action(
         mut self,
@@ -1604,6 +1607,28 @@ pub trait StatefulInteractiveElement: InteractiveElement {
         self
     }
 
+    /// Restrict scrolling to the input gesture's axis, with an explicit tuning for how eagerly
+    /// the gesture commits to an axis and how hard the user must push to break the lock.
+    ///
+    /// See [`ScrollAxisLock`](crate::ScrollAxisLock) for the shipped presets.
+    fn scroll_axis_lock(mut self, tuning: ScrollAxisLock) -> Self {
+        let interactivity = self.interactivity();
+        interactivity.base_style.restrict_scroll_to_axis = Some(true);
+        interactivity.scroll_axis_lock = Some(tuning);
+        self
+    }
+
+    /// Consume wheel events this element actually scrolled, so the gesture only chains to an
+    /// ancestor scroller once this element reaches the end of its content.
+    ///
+    /// See [`Style::propagate_scroll_at_bounds_only`](crate::Style::propagate_scroll_at_bounds_only).
+    fn propagate_scroll_at_bounds_only(mut self) -> Self {
+        self.interactivity()
+            .base_style
+            .propagate_scroll_at_bounds_only = Some(true);
+        self
+    }
+
     /// Track the scroll state of this element with the given handle.
     fn track_scroll(mut self, scroll_handle: &ScrollHandle) -> Self {
         self.interactivity().tracked_scroll_handle = Some(scroll_handle.clone());
@@ -1612,7 +1637,7 @@ pub trait StatefulInteractiveElement: InteractiveElement {
 
     /// Track the scroll state of this element with the given handle.
     fn anchor_scroll(mut self, scroll_anchor: Option<ScrollAnchor>) -> Self {
-        self.interactivity().scroll_anchor = scroll_anchor;
+        self.interactivity().scroll_anchor = scroll_anchor.map(Box::new);
         self
     }
 
@@ -1634,10 +1659,10 @@ pub trait StatefulInteractiveElement: InteractiveElement {
     where
         Self: Sized,
     {
-        self.interactivity().group_active_style = Some(GroupStyle {
+        self.interactivity().group_active_style = Some(Box::new(GroupStyle {
             group: group_name.into(),
             style: Box::new(f(StyleRefinement::default())),
-        });
+        }));
         self
     }
 
@@ -2101,12 +2126,10 @@ impl Element for Div {
         if let Some(handle) = self.interactivity.scroll_anchor.as_ref() {
             *handle.last_origin.borrow_mut() = bounds.origin - window.element_offset();
         }
-        let content_size = if request_layout.child_layout_ids.is_empty() {
-            if let Some(handle) = &self.interactivity.tracked_scroll_handle {
-                handle.0.borrow_mut().child_bounds = ChildBounds::default();
-            }
-            bounds.size
-        } else if let Some(scroll_handle) = self.interactivity.tracked_scroll_handle.as_ref() {
+        let content_size = if let Some(scroll_handle) =
+            self.interactivity.tracked_scroll_handle.as_ref()
+        {
+            let mut state = scroll_handle.0.borrow_mut();
             let mut children = Vec::with_capacity(request_layout.child_layout_ids.len());
             for child_layout_id in &request_layout.child_layout_ids {
                 let child_bounds = window.layout_bounds(*child_layout_id);
@@ -2114,8 +2137,27 @@ impl Element for Div {
                 child_max = child_max.max(&child_bounds.bottom_right());
                 children.push(child_bounds);
             }
-            scroll_handle.0.borrow_mut().child_bounds = ChildBounds::Explicit(children);
-            (child_max - child_min).into()
+            if !matches!(&state.child_bounds, ChildBounds::Explicit(old) if *old == children) {
+                // Moved along with the element, as when it is built
+                // somewhere else, the children say the same of themselves
+                // relative to it.
+                let moved_by = bounds.origin - state.bounds.origin;
+                if matches!(&state.child_bounds, ChildBounds::Explicit(old) if translated(old, &children, moved_by)) {
+                    state.placement.bump();
+                } else {
+                    state.version.bump();
+                }
+            }
+            state.child_bounds = ChildBounds::Explicit(children);
+            drop(state);
+            window.note_positioned_state(|| scroll_handle.0.clone());
+            if request_layout.child_layout_ids.is_empty() {
+                bounds.size
+            } else {
+                (child_max - child_min).into()
+            }
+        } else if request_layout.child_layout_ids.is_empty() {
+            bounds.size
         } else {
             for child_layout_id in &request_layout.child_layout_ids {
                 let child_bounds = window.layout_bounds(*child_layout_id);
@@ -2129,6 +2171,8 @@ impl Element for Div {
             (child_max - child_min).into()
         };
 
+        let scroll_bounce = self.interactivity.scroll_bounce.clone();
+        let scroll_max = self.interactivity.scroll_max.clone();
         self.interactivity.prepaint(
             global_id,
             inspector_id,
@@ -2136,7 +2180,11 @@ impl Element for Div {
             content_size,
             window,
             cx,
-            |style, scroll_offset, hitbox, window, cx| {
+            |style, mut scroll_offset, hitbox, window, cx| {
+                if let Some(bounce) = scroll_bounce.as_ref() {
+                    let maximum = scroll_max.as_ref().map_or(px(0.), |maximum| maximum.get().y);
+                    scroll_offset.y += bounce.offset(scroll_offset.y, maximum, window, cx);
+                }
                 // skip children
                 if style.display == Display::None {
                     return hitbox;
@@ -2233,6 +2281,113 @@ pub(crate) struct AriaProperties {
     pub(crate) column_count: Option<usize>,
 }
 
+/// An element's accessibility properties, allocated once one of them is set.
+///
+/// Few elements set any, and an [`Interactivity`] moves with its element
+/// through every call of its builder, so the properties' 300-odd bytes stay
+/// out of it until they are needed. Reads see every property unset until
+/// then.
+#[derive(Default)]
+pub(crate) struct SparseAria(Option<Box<AriaProperties>>);
+
+static NO_ARIA_PROPERTIES: AriaProperties = AriaProperties {
+    disabled: false,
+    author_id: None,
+    label: None,
+    description: None,
+    keyshortcuts: None,
+    selected: None,
+    expanded: None,
+    toggled: None,
+    numeric_value: None,
+    min_numeric_value: None,
+    max_numeric_value: None,
+    numeric_value_step: None,
+    value: None,
+    placeholder: None,
+    orientation: None,
+    level: None,
+    position_in_set: None,
+    size_of_set: None,
+    row_index: None,
+    column_index: None,
+    row_count: None,
+    column_count: None,
+};
+
+impl Deref for SparseAria {
+    type Target = AriaProperties;
+
+    fn deref(&self) -> &AriaProperties {
+        self.0.as_deref().unwrap_or(&NO_ARIA_PROPERTIES)
+    }
+}
+
+impl DerefMut for SparseAria {
+    fn deref_mut(&mut self) -> &mut AriaProperties {
+        self.0.get_or_insert_with(Default::default)
+    }
+}
+
+/// A list one pointer wide that allocates nothing while it is empty.
+///
+/// An [`Interactivity`] holds a score of listener lists, nearly all empty on
+/// any one element, and moves with its element through every call of its
+/// builder; as `Vec`s they were over 400 of its bytes, copied every time.
+// A boxed `Vec` is one pointer where a `Vec` is three, which is the point;
+// only a list that has something in it pays the second allocation.
+#[allow(clippy::box_collection)]
+pub(crate) struct SparseList<T>(Option<Box<Vec<T>>>);
+
+impl<T> Default for SparseList<T> {
+    fn default() -> Self {
+        SparseList(None)
+    }
+}
+
+impl<T: Clone> Clone for SparseList<T> {
+    fn clone(&self) -> Self {
+        SparseList(self.0.clone())
+    }
+}
+
+impl<T> SparseList<T> {
+    pub(crate) fn push(&mut self, item: T) {
+        self.0.get_or_insert_with(Default::default).push(item);
+    }
+
+    /// Takes every item out, leaving the list empty.
+    pub(crate) fn drain(&mut self, _: std::ops::RangeFull) -> std::vec::IntoIter<T> {
+        mem::take(self).into_iter()
+    }
+}
+
+impl<T> Deref for SparseList<T> {
+    type Target = [T];
+
+    fn deref(&self) -> &[T] {
+        self.0.as_deref().map_or(&[], Vec::as_slice)
+    }
+}
+
+impl<T> IntoIterator for SparseList<T> {
+    type Item = T;
+    type IntoIter = std::vec::IntoIter<T>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.map(|items| *items).unwrap_or_default().into_iter()
+    }
+}
+
+impl<'a, T> IntoIterator for &'a SparseList<T> {
+    type Item = &'a T;
+    type IntoIter = std::slice::Iter<'a, T>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
 /// The interactivity struct. Powers all of the general-purpose
 /// interactivity in the `Div` element.
 #[derive(Default)]
@@ -2250,48 +2405,51 @@ pub struct Interactivity {
     pub(crate) focusable: bool,
     pub(crate) tracked_focus_handle: Option<FocusHandle>,
     pub(crate) tracked_scroll_handle: Option<ScrollHandle>,
-    pub(crate) scroll_anchor: Option<ScrollAnchor>,
+    pub(crate) scroll_anchor: Option<Box<ScrollAnchor>>,
     pub(crate) scroll_offset: Option<Rc<RefCell<Point<Pixels>>>>,
-    /// How far the content can scroll, as of this frame's prepaint.
-    pub(crate) scroll_max: Point<Pixels>,
-    pub(crate) ongoing_scroll: Option<Rc<RefCell<OngoingScroll>>>,
+    pub(crate) scroll_bounce: Option<crate::scroll_bounce::ScrollBounce>,
+    pub(crate) ongoing_scroll: Option<Rc<Cell<OngoingScroll>>>,
+    pub(crate) scroll_max: Option<Rc<Cell<Point<Pixels>>>>,
+    /// Kept out of `Style`: a tuning is per scroll container, and `Style` is rebuilt and
+    /// refined for every element on every frame, so a 32-byte field there is paid app-wide.
+    pub(crate) scroll_axis_lock: Option<ScrollAxisLock>,
     pub(crate) group: Option<SharedString>,
     /// The base style of the element, before any modifications are applied
     /// by focus, active, etc.
-    pub base_style: Box<StyleRefinement>,
+    pub base_style: StyleRefinement,
     pub(crate) focus_style: Option<Box<StyleRefinement>>,
     pub(crate) in_focus_style: Option<Box<StyleRefinement>>,
     pub(crate) focus_visible_style: Option<Box<StyleRefinement>>,
     pub(crate) hover_style: Option<Box<StyleRefinement>>,
-    pub(crate) group_hover_style: Option<GroupStyle>,
+    pub(crate) group_hover_style: Option<Box<GroupStyle>>,
     pub(crate) active_style: Option<Box<StyleRefinement>>,
-    pub(crate) group_active_style: Option<GroupStyle>,
-    pub(crate) drag_over_styles: Vec<(
+    pub(crate) group_active_style: Option<Box<GroupStyle>>,
+    pub(crate) drag_over_styles: SparseList<(
         TypeId,
         Box<dyn Fn(&dyn Any, &mut Window, &mut App) -> StyleRefinement>,
     )>,
-    pub(crate) group_drag_over_styles: Vec<(TypeId, GroupStyle)>,
-    pub(crate) mouse_down_listeners: Vec<MouseDownListener>,
-    pub(crate) mouse_up_listeners: Vec<MouseUpListener>,
-    pub(crate) mouse_pressure_listeners: Vec<MousePressureListener>,
-    pub(crate) mouse_move_listeners: Vec<MouseMoveListener>,
-    pub(crate) mouse_exit_listeners: Vec<MouseExitListener>,
-    pub(crate) file_drop_exit_listeners: Vec<FileDropExitListener>,
-    pub(crate) scroll_listeners: Vec<ScrollListener>,
-    pub(crate) pinch_listeners: Vec<PinchListener>,
-    pub(crate) back_gesture_listeners: Vec<BackGestureListener>,
-    pub(crate) key_down_listeners: Vec<KeyDownListener>,
-    pub(crate) key_up_listeners: Vec<KeyUpListener>,
-    pub(crate) modifiers_changed_listeners: Vec<ModifiersChangedListener>,
-    pub(crate) action_listeners: Vec<(TypeId, ActionListener)>,
-    pub(crate) drop_listeners: Vec<(TypeId, DropListener)>,
+    pub(crate) group_drag_over_styles: SparseList<(TypeId, GroupStyle)>,
+    pub(crate) mouse_down_listeners: SparseList<MouseDownListener>,
+    pub(crate) mouse_up_listeners: SparseList<MouseUpListener>,
+    pub(crate) mouse_pressure_listeners: SparseList<MousePressureListener>,
+    pub(crate) mouse_move_listeners: SparseList<MouseMoveListener>,
+    pub(crate) mouse_exit_listeners: SparseList<MouseExitListener>,
+    pub(crate) file_drop_exit_listeners: SparseList<FileDropExitListener>,
+    pub(crate) scroll_listeners: SparseList<ScrollListener>,
+    pub(crate) pinch_listeners: SparseList<PinchListener>,
+    pub(crate) back_gesture_listeners: SparseList<BackGestureListener>,
+    pub(crate) key_down_listeners: SparseList<KeyDownListener>,
+    pub(crate) key_up_listeners: SparseList<KeyUpListener>,
+    pub(crate) modifiers_changed_listeners: SparseList<ModifiersChangedListener>,
+    pub(crate) action_listeners: SparseList<(TypeId, ActionListener)>,
+    pub(crate) drop_listeners: SparseList<(TypeId, DropListener)>,
     pub(crate) can_drop_predicate: Option<CanDropPredicate>,
-    pub(crate) click_listeners: Vec<ClickListener>,
-    pub(crate) aux_click_listeners: Vec<ClickListener>,
-    pub(crate) drag_listener: Option<DragListener>,
+    pub(crate) click_listeners: SparseList<ClickListener>,
+    pub(crate) aux_click_listeners: SparseList<ClickListener>,
+    pub(crate) drag_listener: Option<Box<DragListener>>,
     pub(crate) hover_listener: Option<Box<dyn Fn(&bool, &mut Window, &mut App)>>,
     pub(crate) hover_listener_mode: HoverListenerMode,
-    pub(crate) tooltip_builder: Option<TooltipBuilder>,
+    pub(crate) tooltip_builder: Option<Box<TooltipBuilder>>,
     pub(crate) tooltip_show_delay: Option<Duration>,
     pub(crate) window_control: Option<WindowControlArea>,
     pub(crate) hitbox_behavior: HitboxBehavior,
@@ -2300,11 +2458,11 @@ pub struct Interactivity {
     pub(crate) tab_stop: bool,
 
     pub(crate) a11y_action_listeners:
-        Vec<(accesskit::Action, crate::window::a11y::A11yActionListener)>,
+        SparseList<(accesskit::Action, crate::window::a11y::A11yActionListener)>,
     pub(crate) a11y_synthetic_children: Option<Box<dyn FnOnce(&mut crate::A11ySubtreeBuilder)>>,
     pub(crate) report_active_descendant_focus: bool,
     pub(crate) override_role: Option<accesskit::Role>,
-    pub(crate) aria: AriaProperties,
+    pub(crate) aria: SparseAria,
 
     #[cfg(any(feature = "inspector", debug_assertions))]
     pub(crate) source_location: Option<&'static core::panic::Location<'static>>,
@@ -2329,10 +2487,10 @@ impl Interactivity {
             cx,
             |inspector_state: &mut Option<DivInspectorState>, _window| {
                 if let Some(inspector_state) = inspector_state {
-                    self.base_style = inspector_state.base_style.clone();
+                    self.base_style = (*inspector_state.base_style).clone();
                 } else {
                     *inspector_state = Some(DivInspectorState {
-                        base_style: self.base_style.clone(),
+                        base_style: Box::new(self.base_style.clone()),
                         bounds: Default::default(),
                         content_size: Default::default(),
                     })
@@ -2380,12 +2538,21 @@ impl Interactivity {
 
                 if let Some(scroll_handle) = self.tracked_scroll_handle.as_ref() {
                     let scroll_handle_state = scroll_handle.0.borrow();
+                    // What the handle is asked to do (scroll to an item, to the
+                    // bottom) takes effect as this element prepaints, so the
+                    // view drawing it depends on the handle.
+                    crate::window::view_retention::dependencies::note_state_read(
+                        &scroll_handle_state.requests,
+                    );
+                    self.scroll_bounce = Some(scroll_handle_state.scroll_bounce.clone());
                     self.scroll_offset = Some(scroll_handle_state.offset.clone());
                     self.ongoing_scroll = Some(scroll_handle_state.ongoing_scroll.clone());
+                    self.scroll_max = Some(scroll_handle_state.max_offset.clone());
                 } else if (self.base_style.overflow.x == Some(Overflow::Scroll)
                     || self.base_style.overflow.y == Some(Overflow::Scroll))
                     && let Some(element_state) = element_state.as_mut()
                 {
+                    self.scroll_bounce = Some(element_state.scroll_bounce.get_or_insert_with(Default::default).clone());
                     self.scroll_offset = Some(
                         element_state
                             .scroll_offset
@@ -2395,7 +2562,13 @@ impl Interactivity {
                     self.ongoing_scroll = Some(
                         element_state
                             .ongoing_scroll
-                            .get_or_insert_with(|| Rc::new(RefCell::new(OngoingScroll::default())))
+                            .get_or_insert_with(Rc::default)
+                            .clone(),
+                    );
+                    self.scroll_max = Some(
+                        element_state
+                            .scroll_max
+                            .get_or_insert_with(Rc::default)
                             .clone(),
                     );
                 }
@@ -2492,37 +2665,69 @@ impl Interactivity {
                     }
                 }
 
-                window.with_text_style(style.text_style().cloned(), |window| {
-                    window.with_content_mask(
-                        style.overflow_mask(bounds, window.rem_size()),
-                        |window| {
-                            let hitbox = if self.should_insert_hitbox(&style, window, cx) {
-                                Some(window.insert_hitbox(bounds, self.hitbox_behavior))
-                            } else {
-                                None
-                            };
+                // Opacity is applied while the element prepaints as well as
+                // while it paints: a cached view nested inside compares the
+                // opacity it inherits with the last frame's to decide whether
+                // it can be reused.
+                window.with_element_opacity(style.opacity, |window| {
+                    window.with_text_style(style.text_style().cloned(), |window| {
+                        style.with_overflow(bounds, window,
+                            |window| {
+                                let hitbox = if self.should_insert_hitbox(&style, window, cx) {
+                                    Some(window.insert_hitbox(bounds, self.hitbox_behavior))
+                                } else {
+                                    None
+                                };
+                                // With view retention on, the group is also
+                                // found while what is inside it prepaints,
+                                // where a view nested inside compares the
+                                // groups it resolved with the last frame's.
+                                let prepaint_group = match (&self.group, &hitbox) {
+                                    (Some(group), Some(hitbox)) if cx.view_retention() => {
+                                        window
+                                            .view_retention
+                                            .prepaint_groups
+                                            .push_group(group.clone(), hitbox.id);
+                                        Some(group)
+                                    }
+                                    _ => None,
+                                };
 
-                            // Window prepaint checks whether the active tooltip is still hovered
-                            // after this, so it needs the bounds from this frame rather than the
-                            // ones from when the tooltip was scheduled.
-                            if self.tooltip_builder.is_some()
-                                && let Some(hitbox) = hitbox.as_ref()
-                                && let Some(element_state) = element_state.as_mut()
-                            {
-                                element_state
-                                    .tooltip_source_bounds
-                                    .get_or_insert_with(Default::default)
-                                    .set(hitbox.bounds.intersect(&hitbox.content_mask.bounds));
-                            }
+                                // Window prepaint checks whether the active
+                                // tooltip is still hovered after this, so it
+                                // needs the bounds from this frame rather than
+                                // the ones from when the tooltip was scheduled.
+                                if self.tooltip_builder.is_some()
+                                    && let Some(hitbox) = hitbox.as_ref()
+                                    && let Some(element_state) = element_state.as_mut()
+                                {
+                                    element_state
+                                        .tooltip_source_bounds
+                                        .get_or_insert_with(Default::default)
+                                        .set(hitbox.bounds.intersect(&hitbox.content_mask.bounds));
+                                }
 
-                            let scroll_offset =
-                                self.clamp_scroll_position(bounds, &style, window, cx);
-                            let result = window.with_element_opacity(style.opacity, |window| {
-                                f(&style, scroll_offset, hitbox, window, cx)
-                            });
-                            (result, element_state)
-                        },
-                    )
+                                let scroll_offset =
+                                    self.clamp_scroll_position(bounds, &style, window, cx);
+                                // Glass mode is applied as the element paints,
+                                // and with view retention on also while it
+                                // prepaints, for a view nested inside to
+                                // compare with the last frame's.
+                                let glass_content = window.glass_content;
+                                if let Some(glass) = style.glass_content
+                                    && cx.view_retention()
+                                {
+                                    window.glass_content = glass;
+                                }
+                                let result = f(&style, scroll_offset, hitbox, window, cx);
+                                window.glass_content = glass_content;
+                                if let Some(group) = prepaint_group {
+                                    window.view_retention.prepaint_groups.pop_group(group);
+                                }
+                                (result, element_state)
+                            },
+                        )
+                    })
                 })
             },
         )
@@ -2557,7 +2762,7 @@ impl Interactivity {
     }
 
     fn clamp_scroll_position(
-        &mut self,
+        &self,
         bounds: Bounds<Pixels>,
         style: &Style,
         window: &mut Window,
@@ -2570,6 +2775,9 @@ impl Interactivity {
 
         if let Some(scroll_offset) = self.scroll_offset.as_ref() {
             let mut scroll_to_bottom = false;
+            // Where the handle had the element in the last frame, which is
+            // what tells a view that read it whether it moved or resized.
+            let mut bounds_before = bounds;
             if let Some(scroll_handle) = self.tracked_scroll_handle.as_ref() {
                 {
                     let mut scroll_handle_state = scroll_handle.0.borrow_mut();
@@ -2577,7 +2785,7 @@ impl Interactivity {
                     // Scrolling to an item needs this frame's bounds and overflow.
                     // What the handle remembers is from the last frame, and is
                     // empty the first time the element is drawn.
-                    scroll_handle_state.bounds = bounds;
+                    bounds_before = mem::replace(&mut scroll_handle_state.bounds, bounds);
                     scroll_to_bottom = mem::take(&mut scroll_handle_state.scroll_to_bottom);
                 }
                 scroll_handle.scroll_to_active_item();
@@ -2610,6 +2818,7 @@ impl Interactivity {
             // Clamp scroll offset in case scroll max is smaller now (e.g., if children
             // were removed or the bounds became larger).
             let mut scroll_offset = scroll_offset.borrow_mut();
+            let offset_before = *scroll_offset;
 
             scroll_offset.x = scroll_offset.x.clamp(-scroll_max.x, px(0.));
             if scroll_to_bottom {
@@ -2618,14 +2827,23 @@ impl Interactivity {
                 scroll_offset.y = scroll_offset.y.clamp(-scroll_max.y, px(0.));
             }
 
-            if let Some(mut scroll_handle_state) = tracked_scroll_handle {
-                scroll_handle_state.max_offset = scroll_max;
-                scroll_handle_state.bounds = bounds;
-            }
-            let scroll_offset = *scroll_offset;
-            self.scroll_max = scroll_max;
+            // Publish the live bounds so the paint-time wheel listener can tell an event it
+            // actually consumed from one that ran into the end of the content. Covers the
+            // untracked case too, where there is no `ScrollHandle` to read from.
+            let max_before = self.scroll_max.as_ref().map(|cell| cell.replace(scroll_max));
 
-            scroll_offset
+            if let Some(scroll_handle_state) = tracked_scroll_handle {
+                // Views that read the handle are built again only when what
+                // they read changed; see `ScrollHandleState::version`.
+                let changed = bounds_before.size != bounds.size
+                    || *scroll_offset != offset_before
+                    || max_before != Some(scroll_max);
+                let moved = bounds_before.origin != bounds.origin;
+                scroll_handle_state.version.bump_if(changed);
+                scroll_handle_state.placement.bump_if(moved);
+            }
+
+            *scroll_offset
         } else {
             Point::default()
         }
@@ -2665,8 +2883,6 @@ impl Interactivity {
                         .record_debug_bounds(debug_selector.clone(), bounds);
                 }
 
-                self.paint_hover_group_handler(window, cx);
-
                 if style.visibility == Visibility::Hidden {
                     return ((), element_state);
                 }
@@ -2679,8 +2895,7 @@ impl Interactivity {
                 window.with_element_opacity(style.opacity, |window| {
                     style.paint(bounds, window, cx, |window: &mut Window, cx: &mut App| {
                         window.with_text_style(style.text_style().cloned(), |window| {
-                            window.with_content_mask(
-                                style.overflow_mask(bounds, window.rem_size()),
+                            style.with_overflow(bounds, window,
                                 |window| {
                                     window.with_tab_group(tab_group, |window| {
                                         // Register the container's own focus handle *inside* its
@@ -2711,7 +2926,7 @@ impl Interactivity {
                                             }
 
                                             if let Some(group) = self.group.clone() {
-                                                GroupHitboxes::push(group, hitbox.id, cx);
+                                                GroupHitboxes::push(group, hitbox.id, window);
                                             }
 
                                             if let Some(area) = self.window_control {
@@ -2721,13 +2936,20 @@ impl Interactivity {
                                                 );
                                             }
 
+                                            // Registered ahead of the user's own listeners so
+                                            // that bubble dispatch (reverse registration order)
+                                            // gives `on_scroll_wheel` first refusal: a handler
+                                            // that stops propagation now prevents the scroll
+                                            // instead of merely observing one that already
+                                            // happened, and `propagate_scroll_at_bounds_only`
+                                            // cannot swallow the element's own handlers.
+                                            self.paint_scroll_listener(hitbox, &style, window, cx);
                                             self.paint_mouse_listeners(
                                                 hitbox,
                                                 element_state.as_mut(),
                                                 window,
                                                 cx,
                                             );
-                                            self.paint_scroll_listener(hitbox, &style, window, cx);
                                         }
 
                                         self.paint_keyboard_listeners(window, cx);
@@ -2747,7 +2969,18 @@ impl Interactivity {
                                             }
                                         }
 
+                                        // Paint children. In glass mode mark them as glass
+                                        // content so their fills preserve the backdrop alpha
+                                        // (rounded edges don't punch through the glass).
+                                        // `Some` overrides the inherited state (`Some(false)`
+                                        // turns glass back off for an opaque subtree); `None`
+                                        // inherits whatever the ancestors established.
+                                        let prev_glass_content = window.glass_content;
+                                        if let Some(glass_content) = style.glass_content {
+                                            window.glass_content = glass_content;
+                                        }
                                         f(&style, window, cx);
+                                        window.glass_content = prev_glass_content;
 
                                         if let Some(_hitbox) = hitbox {
                                             #[cfg(any(feature = "inspector", debug_assertions))]
@@ -2758,7 +2991,7 @@ impl Interactivity {
                                             );
 
                                             if let Some(group) = self.group.as_ref() {
-                                                GroupHitboxes::pop(group, cx);
+                                                GroupHitboxes::pop(group, window);
                                             }
                                         }
                                     })
@@ -2988,7 +3221,6 @@ impl Interactivity {
             || self.base_style.mouse_cursor.is_some()
             || cx.active_drag.is_some() && !self.drag_over_styles.is_empty()
         {
-            let hitbox = hitbox.clone();
             let hover_state = self.hover_style.as_ref().and_then(|_| {
                 element_state
                     .as_ref()
@@ -2996,45 +3228,48 @@ impl Interactivity {
                     .cloned()
             });
             let current_view = window.current_view();
+            // The window's hit test is recomputed against this frame's
+            // hitboxes just before paint, so this snapshot is the hover state
+            // of the frame the listener belongs to. Comparing against it
+            // detects transitions without persistent element state, so hover
+            // styling re-renders on transitions (and only on transitions)
+            // even for elements without an id. Several mouse moves can
+            // dispatch against the same frame, so update the snapshot after
+            // each transition rather than comparing every event against the
+            // state at paint time.
+            let was_hovered = hitbox.is_hovered(window);
 
-            window.on_mouse_event(move |_: &MouseMoveEvent, phase, window, cx| {
-                let hovered = hitbox.is_hovered(window);
-                let was_hovered = hover_state
-                    .as_ref()
-                    .is_some_and(|state| state.borrow().element);
-                if phase == DispatchPhase::Capture && hovered != was_hovered {
-                    if let Some(hover_state) = &hover_state {
-                        hover_state.borrow_mut().element = hovered;
-                        cx.notify(current_view);
-                    }
-                }
+            window.on_hover_transition(HoverListener {
+                hitbox: hitbox.id,
+                was_hovered,
+                hover_state,
+                group: false,
+                view: current_view,
             });
         }
 
         if let Some(group_hover) = self.group_hover_style.as_ref() {
-            if let Some(group_hitbox_id) = GroupHitboxes::get(&group_hover.group, cx) {
+            if let Some(group_hitbox_id) = GroupHitboxes::get(&group_hover.group, window) {
                 let hover_state = element_state
                     .as_ref()
                     .and_then(|element| element.hover_state.as_ref())
                     .cloned();
                 let current_view = window.current_view();
+                // Paint-time snapshot, updated per observed transition; see
+                // the element-hover listener above.
+                let was_group_hovered = group_hitbox_id.is_hovered(window);
 
-                window.on_mouse_event(move |_: &MouseMoveEvent, phase, window, cx| {
-                    let group_hovered = group_hitbox_id.is_hovered(window);
-                    let was_group_hovered = hover_state
-                        .as_ref()
-                        .is_some_and(|state| state.borrow().group);
-                    if phase == DispatchPhase::Capture && group_hovered != was_group_hovered {
-                        if let Some(hover_state) = &hover_state {
-                            hover_state.borrow_mut().group = group_hovered;
-                            cx.notify(current_view);
-                        }
-                    }
+                window.on_hover_transition(HoverListener {
+                    hitbox: group_hitbox_id,
+                    was_hovered: was_group_hovered,
+                    hover_state,
+                    group: true,
+                    view: current_view,
                 });
             }
         }
 
-        let drag_cursor_style = self.base_style.as_ref().mouse_cursor;
+        let drag_cursor_style = self.base_style.mouse_cursor;
 
         let mut drag_listener = mem::take(&mut self.drag_listener);
         let drop_listeners = mem::take(&mut self.drop_listeners);
@@ -3260,9 +3495,7 @@ impl Interactivity {
                                             listener(&mouse_click, window, cx);
                                         }
                                     }
-                                    MouseButton::Right
-                                    | MouseButton::Middle
-                                    | MouseButton::Navigate(_) => {
+                                    _ => {
                                         for listener in &aux_click_listeners {
                                             listener(&mouse_click, window, cx);
                                         }
@@ -3384,37 +3617,15 @@ impl Interactivity {
                 .get_or_insert_with(Default::default)
                 .clone();
 
-            {
-                let active_state = active_state.clone();
-                window.on_mouse_event(move |_: &MouseUpEvent, phase, window, _cx| {
-                    if phase == DispatchPhase::Capture && active_state.borrow().is_clicked() {
-                        *active_state.borrow_mut() = ElementClickedState::default();
-                        window.refresh();
-                    }
-                });
-            }
-
-            {
-                let active_group_hitbox = self
-                    .group_active_style
-                    .as_ref()
-                    .and_then(|group_active| GroupHitboxes::get(&group_active.group, cx));
-                let hitbox = hitbox.clone();
-                window.on_mouse_event(move |_: &MouseDownEvent, phase, window, _cx| {
-                    if phase == DispatchPhase::Bubble && !window.default_prevented() {
-                        let group_hovered = active_group_hitbox
-                            .is_some_and(|group_hitbox_id| group_hitbox_id.is_hovered(window));
-                        let element_hovered = hitbox.is_hovered(window);
-                        if group_hovered || element_hovered {
-                            *active_state.borrow_mut() = ElementClickedState {
-                                group: group_hovered,
-                                element: element_hovered,
-                            };
-                            window.refresh();
-                        }
-                    }
-                });
-            }
+            let active_group_hitbox = self
+                .group_active_style
+                .as_ref()
+                .and_then(|group_active| GroupHitboxes::get(&group_active.group, window));
+            window.on_press_transition(ActiveListener {
+                clicked_state: active_state,
+                hitbox: hitbox.id,
+                group_hitbox: active_group_hitbox,
+            });
         }
     }
 
@@ -3450,24 +3661,6 @@ impl Interactivity {
         }
     }
 
-    fn paint_hover_group_handler(&self, window: &mut Window, cx: &mut App) {
-        let group_hitbox = self
-            .group_hover_style
-            .as_ref()
-            .and_then(|group_hover| GroupHitboxes::get(&group_hover.group, cx));
-
-        if let Some(group_hitbox) = group_hitbox {
-            let was_hovered = group_hitbox.is_hovered(window);
-            let current_view = window.current_view();
-            window.on_mouse_event(move |_: &MouseMoveEvent, phase, window, cx| {
-                let hovered = group_hitbox.is_hovered(window);
-                if phase == DispatchPhase::Capture && hovered != was_hovered {
-                    cx.notify(current_view);
-                }
-            });
-        }
-    }
-
     fn paint_scroll_listener(
         &self,
         hitbox: &Hitbox,
@@ -3476,52 +3669,77 @@ impl Interactivity {
         _cx: &mut App,
     ) {
         if let Some(scroll_offset) = self.scroll_offset.clone() {
+            let scroll_bounce = self.scroll_bounce.clone();
+            let extent = hitbox.bounds.size.height;
             let ongoing_scroll = self.ongoing_scroll.clone();
+            let scroll_max = self.scroll_max.clone();
             let overflow = style.overflow;
             let allow_concurrent_scroll = style.allow_concurrent_scroll;
             let restrict_scroll_to_axis = style.restrict_scroll_to_axis;
+            let scroll_axis_lock = self.scroll_axis_lock.unwrap_or(ScrollAxisLock::BALANCED);
+            let propagate_scroll_at_bounds_only = style.propagate_scroll_at_bounds_only;
             let line_height = window.line_height();
             let hitbox = hitbox.clone();
             let current_view = window.current_view();
-            let scroll_max = self.scroll_max;
+            let scroll_versions = self.tracked_scroll_handle.as_ref().map(|handle| {
+                let state = handle.0.borrow();
+                (state.version.clone(), state.requests.clone())
+            });
             window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
                 if phase == DispatchPhase::Bubble && hitbox.should_handle_scroll(window) {
                     let mut scroll_offset = scroll_offset.borrow_mut();
                     let old_scroll_offset = *scroll_offset;
                     let mut delta = event.delta.pixel_delta(line_height);
 
+                    let mut locked_axis = None;
                     if restrict_scroll_to_axis
                         && event.delta.precise()
                         && let Some(ongoing_scroll) = &ongoing_scroll
                     {
-                        ongoing_scroll
-                            .borrow_mut()
-                            .filter(&mut delta, event.touch_phase);
+                        let mut gesture = ongoing_scroll.get();
+                        if event.modifiers.shift && overflow.x == Overflow::Scroll {
+                            // Shift names the axis outright. Platforms only remap the axes for
+                            // line-based wheels, so a Shift-modified trackpad swipe arrives with
+                            // its magnitude still on whichever axis the fingers moved along.
+                            let magnitude = if delta.x.abs() > delta.y.abs() {
+                                delta.x
+                            } else {
+                                delta.y
+                            };
+                            delta = point(magnitude, Pixels::ZERO);
+                            gesture.lock_to(Axis::Horizontal, event.touch_phase);
+                        } else {
+                            gesture.filter(&scroll_axis_lock, &mut delta, event.touch_phase);
+                        }
+                        locked_axis = gesture.axis();
+                        ongoing_scroll.set(gesture);
                     }
 
+                    // A container that scrolls one way takes the *other* axis's delta as a
+                    // fallback, which is the only way a wheel with no horizontal notch can
+                    // drive a horizontal strip. It is wrong for a trackpad: both axes are
+                    // already there, so remapping turns a sideways swipe into vertical travel
+                    // on every frame the platform happens to report an exact zero on the minor
+                    // axis. Restricting to the gesture's axis opts out of it entirely.
+                    let cross_axis_wheel_fallback =
+                        !restrict_scroll_to_axis && !event.delta.precise();
                     let mut delta_x = match overflow.x {
                         Overflow::Scroll if !delta.x.is_zero() => delta.x,
                         Overflow::Scroll
-                            if !restrict_scroll_to_axis && overflow.y != Overflow::Scroll =>
+                            if cross_axis_wheel_fallback && overflow.y != Overflow::Scroll =>
                         {
                             delta.y
                         }
-                        Overflow::Visible
-                        | Overflow::Clip
-                        | Overflow::Hidden
-                        | Overflow::Scroll => Pixels::ZERO,
+                        _ => Pixels::ZERO,
                     };
                     let mut delta_y = match overflow.y {
                         Overflow::Scroll if !delta.y.is_zero() => delta.y,
                         Overflow::Scroll
-                            if !restrict_scroll_to_axis && overflow.x != Overflow::Scroll =>
+                            if cross_axis_wheel_fallback && overflow.x != Overflow::Scroll =>
                         {
                             delta.x
                         }
-                        Overflow::Visible
-                        | Overflow::Clip
-                        | Overflow::Hidden
-                        | Overflow::Scroll => Pixels::ZERO,
+                        _ => Pixels::ZERO,
                     };
                     if !allow_concurrent_scroll && !delta_x.is_zero() && !delta_y.is_zero() {
                         if delta_x.abs() > delta_y.abs() {
@@ -3530,15 +3748,60 @@ impl Interactivity {
                             delta_x = Pixels::ZERO;
                         }
                     }
-                    // A stationary axis may have a programmatic offset for the next layout.
-                    if !delta_y.is_zero() {
-                        scroll_offset.y = (scroll_offset.y + delta_y).clamp(-scroll_max.y, px(0.));
+                    // Clamp here rather than leaving it to the next prepaint: whether the offset
+                    // actually changed is the signal for `propagate_scroll_at_bounds_only`, and
+                    // an unclamped offset reports movement even at the end of the content.
+                    if let Some(scroll_max) = scroll_max.as_ref().map(|scroll_max| scroll_max.get())
+                    {
+                        scroll_offset.x =
+                            (scroll_offset.x + delta_x).clamp(-scroll_max.x, Pixels::ZERO);
+                        scroll_offset.y =
+                            (scroll_offset.y + delta_y).clamp(-scroll_max.y, Pixels::ZERO);
+                    } else {
+                        scroll_offset.x += delta_x;
+                        scroll_offset.y += delta_y;
                     }
-                    if !delta_x.is_zero() {
-                        scroll_offset.x = (scroll_offset.x + delta_x).clamp(-scroll_max.x, px(0.));
+
+                    if let Some(bounce) = scroll_bounce.as_ref()
+                        && let Some(maximum) = scroll_max.as_ref().map(|maximum| maximum.get())
+                        && maximum.y > px(0.)
+                        && (delta_y != px(0.) || matches!(event.touch_phase, TouchPhase::Ended | TouchPhase::Cancelled))
+                    {
+                        let excess = delta_y - (scroll_offset.y - old_scroll_offset.y);
+                        window.queue_scroll_bounce(bounce, excess, extent, event, current_view, cx);
                     }
-                    if *scroll_offset != old_scroll_offset {
-                        cx.notify(current_view);
+
+                    let moved = *scroll_offset != old_scroll_offset;
+                    if moved {
+                        match &scroll_versions {
+                            // The view drawing the element depends on the
+                            // handle's requests, and views reading the
+                            // handle on its version: they are built without
+                            // the view being notified.
+                            Some((version, requests)) => {
+                                version.bump();
+                                requests.bump();
+                                window.show_state_change(true, current_view, cx);
+                            }
+                            None => cx.notify(current_view),
+                        }
+                    }
+                    if propagate_scroll_at_bounds_only {
+                        // A gesture locked to the horizontal axis stays with a horizontal
+                        // scroller for its whole duration, even once the content runs out.
+                        // The asymmetry with the vertical axis is deliberate: vertical is the
+                        // ambient axis of almost every layout, so a vertical gesture that
+                        // exhausts a nested list should carry on in the document behind it,
+                        // which is what every platform does. Horizontal has no such ambient
+                        // meaning — chaining a sideways flick that reached the end of a long
+                        // line hands it to an ancestor that only scrolls vertically, and the
+                        // document jumps mid-swipe. Pushing hard enough on the other axis is
+                        // what releases the gesture: the filter unlocks, and the event chains.
+                        let owns_gesture =
+                            locked_axis == Some(Axis::Horizontal) && overflow.x == Overflow::Scroll;
+                        if moved || owns_gesture {
+                            cx.stop_propagation();
+                        }
                     }
                 }
             });
@@ -3596,7 +3859,7 @@ impl Interactivity {
         if !cx.has_active_drag() {
             if let Some(group_hover) = self.group_hover_style.as_ref() {
                 let is_group_hovered =
-                    if let Some(group_hitbox_id) = GroupHitboxes::get(&group_hover.group, cx) {
+                    if let Some(group_hitbox_id) = GroupHitboxes::get(&group_hover.group, window) {
                         !window.last_input_was_touch() && group_hitbox_id.is_hovered(window)
                     } else if let Some(element_state) = element_state.as_ref() {
                         !window.last_input_was_touch()
@@ -3644,7 +3907,7 @@ impl Interactivity {
                 if can_drop {
                     for (state_type, group_drag_style) in &self.group_drag_over_styles {
                         if let Some(group_hitbox_id) =
-                            GroupHitboxes::get(&group_drag_style.group, cx)
+                            GroupHitboxes::get(&group_drag_style.group, window)
                             && *state_type == drag.value.as_ref().type_id()
                             && group_hitbox_id.is_hovered(window)
                         {
@@ -3783,7 +4046,9 @@ pub struct InteractiveElementState {
     /// blur). `None` means no activation key is pending.
     pub(crate) pending_keyboard_down: Option<Rc<RefCell<Option<u64>>>>,
     pub(crate) scroll_offset: Option<Rc<RefCell<Point<Pixels>>>>,
-    ongoing_scroll: Option<Rc<RefCell<OngoingScroll>>>,
+    pub(crate) scroll_bounce: Option<crate::scroll_bounce::ScrollBounce>,
+    ongoing_scroll: Option<Rc<Cell<OngoingScroll>>>,
+    scroll_max: Option<Rc<Cell<Point<Pixels>>>>,
     pub(crate) active_tooltip: Option<Rc<RefCell<Option<ActiveTooltip>>>>,
     /// The bounds of the element's hitbox in the latest prepaint, used to check whether a pending
     /// or visible tooltip is still hovered after the element has moved.
@@ -3802,7 +4067,7 @@ pub struct ElementClickedState {
 }
 
 impl ElementClickedState {
-    fn is_clicked(&self) -> bool {
+    pub(crate) fn is_clicked(&self) -> bool {
         self.group || self.element
     }
 }
@@ -4213,30 +4478,72 @@ fn handle_tooltip_check_visible_and_update(
     active_tooltip.borrow().is_some()
 }
 
+/// The group containers (see [`InteractiveElement::group`]) around what is
+/// being painted, innermost last per name, which `group_hover`,
+/// `group_active` and `group_drag_over` find a group's hitbox in.
+///
+/// A scratch stack each paint fills and empties, kept by the window. It was
+/// an app global, but every push, pop and lookup of a global counts as a
+/// write to it with view retention on, which built every view with a group
+/// style again whenever any group container was painted after it. What a
+/// view resolved a group to is recorded instead; see
+/// [`crate::window::view_retention`].
 #[derive(Default)]
-struct GroupHitboxes(FxHashMap<SharedString, SmallVec<[HitboxId; 1]>>);
-
-impl Global for GroupHitboxes {}
+pub(crate) struct GroupHitboxes(FxHashMap<SharedString, SmallVec<[HitboxId; 1]>>);
 
 impl GroupHitboxes {
-    fn get(name: &SharedString, cx: &mut App) -> Option<HitboxId> {
-        cx.default_global::<Self>()
-            .0
+    /// The innermost container of each group around what is being drawn.
+    pub(crate) fn tops(&self) -> Vec<(SharedString, HitboxId)> {
+        self.0
+            .iter()
+            .filter_map(|(name, stack)| Some((name.clone(), *stack.last()?)))
+            .collect()
+    }
+
+    /// Stacks the containers `tops` names, as [`Self::tops`] gave them.
+    pub(crate) fn of_tops(tops: &[(SharedString, HitboxId)]) -> Self {
+        Self(
+            tops.iter()
+                .map(|(name, hitbox)| (name.clone(), smallvec::smallvec![*hitbox]))
+                .collect(),
+        )
+    }
+
+    pub(crate) fn top(&self, name: &SharedString) -> Option<HitboxId> {
+        self.0
             .get(name)
             .and_then(|bounds_stack| bounds_stack.last())
-            .cloned()
+            .copied()
     }
 
-    fn push(name: SharedString, hitbox_id: HitboxId, cx: &mut App) {
-        cx.default_global::<Self>()
-            .0
-            .entry(name)
-            .or_default()
-            .push(hitbox_id);
+    pub(crate) fn push_group(&mut self, name: SharedString, hitbox_id: HitboxId) {
+        self.0.entry(name).or_default().push(hitbox_id);
     }
 
-    fn pop(name: &SharedString, cx: &mut App) {
-        cx.default_global::<Self>().0.get_mut(name).unwrap().pop();
+    pub(crate) fn pop_group(&mut self, name: &SharedString) {
+        if let Some(stack) = self.0.get_mut(name) {
+            stack.pop();
+            // The window keeps this map for its whole life and `tops` walks
+            // every key for each retained view it paints, so a name left with
+            // an empty stack would cost every later frame something forever.
+            if stack.is_empty() {
+                self.0.remove(name);
+            }
+        }
+    }
+
+    pub(crate) fn get(name: &SharedString, window: &mut Window) -> Option<HitboxId> {
+        let hitbox = window.group_hitboxes.top(name);
+        crate::window::view_retention::note_group_read(window, name, hitbox);
+        hitbox
+    }
+
+    pub(crate) fn push(name: SharedString, hitbox_id: HitboxId, window: &mut Window) {
+        window.group_hitboxes.push_group(name, hitbox_id);
+    }
+
+    pub(crate) fn pop(name: &SharedString, window: &mut Window) {
+        window.group_hitboxes.pop_group(name);
     }
 }
 
@@ -4386,13 +4693,41 @@ impl ScrollAnchor {
 #[derive(Default, Debug)]
 struct ScrollHandleState {
     offset: Rc<RefCell<Point<Pixels>>>,
-    ongoing_scroll: Rc<RefCell<OngoingScroll>>,
+    scroll_bounce: crate::scroll_bounce::ScrollBounce,
+    ongoing_scroll: Rc<Cell<OngoingScroll>>,
     bounds: Bounds<Pixels>,
-    max_offset: Point<Pixels>,
+    /// Shared so the paint-time scroll listener can clamp against the live bounds. Written
+    /// during prepaint, read while dispatching a wheel event later in the same frame.
+    max_offset: Rc<Cell<Point<Pixels>>>,
     child_bounds: ChildBounds,
     scroll_to_bottom: bool,
     overflow: Point<Overflow>,
     active_item: Option<ScrollActiveItem>,
+    /// Bumped whenever what the handle answers changes, so that a view that
+    /// read it is built again rather than drawn from the last frame, with
+    /// view retention on.
+    version: crate::window::view_retention::dependencies::StateVersion,
+    /// Bumped only when the handle is asked to scroll (to an item, to the
+    /// bottom, to an offset), which the element tracking it carries out as it
+    /// prepaints: the view drawing that element depends on this rather than
+    /// on `version`, which the element's own prepaint bumps whenever it moves
+    /// or resizes, and which would otherwise build the view on the frame
+    /// after every one it was built in somewhere else.
+    requests: crate::window::view_retention::dependencies::StateVersion,
+    /// Bumped when the element and its children only moved together, which
+    /// changes where the handle says they are in the window and nothing it
+    /// says of them relative to each other: only a view that read where they
+    /// are ([`ScrollHandle::bounds`], [`ScrollHandle::bounds_for_item`])
+    /// depends on it.
+    placement: crate::window::view_retention::dependencies::StateVersion,
+}
+
+/// Whether `now` is `before` moved by `by`, element for element.
+fn translated(before: &[Bounds<Pixels>], now: &[Bounds<Pixels>], by: Point<Pixels>) -> bool {
+    before.len() == now.len()
+        && before.iter().zip(now).all(|(before, now)| {
+            before.size == now.size && before.origin + by == now.origin
+        })
 }
 
 #[derive(Debug)]
@@ -4499,6 +4834,19 @@ enum ScrollStrategy {
     Top,
 }
 
+impl crate::window::view_retention::PositionedState for RefCell<ScrollHandleState> {
+    fn translate(&self, by: Point<Pixels>) {
+        let mut state = self.borrow_mut();
+        state.bounds.origin += by;
+        match &mut state.child_bounds {
+            ChildBounds::Explicit(children) => {
+                for child in children { child.origin += by; }
+            }
+            ChildBounds::Uniform(children) => children.first.origin += by,
+        }
+    }
+}
+
 /// A handle to the scrollable aspects of an element.
 /// Used for accessing scroll state, like the current scroll offset,
 /// and for mutating the scroll state, like scrolling to a specific child.
@@ -4513,7 +4861,11 @@ impl Default for ScrollHandle {
 
 impl ScrollHandle {
     pub(super) fn set_uniform_children(&self, children: UniformChildBounds) {
-        self.0.borrow_mut().child_bounds = ChildBounds::Uniform(children);
+        let mut state = self.0.borrow_mut();
+        if !matches!(state.child_bounds, ChildBounds::Uniform(previous) if previous == children) {
+            state.child_bounds = ChildBounds::Uniform(children);
+            state.version.bump();
+        }
     }
 
     /// Construct a new scroll handle.
@@ -4523,12 +4875,49 @@ impl ScrollHandle {
 
     /// Get the current scroll offset.
     pub fn offset(&self) -> Point<Pixels> {
+        self.note_read();
         *self.0.borrow().offset.borrow()
+    }
+
+    pub(crate) fn note_read(&self) {
+        crate::window::view_retention::dependencies::note_state_read(&self.0.borrow().version);
+    }
+
+    /// Notes a read of where the element and its children are in the
+    /// window, which depends on where it is drawn as well.
+    fn note_placement_read(&self) {
+        let state = self.0.borrow();
+        crate::window::view_retention::dependencies::note_state_read(&state.version);
+        crate::window::view_retention::dependencies::note_state_read(&state.placement);
+    }
+
+    /// Marks what the handle answers changed, for state kept beside it (a
+    /// uniform list's item size) that its readers read through it.
+    pub(crate) fn mark_changed(&self) {
+        self.0.borrow().version.bump();
+    }
+
+    /// Marks the handle asked to scroll, as a uniform list asked to scroll
+    /// to an item is, which the element tracking it carries out as it
+    /// prepaints: the view drawing that element is built again.
+    pub(crate) fn note_scroll_request(&self) {
+        let state = self.0.borrow();
+        state.version.bump();
+        state.requests.bump();
+    }
+
+    /// Marks the handle changed if its offset is no longer `before`, for an
+    /// element that moved it without going through the handle.
+    pub(crate) fn changed_if_moved_from(&self, before: Point<Pixels>) {
+        let state = self.0.borrow();
+        let moved = *state.offset.borrow() != before;
+        state.version.bump_if(moved);
     }
 
     /// Get the maximum scroll offset.
     pub fn max_offset(&self) -> Point<Pixels> {
-        self.0.borrow().max_offset
+        self.note_read();
+        self.0.borrow().max_offset.get()
     }
 
     /// Get the top child that's scrolled into view.
@@ -4541,30 +4930,54 @@ impl ScrollHandle {
         self.logical_scroll_bottom().0
     }
 
+    /// The size of the viewport the content scrolls in. Unlike
+    /// [`Self::bounds`], it does not say where the viewport is in the window,
+    /// so with view retention on a view that read it is not built again
+    /// because the scroller moved, only when the viewport changed size.
+    pub fn viewport_size(&self) -> Size<Pixels> {
+        self.note_read();
+        self.0.borrow().bounds.size
+    }
+
     /// Return the bounds into which this child is painted
     pub fn bounds(&self) -> Bounds<Pixels> {
+        self.note_placement_read();
         self.0.borrow().bounds
     }
 
     /// Get the bounds for a specific child.
     pub fn bounds_for_item(&self, ix: usize) -> Option<Bounds<Pixels>> {
+        self.note_placement_read();
         self.0.borrow().child_bounds.get(ix)
     }
 
     /// Update [ScrollHandleState]'s active item for scrolling to in prepaint
     pub fn scroll_to_item(&self, ix: usize) {
-        let mut state = self.0.borrow_mut();
-        state.active_item = Some(ScrollActiveItem {
+        self.set_active_item(ScrollActiveItem {
             index: ix,
             strategy: ScrollStrategy::default(),
         });
     }
 
+    /// Asks the next prepaint to scroll `item` into view, marking the handle
+    /// changed only if that is a new request: the element tracking the handle
+    /// has to be prepainted for it to take effect.
+    fn set_active_item(&self, item: ScrollActiveItem) {
+        let mut state = self.0.borrow_mut();
+        let changed = state.active_item.is_none_or(|active| {
+            active.index != item.index
+                || mem::discriminant(&active.strategy) != mem::discriminant(&item.strategy)
+        });
+        state.scroll_bounce.clear();
+        state.active_item = Some(item);
+        state.version.bump_if(changed);
+        state.requests.bump_if(changed);
+    }
+
     /// Update [ScrollHandleState]'s active item for scrolling to in prepaint
     /// This scrolls the minimal amount to ensure that the child is the first visible element
     pub fn scroll_to_top_of_item(&self, ix: usize) {
-        let mut state = self.0.borrow_mut();
-        state.active_item = Some(ScrollActiveItem {
+        self.set_active_item(ScrollActiveItem {
             index: ix,
             strategy: ScrollStrategy::Top,
         });
@@ -4579,6 +4992,7 @@ impl ScrollHandle {
         let Some(active_item) = state.active_item else {
             return;
         };
+        let offset_before = *state.offset.borrow();
 
         let active_item = match state.child_bounds.get(active_item.index) {
             Some(bounds) => {
@@ -4619,12 +5033,18 @@ impl ScrollHandle {
             None => Some(active_item),
         };
         state.active_item = active_item;
+        let moved = *state.offset.borrow() != offset_before;
+        state.version.bump_if(moved);
     }
 
     /// Scrolls to the bottom.
     pub fn scroll_to_bottom(&self) {
         let mut state = self.0.borrow_mut();
+        let changed = !state.scroll_to_bottom;
+        state.scroll_bounce.clear();
         state.scroll_to_bottom = true;
+        state.version.bump_if(changed);
+        state.requests.bump_if(changed);
     }
 
     /// Set the offset explicitly. The offset is the distance from the top left of the
@@ -4632,21 +5052,28 @@ impl ScrollHandle {
     /// As you scroll further down the offset becomes more negative.
     pub fn set_offset(&self, position: Point<Pixels>) {
         let state = self.0.borrow();
+        state.scroll_bounce.clear();
+        let changed = *state.offset.borrow() != position;
         *state.offset.borrow_mut() = position;
+        state.version.bump_if(changed);
+        state.requests.bump_if(changed);
     }
 
     /// Get the logical scroll top, based on a child index and a pixel offset.
     pub fn logical_scroll_top(&self) -> (usize, Pixels) {
+        self.note_read();
         self.0.borrow().logical_position(ViewportEdge::Top)
     }
 
     /// Get the logical scroll bottom, based on a child index and a pixel offset.
     pub fn logical_scroll_bottom(&self) -> (usize, Pixels) {
+        self.note_read();
         self.0.borrow().logical_position(ViewportEdge::Bottom)
     }
 
     /// Get the count of children for scrollable item.
     pub fn children_count(&self) -> usize {
+        self.note_read();
         self.0.borrow().child_bounds.len()
     }
 }
@@ -4656,10 +5083,61 @@ mod tests {
     use super::*;
     use crate::{
         AnyWindowHandle, AppContext as _, Context, GestureTuning, InputEvent, IntoElement,
-        Keystroke, Modifiers, MouseMoveEvent, ScrollDelta, TestAppContext, TouchEvent, TouchId,
-        WindowHandle, canvas, util::FluentBuilder as _,
+        Keystroke, Modifiers, MouseMoveEvent, PlatformInput, ScrollDelta, TestAppContext,
+        TouchEvent, TouchId, canvas, size,
+        util::FluentBuilder as _,
     };
-    use std::{cell::Cell, rc::Weak};
+    use std::cell::Cell;
+    use std::rc::Weak;
+
+    /// A group whose containers have all been popped leaves no entry behind,
+    /// so the map holds only the groups around what is being drawn.
+    #[test]
+    fn popped_groups_leave_no_entries() {
+        let mut groups = GroupHitboxes::default();
+        let hitbox = HitboxId::placeholder();
+        for row in 0..100 {
+            let name = SharedString::from(format!("row-{row}"));
+            groups.push_group(name.clone(), hitbox);
+            groups.push_group(name.clone(), hitbox);
+            groups.pop_group(&name);
+            assert_eq!(groups.top(&name), Some(hitbox));
+            groups.pop_group(&name);
+            assert_eq!(groups.top(&name), None);
+        }
+        assert!(groups.0.is_empty());
+        assert!(groups.tops().is_empty());
+
+        groups.push_group("outer".into(), hitbox);
+        groups.push_group("inner".into(), hitbox);
+        groups.pop_group(&"inner".into());
+        assert_eq!(groups.tops(), vec![(SharedString::from("outer"), hitbox)]);
+    }
+
+    /// Empty listener lists and unset accessibility properties take a
+    /// pointer each and allocate nothing, and read as empty; the first item
+    /// or property set is kept and read back.
+    #[test]
+    fn sparse_interactivity_parts_read_as_empty_until_set() {
+        let mut interactivity = Interactivity::default();
+        assert!(interactivity.click_listeners.is_empty());
+        assert!(interactivity.click_listeners.0.is_none());
+        assert!(interactivity.aria.label.is_none());
+        assert!(interactivity.aria.0.is_none());
+        assert_eq!(
+            mem::size_of::<SparseList<ClickListener>>(),
+            mem::size_of::<usize>()
+        );
+
+        interactivity.on_click(|_, _, _| {});
+        interactivity.aria.label = Some("Send".into());
+        assert_eq!(interactivity.click_listeners.len(), 1);
+        assert_eq!(interactivity.aria.label.as_deref(), Some("Send"));
+
+        let drained: Vec<_> = interactivity.click_listeners.drain(..).collect();
+        assert_eq!(drained.len(), 1);
+        assert!(interactivity.click_listeners.is_empty());
+    }
 
     struct GroupHoverTestView {
         render_count: Rc<Cell<usize>>,
@@ -4763,12 +5241,16 @@ mod tests {
     struct HoverListenerLayoutTestView {
         target_left: Pixels,
         hover_transitions: Rc<RefCell<Vec<bool>>>,
+        mouse_moves: Rc<Cell<usize>>,
     }
 
     impl Render for HoverListenerLayoutTestView {
         fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
             let hover_transitions = self.hover_transitions.clone();
-            div().relative().size_full().child(
+            let mouse_moves = self.mouse_moves.clone();
+            div().relative().size_full().on_mouse_move(move |_, _, _| {
+                mouse_moves.set(mouse_moves.get() + 1);
+            }).child(
                 div()
                     .id("hover-target")
                     .absolute()
@@ -4793,6 +5275,7 @@ mod tests {
             move |_, _| HoverListenerLayoutTestView {
                 target_left: px(40.),
                 hover_transitions,
+                mouse_moves: Rc::new(Cell::new(0)),
             }
         });
         let any_window = AnyWindowHandle::from(window);
@@ -4826,6 +5309,68 @@ mod tests {
     }
 
     #[gpui::test]
+    fn default_hover_listener_updates_after_resize_without_mouse_move(cx: &mut TestAppContext) {
+        let hover_transitions = Rc::new(RefCell::new(Vec::new()));
+        let mouse_moves = Rc::new(Cell::new(0));
+        let window = cx.add_window({
+            let hover_transitions = hover_transitions.clone();
+            let mouse_moves = mouse_moves.clone();
+            move |_, _| HoverListenerLayoutTestView {
+                target_left: px(0.),
+                hover_transitions,
+                mouse_moves,
+            }
+        });
+        let any_window = AnyWindowHandle::from(window);
+        let pointer = point(px(10.), px(10.));
+        cx.update_window(any_window, |_, window, cx| {
+            window.draw(cx).clear(cx);
+            window.simulate_mouse_move(pointer, cx);
+        })
+        .unwrap();
+        assert_eq!(*hover_transitions.borrow(), [true]);
+
+        let initial_mouse_moves = mouse_moves.get();
+        assert!(initial_mouse_moves > 0);
+        cx.simulate_window_resize(any_window, size(px(400.), px(300.)));
+        cx.update_window(any_window, |_, window, cx| {
+            assert_eq!(window.mouse_position(), pointer);
+            window.draw(cx).clear(cx);
+            assert_eq!(window.mouse_position(), pointer);
+        })
+        .unwrap();
+        assert_eq!(*hover_transitions.borrow(), [true]);
+        assert_eq!(mouse_moves.get(), initial_mouse_moves);
+
+        let pointer = point(px(15.), px(10.));
+        cx.update_window(any_window, |_, window, cx| window.simulate_mouse_move(pointer, cx))
+            .unwrap();
+        let initial_mouse_moves = mouse_moves.get();
+        cx.simulate_window_scale_factor_change(any_window, 1.5);
+        cx.update_window(any_window, |_, window, cx| {
+            assert_eq!(window.mouse_position(), pointer);
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+        assert_eq!(*hover_transitions.borrow(), [true]);
+        assert_eq!(mouse_moves.get(), initial_mouse_moves);
+
+        window
+            .update(cx, |view, _, cx| {
+                view.target_left = px(40.);
+                cx.notify();
+            })
+            .unwrap();
+        cx.update_window(any_window, |_, window, cx| {
+            window.draw(cx).clear(cx);
+            assert_eq!(window.mouse_position(), pointer);
+        })
+        .unwrap();
+        assert_eq!(*hover_transitions.borrow(), [true, false]);
+        assert_eq!(mouse_moves.get(), initial_mouse_moves);
+    }
+
+    #[gpui::test]
     fn default_hover_listener_ends_after_key_press(cx: &mut TestAppContext) {
         let hover_transitions = Rc::new(RefCell::new(Vec::new()));
         let window = cx.add_window({
@@ -4833,6 +5378,7 @@ mod tests {
             move |_, _| HoverListenerLayoutTestView {
                 target_left: px(0.),
                 hover_transitions,
+                mouse_moves: Rc::new(Cell::new(0)),
             }
         });
         let any_window = AnyWindowHandle::from(window);
@@ -4940,6 +5486,7 @@ mod tests {
             move |_, _| HoverListenerLayoutTestView {
                 target_left: px(0.),
                 hover_transitions,
+                mouse_moves: Rc::new(Cell::new(0)),
             }
         });
         let any_window = AnyWindowHandle::from(window);
@@ -5180,12 +5727,12 @@ mod tests {
             .update_window(any_window, |_, window, cx| {
                 window.dispatch_event(
                     TouchEvent {
+                        timestamp: None,
                         id: touch_id,
                         phase: TouchPhase::Started,
                         position: touch_position,
                         predicted_position: None,
                         force: None,
-                        timestamp: None,
                     }
                     .to_platform_input(),
                     cx,
@@ -5207,12 +5754,12 @@ mod tests {
             .update_window(any_window, |_, window, cx| {
                 window.dispatch_event(
                     TouchEvent {
+                        timestamp: None,
                         id: touch_id,
                         phase: TouchPhase::Moved,
                         position: moved_position,
                         predicted_position: None,
                         force: None,
-                        timestamp: None,
                     }
                     .to_platform_input(),
                     cx,
@@ -5229,12 +5776,12 @@ mod tests {
             .update_window(any_window, |_, window, cx| {
                 window.dispatch_event(
                     TouchEvent {
+                        timestamp: None,
                         id: touch_id,
                         phase: TouchPhase::Ended,
                         position: moved_position,
                         predicted_position: None,
                         force: None,
-                        timestamp: None,
                     }
                     .to_platform_input(),
                     cx,
@@ -5623,12 +6170,12 @@ mod tests {
             .update_window(any_window, |_, window, cx| {
                 window.draw(cx).clear(cx);
                 let started = TouchEvent {
+                    timestamp: None,
                     id: TouchId(1),
                     phase: TouchPhase::Started,
                     position: point(px(75.), px(75.)),
                     force: None,
                     predicted_position: None,
-                    timestamp: None,
                 };
                 window.dispatch_event(started.clone().to_platform_input(), cx);
                 assert_eq!(*mouse_down_out_count.borrow(), 0);
@@ -5682,12 +6229,12 @@ mod tests {
                 for (phase, vertical_position) in samples {
                     window.dispatch_event(
                         TouchEvent {
+                            timestamp: None,
                             id,
                             phase,
                             position: point(px(75.), px(vertical_position)),
                             predicted_position: None,
                             force: None,
-                            timestamp: None,
                         }
                         .to_platform_input(),
                         cx,
@@ -5827,6 +6374,112 @@ mod tests {
             window.draw(cx).clear(cx);
         })
         .unwrap();
+    }
+
+    struct PressStateTestView;
+
+    impl Render for PressStateTestView {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().child(
+                div()
+                    .id("press-target")
+                    .size(px(20.))
+                    .bg(crate::black())
+                    .hover(|style| style.bg(crate::green()))
+                    .active(|style| style.bg(crate::yellow())),
+            )
+        }
+    }
+
+    /// Draws the window and returns the background the press target was painted with.
+    fn press_target_background(
+        cx: &mut TestAppContext,
+        window: AnyWindowHandle,
+    ) -> crate::Background {
+        cx.update_window(window, |_, window, cx| {
+            window.draw(cx).clear(cx);
+            let scene = &window.rendered_frame.scene;
+            let mut painted = crate::Scene::default();
+            painted.replay(0..scene.len(), scene);
+            painted.finish();
+            let width = crate::ScaledPixels::from(20. * window.scale_factor());
+            let targets = painted
+                .quads
+                .iter()
+                .filter(|quad| quad.bounds.size.width == width)
+                .map(|quad| quad.background)
+                .collect::<Vec<_>>();
+            assert_eq!(targets.len(), 1, "one quad paints the press target");
+            targets[0]
+        })
+        .unwrap()
+    }
+
+    /// Entering an element with hover styling notifies its view, a press on it
+    /// marks it active, and a mouse up clears that, through the listeners such
+    /// elements register every frame.
+    #[gpui::test]
+    fn hover_and_press_listeners_drive_hover_and_active_styles(cx: &mut TestAppContext) {
+        let window = cx.add_window(|_, _| PressStateTestView);
+        let window = AnyWindowHandle::from(window);
+        let inside = point(px(10.), px(10.));
+        cx.update_window(window, |_, window, cx| {
+            window.draw(cx).clear(cx);
+            window.simulate_mouse_move(point(px(100.), px(100.)), cx);
+        })
+        .unwrap();
+        assert_eq!(
+            press_target_background(cx, window),
+            crate::Background::from(crate::black())
+        );
+
+        let notified = cx
+            .update_window(window, |_, window, cx| {
+                window.simulate_mouse_move(inside, cx);
+                window.invalidator.is_dirty()
+            })
+            .unwrap();
+        assert!(notified, "entering the element notifies its view");
+        assert_eq!(
+            press_target_background(cx, window),
+            crate::Background::from(crate::green())
+        );
+
+        cx.update_window(window, |_, window, cx| {
+            window.dispatch_event(
+                MouseDownEvent {
+                    position: inside,
+                    button: MouseButton::Left,
+                    click_count: 1,
+                    ..Default::default()
+                }
+                .to_platform_input(),
+                cx,
+            );
+        })
+        .unwrap();
+        assert_eq!(
+            press_target_background(cx, window),
+            crate::Background::from(crate::yellow())
+        );
+
+        cx.update_window(window, |_, window, cx| {
+            window.dispatch_event(
+                MouseUpEvent {
+                    position: inside,
+                    button: MouseButton::Left,
+                    click_count: 1,
+                    ..Default::default()
+                }
+                .to_platform_input(),
+                cx,
+            );
+        })
+        .unwrap();
+        assert_eq!(
+            press_target_background(cx, window),
+            crate::Background::from(crate::green())
+        );
     }
 
     fn key_down(cx: &mut TestAppContext, window: AnyWindowHandle, key: &str) {
@@ -6013,6 +6666,229 @@ mod tests {
         key_up(&mut cx, window, "cmd-enter");
 
         assert!(clicks.borrow().is_empty(), "clicks: {:?}", clicks.borrow());
+    }
+
+    struct HoverRenderCountView {
+        renders: Rc<Cell<usize>>,
+    }
+
+    impl Render for HoverRenderCountView {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            self.renders.set(self.renders.get() + 1);
+            div().size_full().child(
+                div()
+                    .absolute()
+                    .left(px(100.))
+                    .top(px(100.))
+                    .w(px(100.))
+                    .h(px(100.))
+                    .flex()
+                    .group("hover-test-group")
+                    .child(
+                        // Deliberately no id: hover styling must still update
+                        // through transition-triggered re-renders.
+                        div()
+                            .w(px(50.))
+                            .h(px(100.))
+                            .hover(|style| style.opacity(0.5)),
+                    )
+                    .child(
+                        // Deliberately no id: group hover must notify only on
+                        // group transitions, not on every mouse move inside
+                        // the hovered group.
+                        div()
+                            .w(px(50.))
+                            .h(px(100.))
+                            .group_hover("hover-test-group", |style| style.opacity(0.5)),
+                    ),
+            )
+        }
+    }
+
+    /// Hover and group-hover styles on elements without an id re-render the
+    /// view exactly once per hover transition. Regression test for id-less
+    /// `group_hover` elements re-rendering on every mouse move while their
+    /// group was hovered (a full-window redraw per mouse event), and for
+    /// id-less `hover` elements never triggering a re-render at all.
+    #[gpui::test]
+    fn hover_transitions_rerender_once_without_element_id(cx: &mut TestAppContext) {
+        let renders: Rc<Cell<usize>> = Rc::new(Cell::new(0));
+        let window = cx.open_window(size(px(400.), px(400.)), {
+            let renders = renders.clone();
+            move |_, _| HoverRenderCountView { renders }
+        });
+        cx.run_until_parked();
+
+        let mut move_mouse = |x: f32, y: f32| {
+            window
+                .update(cx, |_, window, cx| {
+                    window.dispatch_event(
+                        PlatformInput::MouseMove(MouseMoveEvent {
+                            position: point(px(x), px(y)),
+                            pressed_button: None,
+                            modifiers: Modifiers::default(),
+                        }),
+                        cx,
+                    );
+                })
+                .unwrap();
+            cx.run_until_parked();
+        };
+
+        // Prime input modality and mouse position outside the group.
+        move_mouse(10., 10.);
+        let base = renders.get();
+
+        // Moving around outside the group does not re-render.
+        move_mouse(20., 10.);
+        move_mouse(30., 20.);
+        assert_eq!(renders.get(), base, "moves outside the group re-rendered");
+
+        // Entering the group (over the id-less hover child) re-renders once.
+        move_mouse(110., 150.);
+        assert_eq!(
+            renders.get(),
+            base + 1,
+            "hover transition did not re-render exactly once"
+        );
+
+        // Moving within the hovered child/group does not re-render again.
+        move_mouse(120., 150.);
+        move_mouse(115., 160.);
+        move_mouse(125., 145.);
+        assert_eq!(
+            renders.get(),
+            base + 1,
+            "moves inside the hovered group re-rendered"
+        );
+
+        // Crossing onto the group_hover child re-renders once (hover child
+        // un-hovers); moving within it stays quiet.
+        move_mouse(175., 150.);
+        let after_cross = renders.get();
+        assert!(
+            after_cross > base + 1,
+            "crossing between children did not re-render"
+        );
+        move_mouse(180., 155.);
+        move_mouse(170., 160.);
+        assert_eq!(
+            renders.get(),
+            after_cross,
+            "moves inside the hovered group_hover child re-rendered"
+        );
+
+        // Leaving the group re-renders again.
+        move_mouse(10., 10.);
+        assert!(
+            renders.get() > after_cross,
+            "leaving the group did not re-render"
+        );
+    }
+
+    struct HoverWidthView {
+        group_hover: bool,
+        measured_width: Rc<Cell<Pixels>>,
+    }
+
+    impl Render for HoverWidthView {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            let measured_width = self.measured_width.clone();
+            let group_hover = self.group_hover;
+            div().size_full().child(
+                div()
+                    .absolute()
+                    .left(px(100.))
+                    .top(px(100.))
+                    .group("hover-width-group")
+                    .on_children_prepainted(move |bounds, _, _| {
+                        if let Some(first) = bounds.first() {
+                            measured_width.set(first.size.width);
+                        }
+                    })
+                    .child(
+                        div()
+                            .id("hover-width-target")
+                            .w(px(50.))
+                            .h(px(100.))
+                            .when(!group_hover, |element| {
+                                element.hover(|style| style.w(px(60.)))
+                            })
+                            .when(group_hover, |element| {
+                                element.group_hover("hover-width-group", |style| style.w(px(60.)))
+                            }),
+                    ),
+            )
+        }
+    }
+
+    fn assert_hover_state_tracks_enter_and_leave_between_draws(
+        group_hover: bool,
+        cx: &mut TestAppContext,
+    ) {
+        let measured_width: Rc<Cell<Pixels>> = Rc::new(Cell::new(px(0.)));
+        let window = cx.open_window(size(px(400.), px(400.)), {
+            let measured_width = measured_width.clone();
+            move |_, _| HoverWidthView {
+                group_hover,
+                measured_width,
+            }
+        });
+        cx.run_until_parked();
+
+        let mouse_move = |x: f32, y: f32| {
+            PlatformInput::MouseMove(MouseMoveEvent {
+                position: point(px(x), px(y)),
+                pressed_button: None,
+                modifiers: Modifiers::default(),
+            })
+        };
+
+        window
+            .update(cx, |_, window, cx| {
+                window.dispatch_event(mouse_move(10., 10.), cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(measured_width.get(), px(50.));
+
+        window
+            .update(cx, |_, window, cx| {
+                window.dispatch_event(mouse_move(125., 150.), cx);
+                window.dispatch_event(mouse_move(10., 10.), cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            measured_width.get(),
+            px(50.),
+            "a leave dispatched against the same frame as the enter was missed"
+        );
+
+        window
+            .update(cx, |_, window, cx| {
+                window.dispatch_event(mouse_move(125., 150.), cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(measured_width.get(), px(60.));
+    }
+
+    /// A fast sweep can deliver the enter and the leave against the same
+    /// rendered frame (mouse events outpace redraws). The listener must diff
+    /// each event against the last observed state, not a snapshot frozen at
+    /// paint time: with a frozen snapshot the leave compares equal to it and
+    /// is dropped, stranding the layout-time hover flag until the element
+    /// happens to repaint. Regression test for hover styling sticking to
+    /// transcript rows while sweeping the mouse across them quickly.
+    #[gpui::test]
+    fn hover_state_tracks_enter_and_leave_between_draws(cx: &mut TestAppContext) {
+        assert_hover_state_tracks_enter_and_leave_between_draws(false, cx);
+    }
+
+    #[gpui::test]
+    fn group_hover_state_tracks_enter_and_leave_between_draws(cx: &mut TestAppContext) {
+        assert_hover_state_tracks_enter_and_leave_between_draws(true, cx);
     }
 
     /// Two sibling tab groups, each a focusable container that is *not* itself a
@@ -6208,150 +7084,70 @@ mod tests {
     }
 
     #[gpui::test]
-    fn test_render_after_a_scroll_wheel_event_reads_a_clamped_offset(cx: &mut TestAppContext) {
-        struct Strip {
+    fn test_a_scroll_container_that_resizes_or_moves_tells_what_read_its_handle(
+        cx: &mut TestAppContext,
+    ) {
+        struct Frame {
             scroll_handle: ScrollHandle,
-            item_count: usize,
-            offsets_seen_in_render: Rc<RefCell<Vec<Pixels>>>,
+            left: Rc<Cell<Pixels>>,
+            width: Rc<Cell<Pixels>>,
         }
 
-        impl Render for Strip {
+        impl Render for Frame {
             fn render(
                 &mut self,
                 _window: &mut Window,
                 _cx: &mut Context<Self>,
             ) -> impl IntoElement {
-                self.offsets_seen_in_render
-                    .borrow_mut()
-                    .push(self.scroll_handle.offset().x);
                 div().size_full().child(
                     div()
-                        .id("strip")
-                        .flex()
+                        .id("scroller")
+                        .ml(self.left.get())
                         .h(px(20.))
-                        .w(px(100.))
+                        .w(self.width.get())
                         .overflow_x_scroll()
-                        .track_scroll(&self.scroll_handle)
-                        .children(
-                            (0..self.item_count).map(|_| div().flex_none().w(px(40.)).h_full()),
-                        ),
+                        .track_scroll(&self.scroll_handle),
                 )
             }
         }
 
-        let scroll = |cx: &mut TestAppContext, window: WindowHandle<Strip>, delta_x: f32| {
-            window
-                .update(cx, |_, window, cx| {
-                    window.dispatch_event(
-                        ScrollEvent {
-                            position: point(px(50.), px(10.)),
-                            delta: ScrollDelta::Pixels(point(px(delta_x), px(0.))),
-                            ..Default::default()
-                        }
-                        .to_platform_input(),
-                        cx,
-                    );
-                })
-                .unwrap();
-            cx.run_until_parked();
-        };
-
-        // (items, wheel delta, offset afterwards, offsets the view's render
-        // read). A scroll that doesn't move the offset doesn't re-render.
-        for (item_count, delta_x, expected, rendered) in [
-            // Two 40px items fit the 100px strip, so it can't scroll at all.
-            (2, 40., px(0.), &[][..]),
-            (2, -40., px(0.), &[]),
-            // Five 40px items overflow it by 100px.
-            (5, 40., px(0.), &[]),
-            (5, -500., px(-100.), &[px(-100.)]),
-            (5, -30., px(-30.), &[px(-30.)]),
-        ] {
-            let scroll_handle = ScrollHandle::new();
-            let offsets_seen_in_render = Rc::new(RefCell::new(Vec::new()));
-            let window = cx.open_window(size(px(200.), px(100.)), {
-                let scroll_handle = scroll_handle.clone();
-                let offsets_seen_in_render = offsets_seen_in_render.clone();
-                move |_, _| Strip {
+        let scroll_handle = ScrollHandle::new();
+        let left = Rc::new(Cell::new(px(0.)));
+        let width = Rc::new(Cell::new(px(100.)));
+        let window: AnyWindowHandle = cx
+            .add_window({
+                let (scroll_handle, left, width) =
+                    (scroll_handle.clone(), left.clone(), width.clone());
+                move |_, _| Frame {
                     scroll_handle,
-                    item_count,
-                    offsets_seen_in_render,
+                    left,
+                    width,
                 }
-            });
-            cx.run_until_parked();
-            offsets_seen_in_render.borrow_mut().clear();
+            })
+            .into();
+        let mut draw = || {
+            cx.update_window(window, |_, window, cx| {
+                window.refresh();
+                window.draw(cx).clear(cx)
+            })
+            .unwrap();
+            let state = scroll_handle.0.borrow();
+            (state.version.get(), state.placement.get())
+        };
+        draw();
+        let (version, placement) = draw();
 
-            scroll(cx, window, delta_x);
+        // Nothing scrolls and the content still fits, so only the bounds
+        // the handle remembers from the last frame tell the two apart.
+        width.set(px(60.));
+        let (resized_version, resized_placement) = draw();
+        assert_ne!(resized_version, version);
+        assert_eq!(resized_placement, placement);
 
-            assert_eq!(
-                *offsets_seen_in_render.borrow(),
-                rendered,
-                "{item_count} items, scrolled by {delta_x}px"
-            );
-            assert_eq!(scroll_handle.offset().x, expected);
-
-            if expected == px(-100.) {
-                offsets_seen_in_render.borrow_mut().clear();
-                scroll(cx, window, -40.);
-                assert!(offsets_seen_in_render.borrow().is_empty());
-                assert_eq!(scroll_handle.offset().x, expected);
-            }
-        }
-    }
-
-    #[gpui::test]
-    fn test_scroll_preserves_pending_offset_on_stationary_axis(cx: &mut TestAppContext) {
-        struct Viewport {
-            handle: ScrollHandle,
-            content_size: Pixels,
-        }
-
-        impl Render for Viewport {
-            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-                div().size_full().child(
-                    div()
-                        .id("viewport")
-                        .size(px(100.))
-                        .overflow_scroll()
-                        .track_scroll(&self.handle)
-                        .child(div().size(self.content_size)),
-                )
-            }
-        }
-
-        for (pending, delta, expected) in [
-            (point(0., -250.), point(-30., 0.), point(-30., -250.)),
-            (point(-250., 0.), point(0., -30.), point(-250., -30.)),
-            (point(-250., -250.), point(0., 0.), point(-250., -250.)),
-        ] {
-            let handle = ScrollHandle::new();
-            let window = cx.open_window(size(px(200.), px(200.)), |_, _| Viewport {
-                handle: handle.clone(),
-                content_size: px(200.),
-            });
-            cx.run_until_parked();
-            assert_eq!(handle.max_offset(), point(px(100.), px(100.)));
-
-            window
-                .update(cx, |view, window, cx| {
-                    view.content_size = px(400.);
-                    view.handle.set_offset(pending.map(px));
-                    cx.notify();
-                    window.dispatch_event(
-                        ScrollEvent {
-                            position: point(px(50.), px(50.)),
-                            delta: ScrollDelta::Pixels(delta.map(px)),
-                            ..Default::default()
-                        }
-                        .to_platform_input(),
-                        cx,
-                    );
-                })
-                .unwrap();
-            cx.run_until_parked();
-            assert_eq!(handle.max_offset(), point(px(300.), px(300.)));
-            assert_eq!(handle.offset(), expected.map(px));
-        }
+        left.set(px(30.));
+        let (moved_version, moved_placement) = draw();
+        assert_eq!(moved_version, resized_version);
+        assert_ne!(moved_placement, resized_placement);
     }
 
     struct ContentSizedGrid;
@@ -6391,5 +7187,539 @@ mod tests {
         assert_eq!(bounds("cell-0").origin.x, px(0.));
         assert_eq!(bounds("cell-1").origin.x, px(100.));
         assert_eq!(bounds("cell-2").origin.x, px(300.));
+    }
+
+    struct NestedScrollers {
+        outer: ScrollHandle,
+        inner: ScrollHandle,
+        chain_at_bounds_only: bool,
+    }
+
+    impl Render for NestedScrollers {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .id("outer")
+                .size(px(100.))
+                .overflow_scroll()
+                .track_scroll(&self.outer)
+                .child(
+                    div()
+                        .id("inner")
+                        .w(px(100.))
+                        .h(px(50.))
+                        .overflow_scroll()
+                        .track_scroll(&self.inner)
+                        .when(self.chain_at_bounds_only, |this| {
+                            this.propagate_scroll_at_bounds_only()
+                        })
+                        // Twice the inner viewport's height, so the inner has room to scroll.
+                        .child(div().w(px(100.)).h(px(100.))),
+                )
+                // Taller than the outer viewport, so the outer has room too.
+                .child(div().w(px(100.)).h(px(400.)))
+        }
+    }
+
+    /// Wheels twice over the nested scroller: enough to exhaust the inner's 50px of travel,
+    /// then once more. Returns (inner offset, outer offset).
+    fn scroll_nested(
+        cx: &mut TestAppContext,
+        chain_at_bounds_only: bool,
+        wheels: usize,
+    ) -> (Pixels, Pixels) {
+        let cx = cx.add_empty_window();
+        let outer = ScrollHandle::new();
+        let inner = ScrollHandle::new();
+        let (view_outer, view_inner) = (outer.clone(), inner.clone());
+        cx.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, cx| {
+            cx.new(|_| NestedScrollers {
+                outer: view_outer,
+                inner: view_inner,
+                chain_at_bounds_only,
+            })
+            .into_any_element()
+        });
+
+        for _ in 0..wheels {
+            cx.simulate_event(ScrollEvent {
+                position: point(px(10.), px(10.)),
+                delta: ScrollDelta::Pixels(point(px(0.), px(-40.))),
+                ..Default::default()
+            });
+        }
+
+        (inner.offset().y, outer.offset().y)
+    }
+
+    struct OwnHandlerScroller {
+        handle: ScrollHandle,
+    }
+
+    impl Render for OwnHandlerScroller {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .id("own")
+                .size(px(100.))
+                .overflow_scroll()
+                .track_scroll(&self.handle)
+                .on_scroll(|_, _, cx| cx.stop_propagation())
+                .child(div().w(px(100.)).h(px(400.)))
+        }
+    }
+
+    /// The built-in scroll listener is registered ahead of the element's own handlers, so
+    /// bubble dispatch (reverse registration order) gives `on_scroll_wheel` first refusal: a
+    /// handler that stops propagation prevents the scroll rather than observing one that
+    /// already happened. Upstream registers them the other way round; nested-scroll chaining
+    /// and the embedder's scroll routing both depend on this order, so it is pinned here.
+    #[gpui::test]
+    fn test_own_scroll_wheel_handler_runs_before_the_builtin_scroll(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let handle = ScrollHandle::new();
+        let view_handle = handle.clone();
+        cx.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, cx| {
+            cx.new(|_| OwnHandlerScroller {
+                handle: view_handle,
+            })
+            .into_any_element()
+        });
+
+        cx.simulate_event(ScrollEvent {
+            position: point(px(10.), px(10.)),
+            delta: ScrollDelta::Pixels(point(px(0.), px(-40.))),
+            ..Default::default()
+        });
+
+        assert_eq!(
+            handle.offset().y,
+            Pixels::ZERO,
+            "a handler that stops propagation must prevent the built-in scroll"
+        );
+    }
+
+    /// GPUI's default: the event keeps bubbling, so both scrollers move on every wheel.
+    #[gpui::test]
+    fn test_nested_scroll_propagates_by_default(cx: &mut TestAppContext) {
+        let (inner, outer) = scroll_nested(cx, false, 1);
+
+        assert_eq!(inner, px(-40.));
+        assert_eq!(outer, px(-40.), "the ancestor scrolls at the same time");
+    }
+
+    /// With the opt-in, the inner scroller consumes what it can act on and the outer stays put.
+    #[gpui::test]
+    fn test_nested_scroll_consumed_when_inner_can_move(cx: &mut TestAppContext) {
+        let (inner, outer) = scroll_nested(cx, true, 1);
+
+        assert_eq!(inner, px(-40.));
+        assert_eq!(outer, Pixels::ZERO, "the ancestor must not move");
+    }
+
+    /// ...and once the inner runs out of content, the gesture chains to the outer.
+    #[gpui::test]
+    fn test_nested_scroll_chains_once_inner_is_at_its_bound(cx: &mut TestAppContext) {
+        let (inner, outer) = scroll_nested(cx, true, 3);
+
+        assert_eq!(inner, px(-50.), "inner is clamped to its own max offset");
+        assert!(
+            outer < Pixels::ZERO,
+            "wheels the inner could not consume must reach the outer, got {outer:?}"
+        );
+    }
+
+    /// A wheel event is clamped as it is handled, not a frame later, so the offset never
+    /// transiently exceeds the scrollable range.
+    #[gpui::test]
+    fn test_scroll_offset_is_clamped_at_event_time(cx: &mut TestAppContext) {
+        let (inner, _) = scroll_nested(cx, false, 5);
+
+        assert_eq!(inner, px(-50.));
+    }
+
+    #[gpui::test]
+    fn scroll_bounce_is_opt_in_and_keeps_handle_clamped(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        let handle = ScrollHandle::new();
+        let view_handle = handle.clone();
+        cx.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, cx| {
+            cx.new(|_| OwnHandlerFreeScroller { handle: view_handle }).into_any_element()
+        });
+        let wheel = || ScrollEvent {
+            position: point(px(10.), px(10.)),
+            delta: ScrollDelta::Pixels(point(px(0.), px(60.))),
+            ..Default::default()
+        };
+        cx.simulate_event(wheel());
+        cx.update(|window, cx| {
+            let state = handle.0.borrow();
+            assert_eq!(state.scroll_bounce.offset(px(0.), px(300.), window, cx), px(0.));
+            cx.set_global(crate::ScrollEdgeBounce(true));
+        });
+        cx.simulate_event(wheel());
+        assert_eq!(handle.offset().y, px(0.));
+        cx.update(|window, cx| {
+            let state = handle.0.borrow();
+            assert!(state.scroll_bounce.offset(px(0.), px(300.), window, cx) > px(0.));
+        });
+        handle.set_offset(point(px(0.), px(-300.)));
+        let mut bottom_wheel = wheel();
+        bottom_wheel.delta = ScrollDelta::Pixels(point(px(0.), px(-60.)));
+        cx.simulate_event(bottom_wheel);
+        assert_eq!(handle.offset().y, px(-300.));
+        cx.update(|window, cx| {
+            let state = handle.0.borrow();
+            assert!(state.scroll_bounce.offset(px(-300.), px(300.), window, cx) < px(0.));
+            cx.set_reduce_motion(true);
+            assert_eq!(state.scroll_bounce.offset(px(-300.), px(300.), window, cx), px(0.));
+        });
+    }
+
+    struct OwnHandlerFreeScroller { handle: ScrollHandle }
+
+    impl Render for OwnHandlerFreeScroller {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().id("bounce-scroller").size(px(100.)).overflow_y_scroll()
+                .track_scroll(&self.handle)
+                .child(div().w(px(100.)).h(px(400.)))
+        }
+    }
+
+    #[gpui::test]
+    fn scroll_bounce_hands_feedback_to_the_ancestor(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        cx.update(|window, cx| {
+            window.activate_window();
+            cx.set_global(crate::ScrollEdgeBounce(true));
+        });
+        cx.run_until_parked();
+        let outer = ScrollHandle::new();
+        let inner = ScrollHandle::new();
+        let (view_outer, view_inner) = (outer.clone(), inner.clone());
+        cx.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, cx| {
+            cx.new(|_| NestedScrollers {
+                outer: view_outer, inner: view_inner, chain_at_bounds_only: true,
+            }).into_any_element()
+        });
+        cx.simulate_event(ScrollEvent {
+            position: point(px(10.), px(10.)),
+            delta: ScrollDelta::Pixels(point(px(0.), px(40.))),
+            ..Default::default()
+        });
+        cx.update(|window, cx| {
+            assert_eq!(inner.0.borrow().scroll_bounce.offset(px(0.), px(50.), window, cx), px(0.));
+            assert!(outer.0.borrow().scroll_bounce.offset(px(0.), px(350.), window, cx) > px(0.));
+        });
+        cx.deactivate_window();
+        cx.update(|window, cx| {
+            assert_eq!(outer.0.borrow().scroll_bounce.offset(px(0.), px(350.), window, cx), px(0.));
+        });
+    }
+
+    struct AxisLockedRegion {
+        outer: ScrollHandle,
+        inner: ScrollHandle,
+    }
+
+    impl Render for AxisLockedRegion {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .id("outer")
+                .size(px(100.))
+                .overflow_y_scroll()
+                .track_scroll(&self.outer)
+                .child(
+                    // A horizontally scrollable strip embedded in the vertical document, the
+                    // shape a code block or a wide table takes inside a transcript.
+                    div()
+                        .id("strip")
+                        .w(px(100.))
+                        .h(px(50.))
+                        .overflow_x_scroll()
+                        .track_scroll(&self.inner)
+                        .scroll_axis_lock(ScrollAxisLock::EAGER_HORIZONTAL)
+                        .propagate_scroll_at_bounds_only()
+                        .child(div().w(px(400.)).h(px(50.))),
+                )
+                .child(div().w(px(100.)).h(px(400.)))
+        }
+    }
+
+    /// Wheels `deltas` over the embedded horizontal strip. Returns (strip offset, document
+    /// offset). `shift` is held for every event.
+    fn scroll_axis_locked_region(
+        cx: &mut TestAppContext,
+        shift: bool,
+        deltas: &[ScrollDelta],
+    ) -> (Pixels, Pixels) {
+        let cx = cx.add_empty_window();
+        let outer = ScrollHandle::new();
+        let inner = ScrollHandle::new();
+        let (view_outer, view_inner) = (outer.clone(), inner.clone());
+        cx.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, cx| {
+            cx.new(|_| AxisLockedRegion {
+                outer: view_outer,
+                inner: view_inner,
+            })
+            .into_any_element()
+        });
+
+        for delta in deltas {
+            cx.simulate_event(ScrollEvent {
+                position: point(px(10.), px(10.)),
+                delta: *delta,
+                modifiers: Modifiers {
+                    shift,
+                    ..Default::default()
+                },
+                touch_phase: crate::TouchPhase::Moved,
+                is_momentum: false,
+                source: crate::ScrollSource::Pointer,
+                wheel_notches: None,
+            });
+        }
+
+        (inner.offset().x, outer.offset().y)
+    }
+
+    /// A sideways swipe that is still drifting downward scrolls the strip and leaves the
+    /// document alone — the eager tuning claims it, and the lock keeps the document still.
+    #[gpui::test]
+    fn test_axis_lock_claims_a_drifting_sideways_swipe(cx: &mut TestAppContext) {
+        let (strip, document) = scroll_axis_locked_region(cx, false, &[ScrollDelta::Pixels(point(px(-20.), px(-12.)))]);
+
+        assert_eq!(strip, px(-20.));
+        assert_eq!(document, Pixels::ZERO, "the document must not move");
+    }
+
+    /// A clearly vertical gesture is left to the document, even though the pointer is over the
+    /// strip: the strip does not scroll horizontally and does not consume the event.
+    #[gpui::test]
+    fn test_axis_lock_leaves_vertical_gestures_to_the_document(cx: &mut TestAppContext) {
+        let (strip, document) = scroll_axis_locked_region(cx, false, &[ScrollDelta::Pixels(point(px(-2.), px(-30.)))]);
+
+        assert_eq!(strip, Pixels::ZERO);
+        assert_eq!(document, px(-30.));
+    }
+
+    /// A horizontal gesture keeps the strip even after it runs out of content. Handing it over
+    /// at the bound would make a sideways flick at the end of a long line jump the document.
+    #[gpui::test]
+    fn test_axis_lock_keeps_the_gesture_past_the_horizontal_bound(cx: &mut TestAppContext) {
+        let swipe = ScrollDelta::Pixels(point(px(-150.), px(-12.)));
+        let (strip, document) = scroll_axis_locked_region(cx, false, &[swipe, swipe, swipe]);
+
+        assert_eq!(strip, px(-300.), "the strip is at its own max offset");
+        assert_eq!(
+            document,
+            Pixels::ZERO,
+            "the document must not pick up the tail of a sideways swipe"
+        );
+    }
+
+    /// Restricting to the gesture's axis also opts out of the cross-axis wheel fallback, which a
+    /// horizontal strip needs as much as a trackpad does: a plain vertical notch over a one-line
+    /// input that pans to follow its caret would otherwise drag the text out from under the
+    /// pointer instead of scrolling the page.
+    #[gpui::test]
+    fn test_axis_lock_leaves_a_vertical_wheel_to_the_document(cx: &mut TestAppContext) {
+        let (strip, document) =
+            scroll_axis_locked_region(cx, false, &[ScrollDelta::Lines(point(0., -2.))]);
+
+        assert_eq!(strip, Pixels::ZERO, "the strip must not pan sideways");
+        assert!(
+            document < Pixels::ZERO,
+            "the wheel belongs to the document, got {document:?}"
+        );
+    }
+
+    /// Shift names the axis outright. Platforms only remap the axes for line-based wheels, so a
+    /// Shift-modified *precise* gesture arrives with its magnitude on the vertical axis and has
+    /// to be redirected here.
+    #[gpui::test]
+    fn test_shift_forces_a_precise_gesture_horizontal(cx: &mut TestAppContext) {
+        let (strip, document) = scroll_axis_locked_region(cx, true, &[ScrollDelta::Pixels(point(px(0.), px(-30.)))]);
+
+        assert_eq!(strip, px(-30.), "the vertical magnitude drives the strip");
+        assert_eq!(document, Pixels::ZERO);
+    }
+
+    /// Two single-axis scrollers stacked vertically, neither restricted to the gesture's axis:
+    /// the shape almost every list, panel and one-line input takes. `vertical_only` occupies the
+    /// top half of the window, `horizontal_only` the bottom half.
+    struct UnrestrictedSingleAxisScrollers {
+        vertical_only: ScrollHandle,
+        horizontal_only: ScrollHandle,
+    }
+
+    impl Render for UnrestrictedSingleAxisScrollers {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size(px(100.))
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .id("vertical-only")
+                        .w(px(100.))
+                        .h(px(50.))
+                        .overflow_y_scroll()
+                        .track_scroll(&self.vertical_only)
+                        .child(div().w(px(100.)).h(px(400.))),
+                )
+                .child(
+                    div()
+                        .id("horizontal-only")
+                        .w(px(100.))
+                        .h(px(50.))
+                        .overflow_x_scroll()
+                        .track_scroll(&self.horizontal_only)
+                        .child(div().w(px(400.)).h(px(50.))),
+                )
+        }
+    }
+
+    /// Wheels one event at `position`. Returns (vertical-only offset.y, horizontal-only
+    /// offset.x) — each scroller's own axis, so a non-zero result means the delta reached it.
+    fn scroll_unrestricted_single_axis(
+        cx: &mut TestAppContext,
+        position: Point<Pixels>,
+        delta: ScrollDelta,
+    ) -> (Pixels, Pixels) {
+        let cx = cx.add_empty_window();
+        let vertical_only = ScrollHandle::new();
+        let horizontal_only = ScrollHandle::new();
+        let (view_vertical, view_horizontal) = (vertical_only.clone(), horizontal_only.clone());
+        cx.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, cx| {
+            cx.new(|_| UnrestrictedSingleAxisScrollers {
+                vertical_only: view_vertical,
+                horizontal_only: view_horizontal,
+            })
+            .into_any_element()
+        });
+
+        cx.simulate_event(ScrollEvent {
+            position,
+            delta,
+            ..Default::default()
+        });
+
+        (vertical_only.offset().y, horizontal_only.offset().x)
+    }
+
+    /// A wheel with only one notch still drives a scroller that runs the other way. This is the
+    /// only way to scroll a horizontal strip with such a wheel, so the fallback has to stay.
+    #[gpui::test]
+    fn test_line_wheel_still_crosses_axes_on_a_single_axis_scroller(cx: &mut TestAppContext) {
+        let (vertical_only, _) = scroll_unrestricted_single_axis(
+            cx,
+            point(px(10.), px(10.)),
+            ScrollDelta::Lines(point(-2., 0.)),
+        );
+        assert!(
+            vertical_only < Pixels::ZERO,
+            "a sideways wheel notch must still scroll a vertical-only list, got {vertical_only:?}"
+        );
+
+        let (_, horizontal_only) = scroll_unrestricted_single_axis(
+            cx,
+            point(px(10.), px(60.)),
+            ScrollDelta::Lines(point(0., -2.)),
+        );
+        assert!(
+            horizontal_only < Pixels::ZERO,
+            "a vertical wheel notch must still pan a horizontal-only strip, got \
+             {horizontal_only:?}"
+        );
+    }
+
+    /// A trackpad already reports both axes, so the same fallback would turn a sideways swipe
+    /// into vertical travel — and a vertical swipe over a one-line input into sideways panning —
+    /// on every frame the platform reports an exact zero on the minor axis.
+    #[gpui::test]
+    fn test_precise_gesture_never_crosses_axes_on_a_single_axis_scroller(cx: &mut TestAppContext) {
+        let (vertical_only, _) = scroll_unrestricted_single_axis(
+            cx,
+            point(px(10.), px(10.)),
+            ScrollDelta::Pixels(point(px(-30.), Pixels::ZERO)),
+        );
+        assert_eq!(
+            vertical_only,
+            Pixels::ZERO,
+            "a sideways swipe must not scroll a vertical-only list"
+        );
+
+        let (_, horizontal_only) = scroll_unrestricted_single_axis(
+            cx,
+            point(px(10.), px(60.)),
+            ScrollDelta::Pixels(point(Pixels::ZERO, px(-30.))),
+        );
+        assert_eq!(
+            horizontal_only,
+            Pixels::ZERO,
+            "a vertical swipe must not pan a horizontal-only strip"
+        );
+    }
+
+    struct VerticalListInDocument {
+        outer: ScrollHandle,
+        inner: ScrollHandle,
+    }
+
+    impl Render for VerticalListInDocument {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .id("document")
+                .size(px(100.))
+                .overflow_y_scroll()
+                .track_scroll(&self.outer)
+                .child(
+                    div()
+                        .id("nested-list")
+                        .w(px(100.))
+                        .h(px(50.))
+                        .overflow_y_scroll()
+                        .track_scroll(&self.inner)
+                        .restrict_scroll_to_axis()
+                        .propagate_scroll_at_bounds_only()
+                        .child(div().w(px(100.)).h(px(100.))),
+                )
+                .child(div().w(px(100.)).h(px(400.)))
+        }
+    }
+
+    /// The other half of the asymmetry: vertical is the ambient axis, so a vertical gesture that
+    /// exhausts a nested vertical scroller must carry on in the document behind it. Only the
+    /// horizontal axis holds a gesture past its bound.
+    #[gpui::test]
+    fn test_vertical_gesture_chains_once_the_nested_list_is_exhausted(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let outer = ScrollHandle::new();
+        let inner = ScrollHandle::new();
+        let (view_outer, view_inner) = (outer.clone(), inner.clone());
+        cx.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, cx| {
+            cx.new(|_| VerticalListInDocument {
+                outer: view_outer,
+                inner: view_inner,
+            })
+            .into_any_element()
+        });
+
+        for _ in 0..3 {
+            cx.simulate_event(ScrollEvent {
+                position: point(px(10.), px(10.)),
+                delta: ScrollDelta::Pixels(point(px(0.), px(-40.))),
+                touch_phase: crate::TouchPhase::Moved,
+                ..Default::default()
+            });
+        }
+
+        assert_eq!(inner.offset().y, px(-50.), "the nested list is exhausted");
+        assert!(
+            outer.offset().y < Pixels::ZERO,
+            "the document must pick the gesture up, got {:?}",
+            outer.offset().y
+        );
     }
 }

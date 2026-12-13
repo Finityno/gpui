@@ -1,23 +1,11 @@
 use crate::{
-    App, Bounds, DevicePixels, Half, Hsla, LineLayout, Pixels, Point, RenderGlyphParams, Result,
-    SharedString, StrikethroughStyle, TextAlign, UnderlineStyle, Window, WindowTextSystem,
-    WrapBoundary, WrappedLineLayout, black, fill, point, px, size, underline_y_offset,
+    App, Bounds, Half, Hsla, LineGlyphPainter, LineGlyphsLayout, LineLayout, Pixels, Point, Result,
+    SharedString, StrikethroughStyle, TextAlign, UnderlineStyle, Window, WrapBoundary,
+    WrappedLineLayout, black, fill, point, px, size, underline_y_offset,
 };
 use derive_more::{Deref, DerefMut};
 use smallvec::SmallVec;
 use std::{ops::Range, sync::Arc};
-
-/// Pre-computed glyph data for efficient painting without per-glyph cache lookups.
-///
-/// This is produced by `ShapedLine::compute_glyph_raster_data` during prepaint
-/// and consumed by `ShapedLine::paint_with_raster_data` during paint.
-#[derive(Clone, Debug)]
-pub struct GlyphRasterData {
-    /// The raster bounds for each glyph, in paint order.
-    pub bounds: Vec<Bounds<DevicePixels>>,
-    /// The render params for each glyph (needed for sprite atlas lookup).
-    pub params: Vec<RenderGlyphParams>,
-}
 
 /// Set the text decoration for a run of text.
 #[derive(Debug, Clone)]
@@ -151,6 +139,7 @@ impl ShapedLine {
             &[],
             window,
             &mut paint_underline,
+            Some(LineGlyphsLayout::Shaped(self.layout.clone())),
         )
     }
 
@@ -164,9 +153,6 @@ impl ShapedLine {
         window: &mut Window,
         _cx: &mut App,
     ) -> Result<()> {
-        if !has_background(&self.decoration_runs) {
-            return Ok(());
-        }
         paint_line_background(
             origin,
             &self.layout,
@@ -405,6 +391,7 @@ impl LineLayout {
             &[],
             window,
             &mut |_, origin, width, style, window| window.paint_underline(origin, width, style),
+            None,
         )
     }
 
@@ -423,9 +410,6 @@ impl LineLayout {
         window: &mut Window,
         _cx: &mut App,
     ) -> Result<()> {
-        if !has_background(decoration_runs) {
-            return Ok(());
-        }
         paint_line_background(
             origin,
             self,
@@ -448,6 +432,11 @@ pub struct WrappedLine {
     /// The text that was shaped for this line.
     pub text: SharedString,
     pub(crate) decoration_runs: Vec<DecorationRun>,
+    /// What the line layout cache keeps the layout under, for a text element
+    /// that holds the line across frames to keep it there, and the font
+    /// generation it was shaped in, since a layout shaped before fonts were
+    /// added must not be put back.
+    pub(crate) cache_key: Option<(Arc<crate::text_system::CacheKey>, usize)>,
 }
 
 impl WrappedLine {
@@ -481,6 +470,7 @@ impl WrappedLine {
             &self.wrap_boundaries,
             window,
             &mut |_, origin, width, style, window| window.paint_underline(origin, width, style),
+            Some(LineGlyphsLayout::Wrapped(self.layout.clone())),
         )?;
 
         Ok(())
@@ -501,9 +491,6 @@ impl WrappedLine {
             None => self.layout.wrap_width,
         };
 
-        if !has_background(&self.decoration_runs) {
-            return Ok(());
-        }
         paint_line_background(
             origin,
             &self.layout.unwrapped_layout,
@@ -535,22 +522,36 @@ fn paint_line(
         &UnderlineStyle,
         &mut Window,
     ),
+    glyphs_layout: Option<LineGlyphsLayout>,
 ) -> Result<()> {
-    window.invalidator.debug_assert_paint();
-    let content_mask = window.content_mask();
-    if is_outside_content_mask(
+    let line_bounds = line_paint_bounds(
         origin,
         layout,
         line_height,
-        decoration_runs,
+        align,
+        align_width,
         wrap_boundaries,
-        &content_mask.bounds,
-        window.text_system(),
-    ) {
-        return Ok(());
-    }
-
-    window.paint_layer(|window| {
+    );
+    window.paint_layer(line_bounds, |window| {
+        let glyphs_key = glyphs_layout.and_then(|layout| {
+            window.line_glyphs_key(
+                layout,
+                origin,
+                line_height,
+                align,
+                align_width,
+                decoration_runs,
+            )
+        });
+        let recording = match glyphs_key {
+            Some(key) => {
+                if window.replay_line_glyphs(&key) {
+                    return Ok(());
+                }
+                Some(window.record_line_glyphs(key))
+            }
+            None => None,
+        };
         let padding_top = (line_height - layout.ascent - layout.descent) / 2.;
         let baseline_offset = point(px(0.), padding_top + layout.ascent);
         let underline_y_offset = underline_y_offset(line_height, layout.ascent, layout.descent);
@@ -560,7 +561,8 @@ fn paint_line(
         let mut color = black();
         let mut current_underline: Option<(Point<Pixels>, UnderlineStyle, Range<usize>)> = None;
         let mut current_strikethrough: Option<(Point<Pixels>, StrikethroughStyle)> = None;
-        let mut glyph_state = window.glyph_paint_state();
+        let content_mask = window.content_mask();
+        let mut glyph_painter = LineGlyphPainter::new(window);
         let mut glyph_origin = point(
             aligned_origin_x(
                 origin,
@@ -577,19 +579,28 @@ fn paint_line(
         let mut anchor_x = glyph_origin.x;
         let mut anchor_position = px(0.);
         let mut max_glyph_size = size(px(0.), px(0.));
-        let first_glyph_x = layout
-            .runs
-            .first()
-            .and_then(|run| run.glyphs.first())
-            .map_or(origin.x, |glyph| anchor_x + glyph.position.x);
+        let mut first_glyph_x = origin.x;
         for (run_ix, run) in layout.runs.iter().enumerate() {
-            max_glyph_size = window
-                .text_system()
-                .bounding_box(run.font_id, layout.font_size)
-                .size;
+            // The font's bounding box, which contains every glyph's ink by construction. It is
+            // expressed relative to the BASELINE with y pointing up, so it has to be flipped
+            // and positioned on the baseline to say where ink can actually land on screen.
+            let font_extents = window.font_extents(run.font_id, layout.font_size);
+            let max_glyph_box = font_extents.bounding_box;
+            max_glyph_size = max_glyph_box.size;
+            // A backend whose box has a zero origin (advance metrics rather
+            // than outline extents, as the cosmic-text one reports) has left
+            // the descent out of it, so take that from the font.
+            let descent = font_extents.descent.abs();
+            // Whether the pre-cull box below overlaps the content mask vertically, which is the
+            // same for glyph after glyph of a run on one row: keyed by the bits of the row's y
+            // and the glyph's vertical offset.
+            let mut row_in_mask: Option<((u32, u32), bool)> = None;
 
             for (glyph_ix, glyph) in run.glyphs.iter().enumerate() {
                 glyph_origin.x = anchor_x + (glyph.position.x - anchor_position);
+                if glyph_ix == 0 && run_ix == 0 {
+                    first_glyph_x = glyph_origin.x;
+                }
 
                 if wraps.peek() == Some(&&WrapBoundary { run_ix, glyph_ix }) {
                     wraps.next();
@@ -645,9 +656,10 @@ fn paint_line(
                     anchor_position = glyph.position.x;
                 }
 
+                let mut finished_underline: Option<(Point<Pixels>, UnderlineStyle, Range<usize>)> =
+                    None;
+                let mut finished_strikethrough: Option<(Point<Pixels>, StrikethroughStyle)> = None;
                 if glyph.index >= run_end {
-                    let mut finished_underline = None;
-                    let mut finished_strikethrough = None;
                     let mut style_run = decoration_runs.next();
 
                     // ignore style runs that apply to a partial glyph
@@ -706,54 +718,101 @@ fn paint_line(
                         finished_underline = current_underline.take();
                         finished_strikethrough = current_strikethrough.take();
                     }
-
-                    if let Some((mut underline_origin, underline_style, underline_range)) =
-                        finished_underline
-                    {
-                        if underline_origin.x == glyph_origin.x {
-                            underline_origin.x -= max_glyph_size.width.half();
-                        };
-                        paint_underline(
-                            underline_range,
-                            underline_origin,
-                            glyph_origin.x - underline_origin.x,
-                            &underline_style,
-                            window,
-                        );
-                    }
-
-                    if let Some((mut strikethrough_origin, strikethrough_style)) =
-                        finished_strikethrough
-                    {
-                        if strikethrough_origin.x == glyph_origin.x {
-                            strikethrough_origin.x -= max_glyph_size.width.half();
-                        };
-                        window.paint_strikethrough(
-                            strikethrough_origin,
-                            glyph_origin.x - strikethrough_origin.x,
-                            &strikethrough_style,
-                        );
-                    }
                 }
 
-                let max_glyph_bounds = Bounds {
-                    origin: glyph_origin,
-                    size: max_glyph_size,
-                };
+                if let Some((mut underline_origin, underline_style, underline_range)) =
+                    finished_underline
+                {
+                    if underline_origin.x == glyph_origin.x {
+                        underline_origin.x -= max_glyph_size.width.half();
+                    };
+                    paint_underline(
+                        underline_range,
+                        underline_origin,
+                        glyph_origin.x - underline_origin.x,
+                        &underline_style,
+                        window,
+                    );
+                }
 
-                if max_glyph_bounds.intersects(&content_mask.bounds) {
-                    let vertical_offset = point(px(0.0), glyph.position.y);
+                if let Some((mut strikethrough_origin, strikethrough_style)) =
+                    finished_strikethrough
+                {
+                    if strikethrough_origin.x == glyph_origin.x {
+                        strikethrough_origin.x -= max_glyph_size.width.half();
+                    };
+                    window.paint_strikethrough(
+                        strikethrough_origin,
+                        glyph_origin.x - strikethrough_origin.x,
+                        &strikethrough_style,
+                    );
+                }
+
+                // Conservative pre-cull: this exists only to skip rasterizing glyphs that are
+                // obviously offscreen, and the exact cull happens later in
+                // `Scene::insert_primitive` against the glyph's real quad. So it must never
+                // discard a glyph that would have been visible.
+                //
+                // It previously used the font's max box anchored at `glyph_origin` — the pen
+                // position at the TOP of the line — while the glyph is painted down at the
+                // baseline. The box therefore described a region the glyph is not in, and near
+                // a clip edge that culls glyphs that are still visible, one at a time, leaving
+                // their advances behind: characters missing from the middle of a word.
+                //
+                // Anchor it to the baseline instead. `max_glyph_box` is in font space (y up,
+                // relative to the baseline), so flipping it onto the baseline the glyph is
+                // actually painted on gives a span that provably contains the ink, descenders
+                // included. Union with the line row so the box is never smaller than the row,
+                // and allow a glyph box of horizontal overhang for negative side bearings.
+                let vertical_offset = point(px(0.0), glyph.position.y);
+                let row_key = (glyph_origin.y.0.to_bits(), vertical_offset.y.0.to_bits());
+                let row_visible = match row_in_mask {
+                    Some((key, visible)) if key == row_key => visible,
+                    _ => {
+                        let baseline_y = glyph_origin.y + baseline_offset.y + vertical_offset.y;
+                        let ink_top =
+                            baseline_y - (max_glyph_box.origin.y + max_glyph_box.size.height);
+                        let ink_bottom =
+                            (baseline_y - max_glyph_box.origin.y).max(baseline_y + descent);
+                        // `max_glyph_box` is the font's GEOMETRIC outline box, but the exact cull
+                        // later runs against the RASTERIZED quad, which is larger: the rasterizer's
+                        // alpha texture bounds include the antialiasing skirt, and some fonts
+                        // report a box their own glyphs then exceed. Berkeley Mono Variable --
+                        // fincode's code font -- rasterizes its descenders 0.55px below the box it
+                        // reports, at every weight and at every leading from 1.0x to 1.6x, so
+                        // without this pad the cheap box is not a superset of the exact one and a
+                        // descender at a clip edge is dropped while visible. The pre-cull only
+                        // exists to avoid rasterizing obviously offscreen glyphs, so erring large
+                        // costs a few edge rasterizations and nothing else.
+                        const RASTER_SKIRT: Pixels = px(2.0);
+                        let cull_top = ink_top.min(glyph_origin.y) - RASTER_SKIRT;
+                        let cull_bottom =
+                            ink_bottom.max(glyph_origin.y + line_height) + RASTER_SKIRT;
+                        // The vertical half of `Bounds::intersects` for a box from `cull_top`
+                        // to `cull_bottom`.
+                        let visible = cull_top < content_mask.bounds.bottom()
+                            && cull_top + (cull_bottom - cull_top) > content_mask.bounds.top();
+                        row_in_mask = Some((row_key, visible));
+                        visible
+                    }
+                };
+                // And the horizontal half, for a box `max_glyph_size.width * 3.` wide.
+                let cull_left = glyph_origin.x - max_glyph_size.width;
+                let visible = row_visible
+                    && cull_left < content_mask.bounds.right()
+                    && cull_left + max_glyph_size.width * 3. > content_mask.bounds.left();
+
+                if visible {
                     if glyph.is_emoji {
-                        window.paint_emoji_with_state(
-                            &glyph_state,
+                        window.paint_emoji(
                             glyph_origin + baseline_offset + vertical_offset,
                             run.font_id,
                             glyph.id,
                             layout.font_size,
                         )?;
                     } else {
-                        window.paint_glyph_with_state(
-                            &mut glyph_state,
+                        glyph_painter.paint_glyph(
+                            window,
                             glyph_origin + baseline_offset + vertical_offset,
                             run.font_id,
                             glyph.id,
@@ -798,69 +857,11 @@ fn paint_line(
             );
         }
 
+        if let Some(recording) = recording {
+            window.finish_line_glyphs(recording);
+        }
         Ok(())
     })
-}
-
-/// Whether no glyph of the line can intersect `mask`, so painting it would add nothing.
-///
-/// This mirrors the per-glyph check in `paint_line`: rows only move down, by `line_height` at
-/// each wrap, so the first row and the tallest run on the last row bound every glyph. Lines
-/// with underlines or strikethroughs are always painted, since those report to callers.
-fn is_outside_content_mask(
-    origin: Point<Pixels>,
-    layout: &LineLayout,
-    line_height: Pixels,
-    decoration_runs: &[DecorationRun],
-    wrap_boundaries: &[WrapBoundary],
-    mask: &Bounds<Pixels>,
-    text_system: &WindowTextSystem,
-) -> bool {
-    // Culling relies on wrapped rows only moving down, which a negative or NaN line height breaks.
-    if line_height < px(0.) || line_height.0.is_nan() {
-        return false;
-    }
-    let below_mask = origin.y >= mask.bottom();
-    // Most lines start inside the mask, so rule them out before scanning the decorations.
-    if !below_mask && origin.y >= mask.top() {
-        return false;
-    }
-    if decoration_runs
-        .iter()
-        .any(|run| run.underline.is_some() || run.strikethrough.is_some())
-    {
-        return false;
-    }
-    if below_mask {
-        return true;
-    }
-    let mut last_row_y = origin.y;
-    // Add `line_height` once per wrap, as paint_line does, rather than multiplying by the wrap
-    // count: in f32 the two can differ by a few ULPs, and the cull decision has to match the
-    // per-glyph check exactly, even for a glyph that only touches the mask's edge. The loop also
-    // stops at the first row that reaches the mask.
-    for _ in wrap_boundaries {
-        last_row_y += line_height;
-        if last_row_y >= mask.top() {
-            return false;
-        }
-    }
-    layout.runs.iter().all(|run| {
-        last_row_y
-            + text_system
-                .bounding_box(run.font_id, layout.font_size)
-                .size
-                .height
-            <= mask.top()
-    })
-}
-
-/// Painting backgrounds walks every glyph and opens a layer, so callers skip it when there's
-/// nothing to paint.
-fn has_background(decoration_runs: &[DecorationRun]) -> bool {
-    decoration_runs
-        .iter()
-        .any(|run| run.background_color.is_some())
 }
 
 fn paint_line_background(
@@ -873,7 +874,23 @@ fn paint_line_background(
     wrap_boundaries: &[WrapBoundary],
     window: &mut Window,
 ) -> Result<()> {
-    window.paint_layer(|window| {
+    // Painting no background would still walk every glyph and push a layer,
+    // which costs the scene a bounds-tree insertion per line.
+    if decoration_runs
+        .iter()
+        .all(|run| run.background_color.is_none())
+    {
+        return Ok(());
+    }
+    let line_bounds = line_paint_bounds(
+        origin,
+        layout,
+        line_height,
+        align,
+        align_width,
+        wrap_boundaries,
+    );
+    window.paint_layer(line_bounds, |window| {
         let mut decoration_runs = decoration_runs.iter();
         let mut wraps = wrap_boundaries.iter().peekable();
         let mut run_end = 0;
@@ -896,8 +913,8 @@ fn paint_line_background(
         let mut max_glyph_size = size(px(0.), px(0.));
         for (run_ix, run) in layout.runs.iter().enumerate() {
             max_glyph_size = window
-                .text_system()
-                .bounding_box(run.font_id, layout.font_size)
+                .font_extents(run.font_id, layout.font_size)
+                .bounding_box
                 .size;
 
             for (glyph_ix, glyph) in run.glyphs.iter().enumerate() {
@@ -1010,6 +1027,51 @@ fn paint_line_background(
     })
 }
 
+fn line_paint_bounds(
+    origin: Point<Pixels>,
+    layout: &LineLayout,
+    line_height: Pixels,
+    align: TextAlign,
+    align_width: Option<Pixels>,
+    wrap_boundaries: &[WrapBoundary],
+) -> Bounds<Pixels> {
+    let mut bounds = Bounds::new(
+        origin,
+        size(
+            layout.width,
+            line_height * (wrap_boundaries.len() as f32 + 1.),
+        ),
+    );
+    if align == TextAlign::Left || layout.len == 0 {
+        return bounds;
+    }
+
+    let align_width = align_width.unwrap_or(layout.width);
+    let mut row_start = Pixels::ZERO;
+    let row_ends = wrap_boundaries
+        .iter()
+        .map(|boundary| {
+            layout.runs[boundary.run_ix].glyphs[boundary.glyph_ix]
+                .position
+                .x
+        })
+        .chain([layout.width]);
+    for (row, row_end) in row_ends.enumerate() {
+        let width = row_end - row_start;
+        let offset = match align {
+            TextAlign::Left => Pixels::ZERO,
+            TextAlign::Center => (align_width - width) / 2.,
+            TextAlign::Right => align_width - width,
+        };
+        bounds = bounds.union(&Bounds::new(
+            point(origin.x + offset, origin.y + line_height * row as f32),
+            size(width, line_height),
+        ));
+        row_start = row_end;
+    }
+    bounds
+}
+
 fn aligned_origin_x(
     origin: Point<Pixels>,
     align_width: Pixels,
@@ -1074,6 +1136,68 @@ mod tests {
             }),
             text: SharedString::new(text),
             decoration_runs: SmallVec::from(decorations.to_vec()),
+        }
+    }
+
+    #[test]
+    fn test_aligned_line_paint_bounds() {
+        let line = make_shaped_line("abcd", &[(0, 0.), (1, 10.), (2, 20.), (3, 30.)], 40., &[]);
+        let origin = point(px(10.), px(20.));
+        let line_height = px(16.);
+        for (wrapped, align_width, expected_edges) in [
+            (false, None, [(10., 50.), (10., 50.), (10., 50.)]),
+            (true, None, [(10., 50.), (10., 50.), (10., 50.)]),
+            (false, Some(40.), [(10., 50.), (10., 50.), (10., 50.)]),
+            (true, Some(40.), [(10., 50.), (10., 50.), (10., 50.)]),
+            (false, Some(100.), [(10., 50.), (10., 80.), (10., 110.)]),
+            (true, Some(100.), [(10., 50.), (10., 70.), (10., 110.)]),
+            (false, Some(10.), [(10., 50.), (-5., 50.), (-20., 50.)]),
+            (true, Some(10.), [(10., 50.), (5., 50.), (0., 50.)]),
+            (false, Some(0.), [(10., 50.), (-10., 50.), (-30., 50.)]),
+            (true, Some(0.), [(10., 50.), (0., 50.), (-10., 50.)]),
+        ] {
+            let boundaries = if wrapped {
+                vec![WrapBoundary {
+                    run_ix: 0,
+                    glyph_ix: 2,
+                }]
+            } else {
+                Vec::new()
+            };
+            for (align, (left, right)) in [TextAlign::Left, TextAlign::Center, TextAlign::Right]
+                .into_iter()
+                .zip(expected_edges)
+            {
+                assert_eq!(
+                    line_paint_bounds(
+                        origin,
+                        &line.layout,
+                        line_height,
+                        align,
+                        align_width.map(px),
+                        &boundaries,
+                    ),
+                    Bounds::new(
+                        point(px(left), origin.y),
+                        size(px(right - left), px(if wrapped { 32. } else { 16. })),
+                    ),
+                    "wrapped={wrapped}, align={align:?}, align_width={align_width:?}",
+                );
+            }
+        }
+        let empty = make_shaped_line("", &[], 0., &[]);
+        for align in [TextAlign::Left, TextAlign::Center, TextAlign::Right] {
+            assert_eq!(
+                line_paint_bounds(
+                    origin,
+                    &empty.layout,
+                    line_height,
+                    align,
+                    Some(px(100.)),
+                    &[]
+                ),
+                Bounds::new(origin, size(Pixels::ZERO, line_height)),
+            );
         }
     }
 
@@ -1345,6 +1469,7 @@ mod tests {
                     }),
                     text: line.text,
                     decoration_runs: line.decoration_runs.into_vec(),
+                    cache_key: None,
                 };
                 window.next_frame.scene.clear();
                 wrapped
@@ -1366,6 +1491,7 @@ mod tests {
                         strokes.push((range, origin, width, *style));
                         window.paint_underline(origin, width, style);
                     },
+                    None,
                 )
                 .unwrap();
                 let (start, width) = if zero_advance {
@@ -1648,7 +1774,7 @@ mod tests {
             px(16.),
             &[TextRun {
                 len: text.len(),
-                font: font("Lilex"),
+                font: font(".ZedMono"),
                 color: black(),
                 ..TextRun::default()
             }],
@@ -1734,115 +1860,6 @@ mod tests {
             .unwrap();
 
             assert_eq!(underline_x, Some(origin.x + last_glyph_x));
-        });
-    }
-
-    #[test]
-    fn test_lines_outside_the_content_mask_paint_the_same_glyphs() {
-        let mut cx = TestAppContext::build_with_text_system(
-            crate::TestDispatcher::new(0),
-            None,
-            Arc::new(crate::text_system::font_resolution_tests::CountingTextSystem::new(1)),
-        );
-        test_underline_handler_at_scales(&mut cx, |window, _cx| {
-            let make_glyphs = |range: Range<usize>| {
-                range
-                    .map(|index| ShapedGlyph {
-                        id: GlyphId(index as u32 + 1),
-                        position: point(px(index as f32 * 8.), px(0.)),
-                        index,
-                        is_emoji: false,
-                    })
-                    .collect()
-            };
-            // Second run uses a smaller units_per_em so its bounding box is taller than run 0.
-            let layout = LineLayout {
-                font_size: px(16.),
-                width: px(48.),
-                ascent: px(12.),
-                descent: px(4.),
-                runs: vec![
-                    ShapedRun {
-                        font_id: FontId(500),
-                        glyphs: make_glyphs(0..3),
-                    },
-                    ShapedRun {
-                        font_id: FontId(1),
-                        glyphs: make_glyphs(3..6),
-                    },
-                ],
-                len: 6,
-            };
-            let wraps = [WrapBoundary {
-                run_ix: 1,
-                glyph_ix: 0,
-            }];
-            let plain = DecorationRun {
-                len: 6,
-                color: black(),
-                background_color: None,
-                underline: None,
-                strikethrough: None,
-            };
-            // A strikethrough turns culling off without changing which glyphs are painted.
-            let struck = DecorationRun {
-                strikethrough: Some(StrikethroughStyle {
-                    thickness: px(1.),
-                    color: Some(black()),
-                }),
-                ..plain.clone()
-            };
-            let paint = |origin, decoration: &DecorationRun, window: &mut Window| {
-                window.next_frame.scene.clear();
-                paint_line(
-                    origin,
-                    &layout,
-                    px(20.),
-                    TextAlign::Left,
-                    None,
-                    std::slice::from_ref(decoration),
-                    &wraps,
-                    window,
-                    &mut |_, _, _, _, _| {},
-                )
-                .unwrap();
-                format!("{:?}", window.next_frame.scene.monochrome_sprites)
-            };
-            let mask = Bounds::new(point(px(0.), px(100.)), size(px(200.), px(30.)));
-            window.with_content_mask(Some(crate::ContentMask { bounds: mask }), |window| {
-                let mask = window.content_mask().bounds;
-                for y in [px(0.), px(200.)] {
-                    let origin = point(px(4.), y);
-                    let culled = std::slice::from_ref(&plain);
-                    assert!(is_outside_content_mask(
-                        origin,
-                        &layout,
-                        px(20.),
-                        culled,
-                        &wraps,
-                        &mask,
-                        window.text_system()
-                    ));
-                    assert_eq!(paint(origin, &plain, window), "[]");
-                    assert_eq!(
-                        window.next_frame.scene.len(),
-                        0,
-                        "culled line at {origin:?} must not open a paint layer"
-                    );
-                }
-                let mut painted_lines = 0;
-                for step in -40..=40 {
-                    let origin = point(px(4.), px(100. + step as f32 * 1.75));
-                    let sprites = paint(origin, &plain, window);
-                    assert_eq!(
-                        sprites,
-                        paint(origin, &struck, window),
-                        "line at {origin:?}"
-                    );
-                    painted_lines += (sprites != "[]") as usize;
-                }
-                assert!(painted_lines > 0);
-            });
         });
     }
 
@@ -2147,5 +2164,935 @@ mod tests {
             }))
             .is_err()
         );
+    }
+}
+
+/// End-to-end reproduction for glyphs vanishing from the middle of a word while their advance
+/// survives (fincode `docs/text-flicker-root-cause-and-plan.md`, root cause 7).
+///
+/// `paint_line` pre-culls each glyph with a cheap box before rasterizing it, and the exact cull
+/// happens later in `Scene::insert_primitive` against the glyph's real quad. The cheap box used
+/// to be the font's max bounding box anchored at `glyph_origin` — the pen position at the TOP of
+/// the line — while the glyph is painted down at the baseline. At generous line heights the box
+/// and the ink are disjoint, so near a clip edge the cheap cull throws away glyphs that are
+/// plainly visible, leaving their advances behind.
+///
+/// This drives the real paint path (shape -> `paint_line` -> pre-cull -> `paint_glyph` ->
+/// `insert_primitive` -> scene) and counts the glyph sprites that actually reached the scene.
+#[cfg(test)]
+mod pre_cull_regression_tests {
+    use crate::{
+        AppContext as _, AtlasTile, Bounds, ContentMask, Context, DevicePixels, DrawOrder, Font,
+        FontId, FontMetrics, FontRun,
+        GlyphId, Hsla, IntoElement, LineLayout, NoopTextSystem, Pixels, PlatformTextSystem, Point,
+        ParentElement as _, Render, RenderGlyphParams, ScaledPixels, Size, Styled as _,
+        TestAppContext,
+        TestDispatcher,
+        TextAlign,
+        TextRenderingMode, TextRun, Window, black, canvas, div, font, hsla, point, px, size,
+    };
+    use anyhow::Result;
+    use std::{borrow::Cow, cell::Cell, cell::RefCell, rc::Rc, sync::Arc};
+
+    const TEXT: &str = "Changes in this project";
+    const FONT_SIZE: Pixels = Pixels(16.);
+    /// Roomy leading, as the transcript and review panel use. This is what pushes the baseline
+    /// far below the pen position and separates the ink from the old cull box.
+    const LINE_HEIGHT: Pixels = Pixels(64.);
+
+    /// Reports glyphs whose ink sits at the baseline, like a real font: `origin.y` is negative
+    /// (up from the baseline) and the ink is roughly cap height. `NoopTextSystem` reports empty
+    /// raster bounds for everything, which would make `paint_glyph` skip every glyph and hide
+    /// the very behaviour under test.
+    struct InkedTextSystem(NoopTextSystem);
+
+    /// Ink height in device pixels, varied per glyph so the line is not one uniform box.
+    fn ink_height(glyph_id: GlyphId, font_size: Pixels) -> i32 {
+        (font_size.0 * 0.62).round() as i32 + (glyph_id.0 % 3) as i32
+    }
+
+    impl PlatformTextSystem for InkedTextSystem {
+        fn glyph_raster_bounds(&self, params: &RenderGlyphParams) -> Result<Bounds<DevicePixels>> {
+            let height = ink_height(params.glyph_id, params.font_size);
+            let width = (params.font_size.0 * 0.5).round() as i32;
+            Ok(Bounds {
+                origin: point(DevicePixels(0), DevicePixels(-height)),
+                size: size(DevicePixels(width), DevicePixels(height)),
+            })
+        }
+
+        fn rasterize_glyph(
+            &self,
+            _params: &RenderGlyphParams,
+            raster_bounds: Bounds<DevicePixels>,
+        ) -> Result<(Size<DevicePixels>, Vec<u8>)> {
+            let byte_count =
+                (raster_bounds.size.width.0 * raster_bounds.size.height.0).max(0) as usize;
+            Ok((raster_bounds.size, vec![255; byte_count]))
+        }
+
+        fn add_fonts(&self, fonts: Vec<Cow<'static, [u8]>>) -> Result<()> {
+            self.0.add_fonts(fonts)
+        }
+        fn all_font_names(&self) -> Vec<String> {
+            self.0.all_font_names()
+        }
+        fn font_id(&self, descriptor: &Font) -> Result<FontId> {
+            self.0.font_id(descriptor)
+        }
+        fn font_metrics(&self, font_id: FontId) -> FontMetrics {
+            self.0.font_metrics(font_id)
+        }
+        fn typographic_bounds(&self, font_id: FontId, glyph_id: GlyphId) -> Result<Bounds<f32>> {
+            self.0.typographic_bounds(font_id, glyph_id)
+        }
+        fn advance(&self, font_id: FontId, glyph_id: GlyphId) -> Result<Size<f32>> {
+            self.0.advance(font_id, glyph_id)
+        }
+        fn glyph_for_char(&self, font_id: FontId, ch: char) -> Option<GlyphId> {
+            self.0.glyph_for_char(font_id, ch)
+        }
+        fn layout_line(&self, text: &str, font_size: Pixels, runs: &[FontRun]) -> LineLayout {
+            self.0.layout_line(text, font_size, runs)
+        }
+        fn recommended_rendering_mode(
+            &self,
+            font_id: FontId,
+            font_size: Pixels,
+        ) -> TextRenderingMode {
+            self.0.recommended_rendering_mode(font_id, font_size)
+        }
+        fn glyph_dilation_for_color(&self, color: Hsla) -> u8 {
+            self.0.glyph_dilation_for_color(color)
+        }
+    }
+
+    struct TextUnderMask {
+        mask: Bounds<Pixels>,
+        origin: Point<Pixels>,
+        shaped_glyphs: Rc<Cell<usize>>,
+    }
+
+    impl Render for TextUnderMask {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let mask = self.mask;
+            let origin = self.origin;
+            let shaped_glyphs = self.shaped_glyphs.clone();
+            div().child(canvas(
+                |_, _, _| (),
+                move |_bounds, _, window, cx| {
+                    let runs = [TextRun {
+                        len: TEXT.len(),
+                        font: font("test"),
+                        color: black(),
+                        background_color: None,
+                        underline: None,
+                        strikethrough: None,
+                    }];
+                    let line = window
+                        .text_system()
+                        .shape_line(TEXT.into(), FONT_SIZE, &runs, None);
+                    shaped_glyphs.set(line.runs.iter().map(|run| run.glyphs.len()).sum::<usize>());
+                    window.with_content_mask(Some(ContentMask { bounds: mask }), |window| {
+                        line.paint(origin, LINE_HEIGHT, TextAlign::Left, None, window, cx)
+                            .unwrap();
+                    });
+                },
+            ))
+        }
+    }
+
+    struct ReplayedLine {
+        origin: Rc<Cell<Point<Pixels>>>,
+        color: Rc<Cell<Hsla>>,
+        line: Rc<RefCell<Option<crate::ShapedLine>>>,
+    }
+
+    impl Render for ReplayedLine {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let origin = self.origin.get();
+            let color = self.color.get();
+            let line = self.line.clone();
+            div().size_full().child(
+                canvas(
+                    |_, _, _| (),
+                    move |_, _, window, cx| {
+                        let mut line = line.borrow_mut();
+                        if line
+                            .as_ref()
+                            .is_none_or(|line| line.decoration_runs[0].color != color)
+                        {
+                            let runs = [TextRun {
+                                len: TEXT.len(),
+                                font: font("test"),
+                                color,
+                                background_color: None,
+                                underline: None,
+                                strikethrough: None,
+                            }];
+                            *line = Some(window.text_system().shape_line(
+                                TEXT.into(),
+                                FONT_SIZE,
+                                &runs,
+                                None,
+                            ));
+                        }
+                        if let Some(line) = line.as_ref() {
+                            line.paint(origin, LINE_HEIGHT, TextAlign::Left, None, window, cx)
+                                .unwrap();
+                        }
+                    },
+                )
+                .size_full(),
+            )
+        }
+    }
+
+    /// A line painted again unchanged copies its glyph sprites from the frame
+    /// before, and one moved or recoloured paints them afresh; either way the
+    /// frame holds the sprites drawing it from scratch would.
+    #[test]
+    fn a_line_painted_again_unchanged_replays_the_sprites_it_painted() {
+        let mut cx = TestAppContext::build_with_text_system(
+            TestDispatcher::new(0),
+            None,
+            Arc::new(InkedTextSystem(NoopTextSystem)),
+        );
+        let origin = Rc::new(Cell::new(point(px(10.), px(20.))));
+        let color = Rc::new(Cell::new(black()));
+        let window = cx.add_window({
+            let origin = origin.clone();
+            let color = color.clone();
+            move |_, _| ReplayedLine {
+                origin,
+                color,
+                line: Rc::default(),
+            }
+        });
+        type Painted = Vec<(Bounds<ScaledPixels>, Hsla, AtlasTile, DrawOrder)>;
+        let mut draw = |from_scratch: bool| -> (Painted, usize) {
+            cx.update_window(window.into(), |_, window, cx| {
+                if from_scratch {
+                    window.line_glyph_cache.forget_previous();
+                }
+                let replayed = window.line_glyph_cache.replayed_lines;
+                window.refresh();
+                window.draw(cx).clear(cx);
+                let painted = window
+                    .rendered_frame
+                    .scene
+                    .monochrome_sprites
+                    .iter()
+                    .map(|sprite| (sprite.bounds, sprite.color, sprite.tile, sprite.order))
+                    .collect();
+                (painted, window.line_glyph_cache.replayed_lines - replayed)
+            })
+            .unwrap()
+        };
+
+        // Adding the window drew it once already.
+        let (first, replayed) = draw(true);
+        assert_eq!(replayed, 0);
+        assert!(!first.is_empty());
+        let (again, replayed) = draw(false);
+        assert_eq!(replayed, 1);
+        assert_eq!(again, first);
+
+        origin.set(point(px(10.3), px(20.)));
+        let (moved, replayed) = draw(false);
+        assert_eq!(replayed, 0);
+        assert_ne!(moved, first);
+        assert_eq!(moved, draw(true).0);
+
+        color.set(hsla(0.6, 0.5, 0.5, 1.));
+        let (recoloured, replayed) = draw(false);
+        assert_eq!(replayed, 0);
+        assert!(recoloured.iter().all(|(_, color, _, _)| color.h == 0.6));
+        assert_eq!(recoloured, draw(true).0);
+        let (again, replayed) = draw(false);
+        assert_eq!(replayed, 1);
+        assert_eq!(again, recoloured);
+    }
+
+    struct FadingLine {
+        transition: Rc<Cell<Option<crate::TimeTransition>>>,
+        line: Rc<RefCell<Option<crate::ShapedLine>>>,
+    }
+
+    impl Render for FadingLine {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let transition = self.transition.get();
+            let line = self.line.clone();
+            div().size_full().child(
+                canvas(
+                    |_, _, _| (),
+                    move |_, _, window, cx| {
+                        let mut line = line.borrow_mut();
+                        let line = line.get_or_insert_with(|| {
+                            let runs = [TextRun {
+                                len: TEXT.len(),
+                                font: font("test"),
+                                color: black(),
+                                background_color: None,
+                                underline: None,
+                                strikethrough: None,
+                            }];
+                            window
+                                .text_system()
+                                .shape_line(TEXT.into(), FONT_SIZE, &runs, None)
+                        });
+                        let paint = |window: &mut Window, cx: &mut crate::App| {
+                            let origin = point(px(10.), px(20.));
+                            line.paint(origin, LINE_HEIGHT, TextAlign::Left, None, window, cx)
+                                .unwrap();
+                        };
+                        match transition {
+                            Some(transition) => {
+                                window.with_time_transition(transition, |window| paint(window, cx))
+                            }
+                            None => paint(window, cx),
+                        }
+                    },
+                )
+                .size_full(),
+            )
+        }
+    }
+
+    /// A line painted at rest and then painted again in place inside a
+    /// transition, as the outgoing copy of a label whose text changed is,
+    /// fades with the transition rather than standing at rest.
+    #[test]
+    fn a_line_painted_again_inside_a_transition_moves_with_it() {
+        let mut cx = TestAppContext::build_with_text_system(
+            TestDispatcher::new(0),
+            None,
+            Arc::new(InkedTextSystem(NoopTextSystem)),
+        );
+        let transition = Rc::new(Cell::new(None));
+        let window = cx.add_window({
+            let transition = transition.clone();
+            move |_, _| FadingLine {
+                transition,
+                line: Rc::default(),
+            }
+        });
+        let mut draw = || -> Vec<f32> {
+            cx.update_window(window.into(), |_, window, cx| {
+                window.refresh();
+                window.draw(cx).clear(cx);
+                window.rendered_frame.scene.advance_time_animations();
+                window
+                    .rendered_frame
+                    .scene
+                    .monochrome_sprites
+                    .iter()
+                    .map(|sprite| sprite.color.a)
+                    .collect()
+            })
+            .unwrap()
+        };
+        let at_rest = draw();
+        assert!(!at_rest.is_empty());
+        assert!(at_rest.iter().all(|alpha| *alpha == 1.));
+
+        let duration = std::time::Duration::from_secs(600);
+        transition.set(Some(
+            crate::TimeTransition::new(std::time::Instant::now() - duration / 2, duration)
+                .opacity(1., 0.),
+        ));
+        let fading = draw();
+        assert_eq!(fading.len(), at_rest.len());
+        assert!(
+            fading.iter().all(|alpha| (0.3..0.7).contains(alpha)),
+            "half way through, the line is half faded: {fading:?}"
+        );
+    }
+
+    /// Tracks the tiles an atlas still holds, so a scene naming one it has
+    /// retired is caught.
+    #[derive(Default)]
+    struct LiveTiles {
+        backend: crate::HeadlessAtlasBackend,
+        live: gpui_util::collections::FxHashSet<(u32, crate::TileId)>,
+        retired: usize,
+    }
+
+    impl crate::AtlasBackend for LiveTiles {
+        fn insert(
+            &mut self,
+            kind: crate::AtlasTextureKind,
+            is_image: bool,
+            size: Size<DevicePixels>,
+            bytes: &[u8],
+        ) -> Result<AtlasTile> {
+            let tile = self.backend.insert(kind, is_image, size, bytes)?;
+            self.live.insert((tile.texture_id.index, tile.tile_id));
+            Ok(tile)
+        }
+
+        fn remove(&mut self, tile: AtlasTile) {
+            if self.live.remove(&(tile.texture_id.index, tile.tile_id)) {
+                self.retired += 1;
+            }
+        }
+
+        fn texture_bytes(&self, texture_id: crate::AtlasTextureId) -> usize {
+            self.backend.texture_bytes(texture_id)
+        }
+    }
+
+    /// An atlas that counts frames and retires idle tiles as a renderer's
+    /// does once a frame is drawn.
+    #[derive(Default)]
+    struct RetiringAtlas(parking_lot::Mutex<crate::AtlasState<LiveTiles>>);
+
+    impl RetiringAtlas {
+        fn on_frame_drawn(&self, scene: &crate::Scene) {
+            let mut state = self.0.lock();
+            state.note_frame_drawn(scene);
+            state.retire_unused(crate::ATLAS_TILE_MAX_IDLE_FRAMES);
+        }
+
+        fn retired(&self) -> usize {
+            self.0.lock().backend.retired
+        }
+
+        fn assert_holds_tiles_of(&self, scene: &crate::Scene) {
+            let state = self.0.lock();
+            for sprite in &scene.monochrome_sprites {
+                assert!(
+                    state
+                        .backend
+                        .live
+                        .contains(&(sprite.tile.texture_id.index, sprite.tile.tile_id)),
+                    "the scene names a retired tile"
+                );
+            }
+        }
+    }
+
+    impl crate::PlatformAtlas for RetiringAtlas {
+        fn get_or_insert_with<'a>(
+            &self,
+            key: crate::AtlasKey,
+            build: &mut dyn FnMut() -> Result<Option<(Size<DevicePixels>, Cow<'a, [u8]>)>>,
+        ) -> Result<Option<AtlasTile>> {
+            self.0.lock().get_or_insert_with(key, build)
+        }
+
+        fn remove(&self, key: &crate::AtlasKey) {
+            self.0.lock().remove(key);
+        }
+
+        fn remove_where(&self, predicate: &mut dyn FnMut(&crate::AtlasKey) -> bool) {
+            self.0.lock().remove_where(predicate);
+        }
+
+        fn texture_bytes(&self, texture_id: crate::AtlasTextureId) -> usize {
+            self.0.lock().texture_bytes(texture_id)
+        }
+
+        fn take_glyphs_invalidated(&self) -> bool {
+            self.0.lock().glyphs_invalidated_flag().take()
+        }
+
+        fn frame_index(&self) -> u64 {
+            self.0.lock().frame_index()
+        }
+
+        fn generation(&self) -> u64 {
+            self.0.lock().generation()
+        }
+    }
+
+    /// Replayed sprites name the tiles of the frame they were copied from
+    /// without looking them up again. Presenting a scene marks its tiles in
+    /// use, so a window presenting only replayed lines keeps them however
+    /// long it runs; a window that stops presenting while another sharing
+    /// the atlas runs past the idle limit paints its lines afresh once, then
+    /// replays them again.
+    #[test]
+    fn replayed_lines_never_name_a_retired_tile() {
+        let mut cx = TestAppContext::build_with_text_system(
+            TestDispatcher::new(0),
+            None,
+            Arc::new(InkedTextSystem(NoopTextSystem)),
+        );
+        let window = cx.add_window(|_, _| ReplayedLine {
+            origin: Rc::new(Cell::new(point(px(10.), px(20.)))),
+            color: Rc::new(Cell::new(black())),
+            line: Rc::default(),
+        });
+        let atlas = Arc::new(RetiringAtlas::default());
+        cx.update_window(window.into(), |_, window, _| {
+            window.replace_sprite_atlas(atlas.clone())
+        })
+        .unwrap();
+        type Painted = Vec<(Bounds<ScaledPixels>, AtlasTile, DrawOrder)>;
+        let mut draw = |from_scratch: bool| -> (Painted, usize) {
+            cx.update_window(window.into(), |_, window, cx| {
+                if from_scratch {
+                    window.line_glyph_cache.forget_previous();
+                }
+                let replayed = window.line_glyph_cache.replayed_lines;
+                window.refresh();
+                window.draw(cx).clear(cx);
+                let scene = &window.rendered_frame.scene;
+                atlas.assert_holds_tiles_of(scene);
+                atlas.on_frame_drawn(scene);
+                let painted = scene
+                    .monochrome_sprites
+                    .iter()
+                    .map(|sprite| (sprite.bounds, sprite.tile, sprite.order))
+                    .collect();
+                window.note_rendered_scene_presented();
+                (painted, window.line_glyph_cache.replayed_lines - replayed)
+            })
+            .unwrap()
+        };
+
+        let (first, _) = draw(true);
+        assert!(!first.is_empty());
+        for _ in 0..crate::ATLAS_TILE_MAX_IDLE_FRAMES * 2 {
+            assert_eq!(draw(false).1, 1);
+        }
+        assert_eq!(atlas.retired(), 0);
+        assert_eq!(draw(false).0, first);
+
+        for _ in 0..crate::ATLAS_TILE_MAX_IDLE_FRAMES + 64 {
+            atlas.on_frame_drawn(&crate::Scene::default());
+        }
+        assert!(atlas.retired() > 0);
+        let (repainted, replayed) = draw(false);
+        assert_eq!(replayed, 0);
+        assert_ne!(repainted, first);
+        assert_eq!(draw(false), (repainted.clone(), 1));
+        assert_eq!(draw(true).0, repainted);
+    }
+
+    /// Every glyph whose ink lands inside the content mask has to reach the scene. The mask here
+    /// is a band that contains the painted ink but sits entirely BELOW the old pre-cull box, so
+    /// the old box and the mask do not intersect at all: the old code discarded the whole line
+    /// while every glyph in it was visible.
+    #[test]
+    fn glyphs_inside_the_content_mask_are_not_dropped_by_the_pre_cull() {
+        let platform_text_system = Arc::new(InkedTextSystem(NoopTextSystem));
+        let metrics = platform_text_system.font_metrics(FontId(0));
+        let mut cx = TestAppContext::build_with_text_system(
+            TestDispatcher::new(0),
+            None,
+            platform_text_system,
+        );
+
+        let origin = point(px(0.), px(0.));
+        // Mirrors `paint_line`: the baseline sits `padding_top + ascent` below the pen position.
+        let ascent = FONT_SIZE * (metrics.ascent / metrics.units_per_em as f32);
+        let descent = FONT_SIZE * (metrics.descent / metrics.units_per_em as f32);
+        let baseline = (LINE_HEIGHT - ascent - descent) / 2. + ascent;
+        let old_cull_bottom = metrics.bounding_box(FONT_SIZE).size.height;
+
+        // A band that covers the ink (which spans about `baseline - ink_height ..= baseline`)
+        // while starting below the old cull box, which was `origin.y .. origin.y + font_box`.
+        let mask_top = baseline - px(14.);
+        let mask = Bounds {
+            origin: point(px(-10.), mask_top),
+            size: size(px(1000.), px(60.)),
+        };
+        assert!(
+            mask_top > old_cull_bottom,
+            "the mask has to start below the old cull box for this to exercise the defect \
+             (mask top {mask_top:?}, old box bottom {old_cull_bottom:?})"
+        );
+
+        let shaped_glyphs = Rc::new(Cell::new(0));
+        let window = cx.add_window({
+            let shaped_glyphs = shaped_glyphs.clone();
+            move |_, _| TextUnderMask {
+                mask,
+                origin,
+                shaped_glyphs,
+            }
+        });
+
+        let painted = cx
+            .update_window(window.into(), |_, window, cx| {
+                window.draw(cx).clear(cx);
+                window.rendered_frame.scene.monochrome_sprites.len()
+                    + window.rendered_frame.scene.subpixel_sprites.len()
+            })
+            .unwrap();
+
+        let expected = shaped_glyphs.get();
+        assert!(
+            expected > 0,
+            "the line shaped no glyphs, so this proved nothing"
+        );
+        assert_eq!(
+            painted, expected,
+            "{} of {expected} glyphs never reached the scene even though their ink is inside \
+             the content mask, so they were visible: the pre-cull box discarded them",
+            expected - painted
+        );
+    }
+
+    /// Where a glyph's ink lands, in window coordinates, derived from the same numbers
+    /// `paint_line`/`paint_glyph` use. `InkedTextSystem` puts the ink directly above the
+    /// baseline, so the vertical span is `baseline - ink_height ..= baseline`.
+    fn expected_ink(
+        glyph: (GlyphId, Pixels),
+        origin: Point<Pixels>,
+        line_height: Pixels,
+        metrics: &FontMetrics,
+    ) -> Bounds<Pixels> {
+        let (glyph_id, advance_x) = glyph;
+        let ascent = FONT_SIZE * (metrics.ascent / metrics.units_per_em as f32);
+        let descent = FONT_SIZE * (metrics.descent / metrics.units_per_em as f32);
+        let baseline = (line_height - ascent - descent) / 2. + ascent;
+        let height = Pixels(ink_height(glyph_id, FONT_SIZE) as f32);
+        let width = Pixels((FONT_SIZE.0 * 0.5).round());
+        Bounds {
+            origin: point(origin.x + advance_x, origin.y + baseline - height),
+            size: size(width, height),
+        }
+    }
+
+    /// Paints the line once under `mask` and returns how many glyph sprites reached the scene,
+    /// along with the shaped glyphs so the caller can work out how many should have.
+    fn paint_once(
+        line_height: Pixels,
+        origin: Point<Pixels>,
+        mask: Bounds<Pixels>,
+        redraws: usize,
+    ) -> (usize, Vec<(GlyphId, Pixels)>) {
+        let platform_text_system = Arc::new(InkedTextSystem(NoopTextSystem));
+        let mut cx = TestAppContext::build_with_text_system(
+            TestDispatcher::new(0),
+            None,
+            platform_text_system,
+        );
+
+        let glyphs = Rc::new(RefCell::new(Vec::new()));
+        let window = cx.add_window({
+            let glyphs = glyphs.clone();
+            move |_, _| SweepView {
+                mask,
+                origin,
+                line_height,
+                glyphs,
+            }
+        });
+
+        let mut painted = 0;
+        for _ in 0..redraws.max(1) {
+            painted = cx
+                .update_window(window.into(), |_, window, cx| {
+                    window.draw(cx).clear(cx);
+                    window.rendered_frame.scene.monochrome_sprites.len()
+                        + window.rendered_frame.scene.subpixel_sprites.len()
+                })
+                .unwrap();
+        }
+        let glyphs = glyphs.borrow().clone();
+        (painted, glyphs)
+    }
+
+    struct SweepView {
+        mask: Bounds<Pixels>,
+        origin: Point<Pixels>,
+        line_height: Pixels,
+        glyphs: Rc<RefCell<Vec<(GlyphId, Pixels)>>>,
+    }
+
+    impl Render for SweepView {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let mask = self.mask;
+            let origin = self.origin;
+            let line_height = self.line_height;
+            let glyphs = self.glyphs.clone();
+            div().child(canvas(
+                |_, _, _| (),
+                move |_bounds, _, window, cx| {
+                    let runs = [TextRun {
+                        len: TEXT.len(),
+                        font: font("test"),
+                        color: black(),
+                        background_color: None,
+                        underline: None,
+                        strikethrough: None,
+                    }];
+                    let line = window
+                        .text_system()
+                        .shape_line(TEXT.into(), FONT_SIZE, &runs, None);
+                    *glyphs.borrow_mut() = line
+                        .runs
+                        .iter()
+                        .flat_map(|run| run.glyphs.iter())
+                        .map(|glyph| (glyph.id, glyph.position.x))
+                        .collect();
+                    window.with_content_mask(Some(ContentMask { bounds: mask }), |window| {
+                        line.paint(origin, line_height, TextAlign::Left, None, window, cx)
+                            .unwrap();
+                    });
+                },
+            ))
+        }
+    }
+
+    /// The correctness property the whole cull chain has to satisfy: a glyph is painted if and
+    /// only if its ink intersects the content mask. Anything else is either a character missing
+    /// from visible text, or work done on something that cannot be seen.
+    ///
+    /// Swept across line heights, mask edges that slice through the text at every offset, and
+    /// fractional origins that move the glyphs between subpixel variants. Glyphs straddling the
+    /// mask edge are excluded from both bounds, so boundary rounding is never disputed.
+    #[test]
+    fn painted_glyphs_match_the_content_mask_across_configurations() {
+        let metrics = InkedTextSystem(NoopTextSystem).font_metrics(FontId(0));
+        let mut failures = Vec::new();
+        let mut configurations = 0;
+
+        for line_height in [16., 20., 24., 32., 48., 64.] {
+            let line_height = Pixels(line_height);
+            for origin_y in [0., 0.25, 0.5, 7.3] {
+                let origin = point(px(0.), px(origin_y));
+                // Slide a band down through the line so its edges cut the text everywhere.
+                for mask_top in [-20., -5., 0., 4., 8., 12., 16., 20., 24., 30., 40., 60.] {
+                    for mask_height in [6., 12., 24., 60.] {
+                        let mask = Bounds {
+                            origin: point(px(-50.), px(mask_top)),
+                            size: size(px(2000.), px(mask_height)),
+                        };
+                        configurations += 1;
+
+                        let (painted, glyphs) = paint_once(line_height, origin, mask, 1);
+
+                        let mut must_paint = 0;
+                        let mut may_paint = 0;
+                        for glyph in glyphs {
+                            let ink = expected_ink(glyph, origin, line_height, &metrics);
+                            // Shrink and grow by a pixel so glyphs sitting exactly on the edge
+                            // land in neither bucket.
+                            let inside = ink.origin.y >= mask.origin.y + px(1.)
+                                && ink.origin.y + ink.size.height
+                                    <= mask.origin.y + mask.size.height - px(1.);
+                            // Grown by a pixel, so "definitely outside" never claims a glyph
+                            // that overlaps the mask by a sliver.
+                            let outside = ink.origin.y + ink.size.height
+                                <= mask.origin.y - px(1.)
+                                || ink.origin.y >= mask.origin.y + mask.size.height + px(1.);
+                            if inside {
+                                must_paint += 1;
+                            }
+                            if !outside {
+                                may_paint += 1;
+                            }
+                        }
+
+                        if painted < must_paint {
+                            failures.push(format!(
+                                "  line-height {line_height:?} origin.y {origin_y} mask \
+                                 {mask_top}..{}: {painted} painted but {must_paint} glyphs are \
+                                 fully inside the mask ({} dropped while visible)",
+                                mask_top + mask_height,
+                                must_paint - painted
+                            ));
+                        } else if painted > may_paint {
+                            failures.push(format!(
+                                "  line-height {line_height:?} origin.y {origin_y} mask \
+                                 {mask_top}..{}: {painted} painted but only {may_paint} glyphs \
+                                 touch the mask at all",
+                                mask_top + mask_height
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
+        eprintln!("swept {configurations} mask/line-height/origin configurations");
+        assert!(
+            failures.is_empty(),
+            "{} configuration(s) painted a different set of glyphs than the content mask \
+             allows:\n{}",
+            failures.len(),
+            failures
+                .iter()
+                .take(30)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+    }
+
+    /// Drawing the same unchanged view repeatedly takes the cached-paint reuse path from the
+    /// second frame on: prepaint returns no element and `Window::reuse_paint` replays the
+    /// previous frame's recorded slice of paint operations through `Scene::replay`.
+    ///
+    /// If a replayed range were ever stale or misaligned, the replay would silently re-insert a
+    /// wrong slice — dropping or duplicating arbitrary primitives, which for text means
+    /// scattered characters going missing while their neighbours survive. So every redraw has to
+    /// paint exactly what the first one did.
+    #[test]
+    fn cached_replay_paints_the_same_glyphs_every_frame() {
+        let line_height = Pixels(24.);
+        let origin = point(px(0.), px(0.));
+        let mask = Bounds {
+            origin: point(px(-50.), px(-50.)),
+            size: size(px(2000.), px(400.)),
+        };
+
+        let (first, glyphs) = paint_once(line_height, origin, mask, 1);
+        assert!(!glyphs.is_empty(), "the line shaped no glyphs");
+        assert_eq!(
+            first,
+            glyphs.len(),
+            "the baseline frame already dropped glyphs, so the replay comparison is meaningless"
+        );
+
+        for redraws in [2usize, 3, 5, 8] {
+            let (painted, _) = paint_once(line_height, origin, mask, redraws);
+            assert_eq!(
+                painted, first,
+                "after {redraws} redraws the scene held {painted} glyph sprites but the first \
+                 frame painted {first}; cached paint reuse changed what was drawn"
+            );
+        }
+    }
+
+    /// Timing harness for the pre-cull change, not a correctness test.
+    ///
+    /// The pre-cull exists to avoid rasterizing glyphs that cannot be seen, and the fix made its
+    /// box larger, so it now admits some glyphs that the exact cull in `Scene::insert_primitive`
+    /// rejects a moment later. This paints a realistic scrolled block of text under a viewport
+    /// mask — most rows clipped away, a band visible — and reports the wall time plus how many
+    /// glyphs survived, so the extra work can be compared against the old box by reverting it.
+    ///
+    /// Run with: cargo test -p gpui --release --lib pre_cull_paint_cost -- --nocapture --ignored
+    #[test]
+    #[ignore = "timing harness, run manually"]
+    fn pre_cull_paint_cost() {
+        const ROWS: usize = 200;
+        const ITERATIONS: usize = 200;
+        const BATCHES: usize = 7;
+        let line_height = Pixels(24.);
+        // A viewport showing roughly 25 rows out of 200: the rest must be culled.
+        let mask = Bounds {
+            origin: point(px(0.), px(1200.)),
+            size: size(px(1200.), px(600.)),
+        };
+
+        let platform_text_system = Arc::new(InkedTextSystem(NoopTextSystem));
+        let mut cx = TestAppContext::build_with_text_system(
+            TestDispatcher::new(0),
+            None,
+            platform_text_system,
+        );
+        let painted = Rc::new(Cell::new(0usize));
+        let window = cx.add_window({
+            let painted = painted.clone();
+            move |_, _| ScrolledTextView {
+                mask,
+                line_height,
+                rows: ROWS,
+                painted,
+            }
+        });
+
+        // Warm the glyph caches so the measurement is paint work, not first-touch rasterization.
+        for _ in 0..3 {
+            cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))
+                .unwrap();
+        }
+
+        // Report the best of several batches. The minimum is the robust estimator here, since
+        // scheduling noise can only ever make a batch slower, never faster.
+        let mut sprites = 0;
+        let mut best_ms = f64::INFINITY;
+        let mut worst_ms: f64 = 0.;
+        for _ in 0..BATCHES {
+            let started = std::time::Instant::now();
+            for _ in 0..ITERATIONS {
+                sprites = cx
+                    .update_window(window.into(), |_, window, cx| {
+                        window.draw(cx).clear(cx);
+                        window.rendered_frame.scene.monochrome_sprites.len()
+                            + window.rendered_frame.scene.subpixel_sprites.len()
+                    })
+                    .unwrap();
+            }
+            let per_frame = started.elapsed().as_secs_f64() * 1000.0 / ITERATIONS as f64;
+            best_ms = best_ms.min(per_frame);
+            worst_ms = worst_ms.max(per_frame);
+        }
+
+        eprintln!(
+            "pre-cull paint cost: {ROWS} rows, {BATCHES}x{ITERATIONS} frames; best \
+             {best_ms:.4} ms/frame, worst {worst_ms:.4}; {sprites} sprites reached the scene \
+             out of {} glyphs painted",
+            painted.get(),
+        );
+    }
+
+    struct ScrolledTextView {
+        mask: Bounds<Pixels>,
+        line_height: Pixels,
+        rows: usize,
+        painted: Rc<Cell<usize>>,
+    }
+
+    impl Render for ScrolledTextView {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let mask = self.mask;
+            let line_height = self.line_height;
+            let rows = self.rows;
+            let painted = self.painted.clone();
+            div().size_full().child(
+                canvas(
+                    |_, _, _| (),
+                    move |bounds, _, window, cx| {
+                        let runs = [TextRun {
+                            len: TEXT.len(),
+                            font: font("test"),
+                            color: black(),
+                            background_color: None,
+                            underline: None,
+                            strikethrough: None,
+                        }];
+                        let line = window
+                            .text_system()
+                            .shape_line(TEXT.into(), FONT_SIZE, &runs, None);
+                        let glyphs_per_row: usize =
+                            line.runs.iter().map(|run| run.glyphs.len()).sum();
+                        painted.set(glyphs_per_row * rows);
+                        // The viewport is the canvas itself, so the mask is guaranteed to be
+                        // inside the window; `with_content_mask` intersects, and a mask outside
+                        // the window would cull everything and measure nothing.
+                        let _ = mask;
+                        window.with_content_mask(
+                            Some(ContentMask { bounds }),
+                            |window| {
+                                // Scroll most of the rows off the top so the cull has real work.
+                                let scrolled = bounds.origin.y - line_height * (rows as f32 / 4.);
+                                for row in 0..rows {
+                                    let origin =
+                                        point(bounds.origin.x, scrolled + line_height * row as f32);
+                                    line.paint(
+                                        origin,
+                                        line_height,
+                                        TextAlign::Left,
+                                        None,
+                                        window,
+                                        cx,
+                                    )
+                                    .unwrap();
+                                }
+                            },
+                        );
+                    },
+                )
+                .size_full(),
+            )
+        }
     }
 }

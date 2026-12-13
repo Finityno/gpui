@@ -1,8 +1,8 @@
 use crate::{
-    BoolExt, MacDisplay, NSRange, NSStringExt, TISCopyCurrentKeyboardInputSource,
-    TISGetInputSourceProperty, WindowFrameSource, events::platform_input_from_native,
-    kTISPropertyInputSourceIsASCIICapable, kTISPropertyInputSourceType, kTISTypeKeyboardInputMode,
-    main_thread_marker, ns_string, renderer,
+    main_thread_marker, AppleActivity, BoolExt, MacDisplay, MacPlatform, NSRange, NSStringExt,
+    TISCopyCurrentKeyboardInputSource, TISGetInputSourceProperty, WindowFrameSource,
+    events::platform_input_from_native, kTISPropertyInputSourceIsASCIICapable,
+    kTISPropertyInputSourceType, kTISTypeKeyboardInputMode, ns_string, renderer,
 };
 use anyhow::Result;
 use block2::RcBlock;
@@ -10,12 +10,13 @@ use dispatch2::DispatchQueue;
 use gpui::{
     AnyWindowHandle, BackgroundExecutor, Bounds, Capslock, CursorStyle, ExternalDragPayload,
     ExternalPaths, FileDropEvent, ForegroundExecutor, FrameRequestSource, KeyDownEvent,
-    KeybindingKeystroke, Keystroke, Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, Pixels, PlatformAtlas, PlatformDisplay, PlatformFrameSignal,
-    PlatformInput, PlatformInputHandler, PlatformWindow, Point, PromptButton, PromptLevel,
-    RequestFrameOptions, SharedString, Size, SystemWindowTab, WindowAppearance,
-    WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowKind, WindowParams,
-    WindowVisibility, point, px, size,
+    KeybindingKeystroke, Keymap, Keystroke, Modifiers, ModifiersChangedEvent, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, NativeMenuItem, Pixels, PlatformAtlas,
+    PlatformDisplay, PlatformFrameSignal, PlatformInput, PlatformInputHandler, PlatformWindow,
+    Point, PresentReport, PromptButton, PromptLevel, RequestFrameOptions, Rgba, SharedString,
+    Size, SystemWindowTab, Task, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
+    WindowControlArea, WindowGlassStyle, WindowKind, WindowParams, WindowVisibility, point, px,
+    size,
 };
 #[cfg(any(test, feature = "test-support"))]
 use image::RgbaImage;
@@ -26,7 +27,7 @@ use core_foundation_sys::number::{CFBooleanGetValue, CFBooleanRef};
 use core_graphics::display::CGDirectDisplayID;
 use ctor::ctor;
 use futures::channel::oneshot;
-use gpui_platform_apple::display_link::DisplayLinkFrames;
+use gpui_platform_apple::display_link::{CADisplayLink, DisplayLinkFrames};
 use gpui_util::ResultExt;
 use objc2::{
     AnyThread, MainThreadMarker, Message, class, msg_send,
@@ -40,40 +41,41 @@ use objc2::{
 )]
 use objc2_app_kit::NSFilenamesPboardType;
 use objc2_app_kit::{
-    NSAlert, NSAlertStyle, NSAppearance, NSAutoresizingMaskOptions, NSBackingStoreType, NSBeep,
+    NSAlert, NSAlertStyle, NSAppearance, NSAutoresizingMaskOptions, NSBackingStoreType, NSBeep, NSControlStateValueOn,
     NSButton, NSColor, NSDragOperation, NSDraggingContext, NSDraggingImageComponent,
-    NSDraggingImageComponentIconKey, NSDraggingItem, NSEventModifierFlags, NSEventType,
-    NSPasteboardWriting, NSRequestUserAttentionType, NSScreen, NSTrackingArea,
-    NSTrackingAreaOptions, NSView, NSViewLayerContentsPlacement, NSViewLayerContentsRedrawPolicy,
-    NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState, NSWindow,
+    NSDraggingImageComponentIconKey, NSDraggingItem, NSEventModifierFlags, NSEventType, NSMenu,
+    NSMenuItem, NSPasteboardWriting, NSRequestUserAttentionType, NSScreen, NSTrackingArea,
+    NSTrackingAreaOptions, NSView, NSViewLayerContentsPlacement, NSViewLayerContentsRedrawPolicy, NSVisualEffectBlendingMode,
+    NSVisualEffectMaterial, NSVisualEffectState, NSWindow,
     NSWindowAnimationBehavior, NSWindowButton, NSWindowCollectionBehavior, NSWindowOcclusionState,
     NSWindowOrderingMode, NSWindowStyleMask, NSWindowTitleVisibility, NSWorkspace,
 };
 use objc2_core_graphics::CGColor;
 use objc2_foundation::{
-    NSArray, NSInteger, NSNotFound, NSOperatingSystemVersion, NSPoint, NSProcessInfo, NSRect,
-    NSRunLoop, NSRunLoopCommonModes, NSSize, NSString, NSUInteger, NSURL,
+    NSActivityOptions, NSArray, NSInteger, NSNotFound, NSOperatingSystemVersion, NSPoint,
+    NSProcessInfo, NSRect, NSRunLoop, NSRunLoopCommonModes, NSSize, NSString, NSUInteger, NSURL,
 };
 use objc2_uniform_type_identifiers::{UTType, UTTypeData, UTTypeFolder};
 use parking_lot::Mutex;
 use raw_window_handle as rwh;
 use smallvec::SmallVec;
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     ffi::{CStr, CString, c_void},
     mem,
     ops::Range,
     os::unix::ffi::OsStrExt,
     path::PathBuf,
     ptr::{self, NonNull},
-    rc::{Rc, Weak},
+    rc::Rc,
     sync::{
-        Arc, Once,
+        Arc, Once, Weak,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
+mod native_view_backdrops;
 mod native_views;
 
 const WINDOW_STATE_IVAR: &CStr = c"windowState";
@@ -86,6 +88,9 @@ static mut VIEW_CLASS: *const AnyClass = ptr::null();
 static mut BLURRED_VIEW_CLASS: *const AnyClass = ptr::null();
 static mut WINDOW_STATE_ARCHIVER_DELEGATE_CLASS: *const AnyClass = ptr::null();
 static mut WINDOW_STATE_UNARCHIVER_CLASS: *const AnyClass = ptr::null();
+static mut CONTEXT_MENU_TARGET_CLASS: *const AnyClass = ptr::null();
+
+const CONTEXT_MENU_SELECTION_IVAR: &CStr = c"contextMenuSelection";
 
 // WindowLevel const value ref: https://docs.rs/core-graphics2/0.4.1/src/core_graphics2/window_level.rs.html
 #[allow(non_upper_case_globals)]
@@ -94,6 +99,19 @@ const NSNormalWindowLevel: NSInteger = 0;
 const NSFloatingWindowLevel: NSInteger = 3;
 #[allow(non_upper_case_globals)]
 const NSPopUpWindowLevel: NSInteger = 101;
+
+/// The `void *` instance variable `name` of `object`, which this file's
+/// classes declare for the state they share with Rust.
+unsafe fn ivar_slot(object: &AnyObject, name: &CStr) -> *mut *mut c_void {
+    unsafe {
+        object
+            .class()
+            .instance_variable(name)
+            .expect("GPUI instance variable")
+            .load_ptr::<*mut c_void>(object)
+    }
+}
+
 #[derive(PartialEq)]
 pub(crate) enum UserTabbingPreference {
     Never,
@@ -106,6 +124,21 @@ unsafe fn build_classes() {
     unsafe {
         WINDOW_CLASS = build_window_class(c"GPUIWindow", class!(NSWindow));
         PANEL_CLASS = build_window_class(c"GPUIPanel", class!(NSPanel));
+        CONTEXT_MENU_TARGET_CLASS = match ClassBuilder::new(c"GPUIContextMenuTarget", class!(NSObject))
+        {
+            Some(mut decl) => {
+                decl.add_ivar::<*mut c_void>(CONTEXT_MENU_SELECTION_IVAR);
+                decl.add_method(
+                    sel!(handleGPUIContextMenuItem:),
+                    handle_context_menu_item as extern "C" fn(_, Sel, *mut AnyObject),
+                );
+                decl.register()
+            }
+            // Objective-C class names are process-global, so another loaded
+            // image may have registered the name already; native context menus
+            // then stay unavailable instead of panicking at startup.
+            None => ptr::null(),
+        };
         VIEW_CLASS = {
             let mut decl = ClassBuilder::new(c"GPUIView", class!(NSView)).unwrap();
             decl.add_ivar::<*mut c_void>(WINDOW_STATE_IVAR);
@@ -354,7 +387,7 @@ extern "C" fn window_state_unarchiver_restoration_options(
         return ptr::null_mut();
     }
     // SAFETY: we look the class up by name and only send it `alloc`/`init`/`autorelease`, all of
-    // which have the standard `-> id` signature. Returning `nil` when the class is absent is valid.
+    // which have the standard `-> *mut AnyObject` signature. Returning `ptr::null_mut()` when the class is absent is valid.
     unsafe {
         match AnyClass::get(c"NSWindowRestorationOptions") {
             Some(class) => {
@@ -373,6 +406,73 @@ pub(crate) fn convert_mouse_position(position: NSPoint, window_height: Pixels) -
         // macOS screen coordinates are relative to bottom left
         window_height - px(position.y as f32),
     )
+}
+
+unsafe fn create_native_context_menu(
+    items: &[NativeMenuItem],
+    target: *mut AnyObject,
+    keymap: &Keymap,
+    next_tag: &mut NSInteger,
+) -> *mut AnyObject {
+    unsafe {
+        let mtm = MainThreadMarker::new_unchecked();
+        let menu = NSMenu::new(mtm);
+        // The items are enabled explicitly below; the target deliberately does not
+        // implement `validateMenuItem:`, so automatic enabling must stay off.
+        menu.setAutoenablesItems(false);
+        for item in items {
+            let ns_item: Retained<NSMenuItem> = match item {
+                NativeMenuItem::Separator => NSMenuItem::separatorItem(mtm),
+                NativeMenuItem::Submenu {
+                    name,
+                    items,
+                    disabled,
+                } => {
+                    let ns_item = NSMenuItem::new(mtm);
+                    let submenu = create_native_context_menu(items, target, keymap, next_tag);
+                    let _: () = msg_send![&*ns_item, setSubmenu: submenu];
+                    let _: () = msg_send![submenu, release];
+                    ns_item.setTitle(&NSString::from_str(name));
+                    ns_item.setEnabled(!*disabled);
+                    ns_item
+                }
+                NativeMenuItem::Entry(entry) => {
+                    let keystrokes = entry.action.as_ref().and_then(|action| {
+                        MacPlatform::keystrokes_for_menu_action(action.as_ref(), keymap)
+                    });
+                    let ns_item = MacPlatform::new_menu_item_with_key_equivalent(
+                        &entry.name,
+                        sel!(handleGPUIContextMenuItem:),
+                        keystrokes,
+                        mtm,
+                    );
+                    if entry.checked {
+                        ns_item.setState(NSControlStateValueOn);
+                    }
+                    ns_item.setEnabled(!entry.disabled);
+                    let _: () = msg_send![&*ns_item, setTarget: target];
+                    ns_item.setTag(*next_tag);
+                    *next_tag += 1;
+                    ns_item
+                }
+            };
+            menu.addItem(&ns_item);
+        }
+        // Owned (+1) by the caller, which releases it.
+        Retained::into_raw(menu).cast()
+    }
+}
+
+extern "C" fn handle_context_menu_item(this: &AnyObject, _: Sel, item: *mut AnyObject) {
+    unsafe {
+        let selection =
+            *ivar_slot(this, CONTEXT_MENU_SELECTION_IVAR) as *mut Cell<isize>;
+        if selection.is_null() {
+            return;
+        }
+        let tag: NSInteger = msg_send![item, tag];
+        (*selection).set(tag as isize);
+    }
 }
 
 /// Stores the cursor style on the active GPUI window and invalidates its cursor rects.
@@ -653,14 +753,10 @@ unsafe fn apply_simple_fullscreen_plan(
     }
 }
 
-/// What paces a window's frames. The choice depends only on the OS version,
-/// so it is made once per window.
-enum FrameSource {
-    /// macOS 14+: the view's `CADisplayLink`.
-    View(Rc<DisplayLinkFrames>),
-    /// Earlier systems: the shared `CVDisplayLink` registry, joined on first start.
-    DisplayLink(Option<WindowFrameSource>),
-}
+/// The `CADisplayLink` a window's [`DisplayLinkFrames`] currently ticks from,
+/// kept so a tick can read the refresh it targets. Replaced whenever the link
+/// is rebuilt.
+type CurrentViewLink = Rc<RefCell<Option<Retained<CADisplayLink>>>>;
 
 struct MacWindowState {
     handle: AnyWindowHandle,
@@ -668,10 +764,40 @@ struct MacWindowState {
     native_window: *mut AnyObject,
     native_view: NonNull<AnyObject>,
     blurred_view: Option<*mut AnyObject>,
+    // Requested glass backdrop tint; applied to `blurred_view` when it is an
+    // `NSGlassEffectView`, remembered here so recreations reapply it.
+    glass_tint: Option<Rgba>,
+    // Requested glass backdrop style, remembered like `glass_tint`.
+    glass_style: WindowGlassStyle,
     background_appearance: WindowBackgroundAppearance,
     cursor_style: CursorStyle,
     cursor_visible: Arc<AtomicBool>,
-    frame_source: FrameSource,
+    frame_source: Option<WindowFrameSource>,
+    /// The view's `CADisplayLink`, on macOS 14 and later; `None` otherwise.
+    /// It paces the window while it is visible; a window that renders while
+    /// hidden falls back to `frame_source` then.
+    view_frames: Option<Rc<DisplayLinkFrames>>,
+    /// The link `view_frames` ticks from; see [`CurrentViewLink`].
+    view_link: CurrentViewLink,
+    /// Whether GPUI wants a frame request on the next display refresh. The
+    /// display link only wakes this window while it is set, so an idle
+    /// window costs nothing per vsync. Starts set so the first frame draws.
+    frame_demand: Arc<AtomicBool>,
+    /// The wake for a frame GPUI asked for at a later time
+    /// ([`PlatformWindow::request_frame_at`]). The next such request replaces
+    /// it, which drops this one's timer.
+    deferred_frame: Option<Task<()>>,
+    /// Until when frames answer the user; only those are reported to the
+    /// performance controller (see `frame_work_interval`).
+    interactive_until: Option<Instant>,
+    /// Keeps the display link and the drawable-sized textures while AppKit
+    /// reports the window occluded; see `WindowOptions::render_while_hidden`.
+    render_while_hidden: bool,
+    /// Held for a window that renders while hidden. A process whose windows
+    /// are all hidden is a candidate for App Nap, which after about 30 s
+    /// stretches its 16 ms timers past 100 ms; that would pace the frames
+    /// this window keeps drawing unlike a visible window's.
+    _hidden_rendering_activity: Option<gpui::ActivityGuard>,
     renderer: renderer::Renderer,
     request_frame_callback: Option<Box<dyn FnMut(RequestFrameOptions)>>,
     event_callback: Option<Box<dyn FnMut(PlatformInput) -> gpui::DispatchEventResult>>,
@@ -714,15 +840,96 @@ struct MacWindowState {
     select_next_tab_callback: Option<Box<dyn FnMut()>>,
     select_previous_tab_callback: Option<Box<dyn FnMut()>>,
     toggle_tab_bar_callback: Option<Box<dyn FnMut()>>,
+    /// Whether this window was given a tabbing identifier, and so may be a
+    /// native tab. Kept per window because `allowsAutomaticWindowTabbing` is
+    /// class-wide: configuring any window overwrites it, so it does not say
+    /// whether this one can be a tab.
+    native_tabbing: bool,
     activated_least_once: bool,
     closed: Arc<AtomicBool>,
+    printing: crate::printing::PrintOwner,
     accesskit_adapter: Option<accesskit_macos::SubclassingAdapter>,
     // The parent window if this window is a sheet (Dialog kind)
     sheet_parent: Option<*mut AnyObject>,
+    /// The most recently presented native context menu. Held here — not
+    /// released when its selection is reported — so a stray action message
+    /// delivered after the tracking session still lands on live objects; the
+    /// next presented menu (or the window state going away) drops this
+    /// reference, and the invocation's own popup/report task holds the other,
+    /// so nothing is freed while an invocation is still in flight.
+    active_context_menu: Option<Arc<ActiveContextMenu>>,
+    /// Distinguishes context-menu invocations, so a popup task queued behind a
+    /// newer invocation can tell it was superseded and skip presenting.
+    context_menu_generation: u64,
     native_views: native_views::NativeViews,
+    native_view_backdrops: native_view_backdrops::Backdrops,
+}
+
+/// Everything a presented native context menu keeps alive: the `NSMenu`, its
+/// `GPUIContextMenuTarget`, and the selection cell the target writes into.
+///
+/// Shared through an `Arc` rather than an `Rc` because one reference sits in
+/// `MacWindowState`, which is `Send`: the last reference can be released from
+/// whichever thread drops the window state, so the count must be atomic and
+/// the AppKit teardown must hop to the main thread when it is not already
+/// there.
+struct ActiveContextMenu {
+    generation: u64,
+    menu: *mut AnyObject,
+    target: *mut AnyObject,
+    selection: *mut Cell<isize>,
+}
+
+/// The pointers an `ActiveContextMenu` owns, detached from it so the teardown
+/// can be handed to the main queue whole when the last reference goes away on
+/// another thread.
+struct ContextMenuTeardown {
+    menu: *mut AnyObject,
+    target: *mut AnyObject,
+    selection: *mut Cell<isize>,
+}
+
+impl ContextMenuTeardown {
+    unsafe fn run(self) {
+        unsafe {
+            *ivar_slot(&*self.target, CONTEXT_MENU_SELECTION_IVAR) = ptr::null_mut();
+            let _: () = msg_send![self.menu, release];
+            let _: () = msg_send![self.target, release];
+            drop(Box::from_raw(self.selection));
+        }
+    }
+}
+
+impl Drop for ActiveContextMenu {
+    fn drop(&mut self) {
+        extern "C" fn teardown_on_main(context: *mut c_void) {
+            unsafe {
+                Box::from_raw(context as *mut ContextMenuTeardown).run();
+            }
+        }
+
+        let teardown = ContextMenuTeardown {
+            menu: self.menu,
+            target: self.target,
+            selection: self.selection,
+        };
+        let is_main_thread: Bool = unsafe { msg_send![class!(NSThread), isMainThread] };
+        if is_main_thread == Bool::YES {
+            unsafe { teardown.run() }
+        } else {
+            unsafe {
+                let context = Box::into_raw(Box::new(teardown)) as *mut c_void;
+                DispatchQueue::main().exec_async_f(context, teardown_on_main);
+            }
+        }
+    }
 }
 
 impl MacWindowState {
+    fn set_presents_with_transaction(&mut self, enabled: bool) {
+        self.renderer.set_presents_with_transaction(enabled);
+    }
+
     fn move_traffic_light(&mut self) {
         if !self.native_titlebar_visible {
             self.update_native_titlebar_visibility();
@@ -884,41 +1091,75 @@ impl MacWindowState {
         }
     }
 
-    fn start_display_link(&mut self) {
-        if !self
+    /// A display-link tick already queued when the window went occluded can
+    /// still draw once, rebuilding the intermediate textures that
+    /// `windowDidChangeOcclusionState:` released, with no later transition to
+    /// release them again. Dropping them after any draw made while not
+    /// visible keeps an occluded window at zero; the frame's command buffer
+    /// holds its own references until the GPU is done.
+    fn release_intermediates_if_occluded(&mut self) {
+        let visible = self
             .native_window()
             .occlusionState()
-            .contains(NSWindowOcclusionState::Visible)
-        {
-            self.stop_display_link();
+            .contains(NSWindowOcclusionState::Visible);
+        if visible || self.render_while_hidden {
             return;
         }
-        match &mut self.frame_source {
-            FrameSource::View(frames) => frames.resume(),
-            FrameSource::DisplayLink(frame_source) => {
-                if let Some(existing) = frame_source.as_mut() {
-                    existing.stop();
-                }
-                let screen: *mut AnyObject = unsafe { msg_send![self.native_window, screen] };
-                let Some(display_id) = display_id_for_screen(screen) else {
-                    // AppKit can temporarily report no screen while displays are being reconfigured.
-                    return;
-                };
-                let data = self.native_view.as_ptr() as *mut c_void;
-                frame_source
-                    .get_or_insert_with(|| WindowFrameSource::new(data, step))
-                    .start(display_id)
-                    .log_err();
-            }
+        self.renderer.release_intermediate_textures();
+    }
+
+    fn start_display_link(&mut self) {
+        self.stop_display_link();
+        let visible = self
+            .native_window()
+            .occlusionState()
+            .contains(NSWindowOcclusionState::Visible);
+        if !self.render_while_hidden && !visible {
+            return;
         }
+        // A hidden window that keeps rendering stays on the CVDisplayLink
+        // pacing it was built and measured on: a view's CADisplayLink follows
+        // what the compositor shows.
+        if visible && let Some(view_frames) = &self.view_frames {
+            view_frames.resume();
+            return;
+        }
+        let screen: *mut AnyObject = unsafe { msg_send![self.native_window, screen] };
+        let Some(display_id) = display_id_for_screen(screen) else {
+            // AppKit can temporarily report no screen while displays are being reconfigured.
+            return;
+        };
+        let data = self.native_view.as_ptr() as *mut c_void;
+        let frame_demand = &self.frame_demand;
+        self.frame_source
+            .get_or_insert_with(|| WindowFrameSource::new(data, step, frame_demand.clone()))
+            .start(display_id)
+            .log_err();
     }
 
     fn stop_display_link(&mut self) {
-        match &mut self.frame_source {
-            FrameSource::View(link) => link.stop(),
-            FrameSource::DisplayLink(Some(frame_source)) => frame_source.stop(),
-            FrameSource::DisplayLink(None) => {}
+        if let Some(view_frames) = &self.view_frames {
+            view_frames.stop();
         }
+        if let Some(frame_source) = self.frame_source.as_mut() {
+            frame_source.stop();
+        }
+    }
+
+    /// Whether a display link of either kind is pacing the window, and so
+    /// delivers a frame request on the display's next refresh.
+    fn display_link_running(&self) -> bool {
+        self.view_display_link_active()
+            || self
+                .frame_source
+                .as_ref()
+                .is_some_and(WindowFrameSource::is_running)
+    }
+
+    fn view_display_link_active(&self) -> bool {
+        self.view_frames
+            .as_ref()
+            .is_some_and(|view_frames| view_frames.debug_state().active)
     }
 
     fn is_maximized(&self) -> bool {
@@ -1011,8 +1252,10 @@ impl MacWindowState {
     }
 }
 
+unsafe impl Send for MacWindowState {}
+
 pub(crate) struct MacWindow(
-    Rc<Mutex<MacWindowState>>,
+    Arc<Mutex<MacWindowState>>,
     MainThreadMarker,
     /// The view link's frame waker, kept outside the lock so waking never
     /// waits on it. `None` when a `CVDisplayLink` paces frames.
@@ -1035,6 +1278,7 @@ impl MacWindow {
             display_id,
             window_min_size,
             tabbing_identifier,
+            render_while_hidden,
             use_display_p3,
             ..
         }: WindowParams,
@@ -1045,7 +1289,7 @@ impl MacWindow {
     ) -> Result<Self> {
         let bounds = window_bounds.get_bounds();
         autoreleasepool(|_| unsafe {
-            let renderer = renderer::new_renderer(renderer_context, false, use_display_p3)?;
+            let renderer = renderer::new_renderer(renderer_context.clone(), false, use_display_p3)?;
             let allows_automatic_window_tabbing = tabbing_identifier.is_some();
             if allows_automatic_window_tabbing {
                 let () = msg_send![class!(NSWindow), setAllowsAutomaticWindowTabbing: Bool::YES];
@@ -1152,9 +1396,10 @@ impl MacWindow {
             assert!(!native_view.is_null());
 
             let native_view_ptr = NonNull::new_unchecked(native_view);
-            let mut view_link = None;
-            let state = Rc::new_cyclic(|weak_state| {
-                let frames = is_macos_version_at_least(NSOperatingSystemVersion {
+            let view_link = CurrentViewLink::default();
+            let mut view_frames = None;
+            let state = Arc::new_cyclic(|weak_state: &Weak<Mutex<MacWindowState>>| {
+                view_frames = is_macos_version_at_least(NSOperatingSystemVersion {
                     majorVersion: 14,
                     minorVersion: 0,
                     patchVersion: 0,
@@ -1162,14 +1407,11 @@ impl MacWindow {
                 .then(|| {
                     let weak_state = weak_state.clone();
                     let native_view = native_view_ptr.cast::<NSView>();
+                    let view_link = view_link.clone();
                     Rc::new(DisplayLinkFrames::new(
                         marker,
                         |target, selector| {
-                            // `native_view` is a live `GPUIView` (`NSView` subclass), and
-                            // `DisplayLink` supplies a target implementing `selector`.
-                            native_view
-                                .as_ref()
-                                .displayLinkWithTarget_selector(target, selector)
+                            create_view_display_link(native_view, &view_link, target, selector)
                         },
                         move || {
                             if let Some(window_state) = weak_state.upgrade() {
@@ -1178,82 +1420,101 @@ impl MacWindow {
                         },
                     ))
                 });
-                let frame_source = match &frames {
-                    Some(frames) => FrameSource::View(frames.clone()),
-                    None => FrameSource::DisplayLink(None),
-                };
-                view_link = frames;
                 Mutex::new(MacWindowState {
-                    handle,
-                    foreground_executor,
-                    native_window,
-                    native_view: native_view_ptr,
-                    blurred_view: None,
-                    background_appearance: WindowBackgroundAppearance::Opaque,
-                    cursor_style: CursorStyle::Arrow,
-                    cursor_visible,
-                    frame_source,
-                    renderer,
-                    request_frame_callback: None,
-                    event_callback: None,
-                    activate_callback: None,
-                    visibility_callback: None,
-                    last_visibility: None,
-                    resize_callback: None,
-                    moved_callback: None,
-                    display_changed_callback: None,
-                    should_close_callback: None,
-                    close_callback: None,
-                    appearance_changed_callback: None,
-                    input_handler: None,
-                    last_key_equivalent: None,
-                    last_left_mouse_down_event: None,
-                    synthetic_drag_counter: 0,
-                    traffic_light_position: titlebar
-                        .as_ref()
-                        .and_then(|titlebar| titlebar.traffic_light_position),
-                    native_titlebar_visible: true,
-                    traffic_light_frames: None,
-                    pre_fullscreen_traffic_light_frames: None,
-                    transparent_titlebar: titlebar
-                        .as_ref()
-                        .is_none_or(|titlebar| titlebar.appears_transparent),
-                    previous_modifiers_changed_event: None,
-                    keystroke_for_do_command: None,
-                    do_command_handled: None,
-                    external_files_dragged: false,
-                    first_mouse: false,
-                    app_owns_titlebar_drag,
-                    fullscreen_restore_bounds: Bounds::default(),
-                    is_exiting_fullscreen: false,
-                    simple_fullscreen_state: None,
-                    move_tab_to_new_window_callback: None,
-                    merge_all_windows_callback: None,
-                    select_next_tab_callback: None,
-                    select_previous_tab_callback: None,
-                    toggle_tab_bar_callback: None,
-                    activated_least_once: false,
-                    closed: Arc::new(AtomicBool::new(false)),
-                    accesskit_adapter: None,
-                    sheet_parent: None,
-                    native_views: native_views::NativeViews::default(),
+                handle,
+                foreground_executor,
+                native_window,
+                native_view: native_view_ptr,
+                blurred_view: None,
+                glass_tint: None,
+                glass_style: WindowGlassStyle::Regular,
+                background_appearance: WindowBackgroundAppearance::Opaque,
+                cursor_style: CursorStyle::Arrow,
+                cursor_visible,
+                frame_source: None,
+                view_frames: view_frames.clone(),
+                view_link: view_link.clone(),
+                frame_demand: Arc::new(AtomicBool::new(true)),
+                deferred_frame: None,
+                interactive_until: None,
+                render_while_hidden,
+                // `LatencyCritical` is the part that matters: user-initiated
+                // alone still lets the timers be coalesced.
+                _hidden_rendering_activity: render_while_hidden.then(|| {
+                    AppleActivity::begin(
+                        "Rendering a hidden window",
+                        NSActivityOptions::UserInitiatedAllowingIdleSystemSleep
+                            | NSActivityOptions::LatencyCritical,
+                    )
+                }),
+                renderer,
+                request_frame_callback: None,
+                event_callback: None,
+                activate_callback: None,
+                visibility_callback: None,
+                last_visibility: None,
+                resize_callback: None,
+                moved_callback: None,
+                display_changed_callback: None,
+                should_close_callback: None,
+                close_callback: None,
+                appearance_changed_callback: None,
+                input_handler: None,
+                last_key_equivalent: None,
+                last_left_mouse_down_event: None,
+                synthetic_drag_counter: 0,
+                traffic_light_position: titlebar
+                    .as_ref()
+                    .and_then(|titlebar| titlebar.traffic_light_position),
+                native_titlebar_visible: true,
+                traffic_light_frames: None,
+                pre_fullscreen_traffic_light_frames: None,
+                transparent_titlebar: titlebar
+                    .as_ref()
+                    .is_none_or(|titlebar| titlebar.appears_transparent),
+                previous_modifiers_changed_event: None,
+                keystroke_for_do_command: None,
+                do_command_handled: None,
+                external_files_dragged: false,
+                first_mouse: false,
+                app_owns_titlebar_drag,
+                fullscreen_restore_bounds: Bounds::default(),
+                is_exiting_fullscreen: false,
+                simple_fullscreen_state: None,
+                move_tab_to_new_window_callback: None,
+                merge_all_windows_callback: None,
+                select_next_tab_callback: None,
+                select_previous_tab_callback: None,
+                toggle_tab_bar_callback: None,
+                // Only these kinds are given the identifier below.
+                native_tabbing: allows_automatic_window_tabbing
+                    && matches!(kind, WindowKind::Normal | WindowKind::Floating),
+                activated_least_once: false,
+                closed: Arc::new(AtomicBool::new(false)),
+                printing: crate::printing::PrintOwner::default(),
+                accesskit_adapter: None,
+                sheet_parent: None,
+                active_context_menu: None,
+                context_menu_generation: 0,
+                native_views: native_views::NativeViews::default(),
+                native_view_backdrops: native_view_backdrops::Backdrops::default(),
                 })
             });
-            let mut window = Self(state, marker, view_link);
+            let mut window = Self(state, marker, view_frames);
 
             (*native_window)
                 .class()
                 .instance_variable(WINDOW_STATE_IVAR)
                 .expect("GPUI window state ivar")
                 .load_ptr::<*mut c_void>(&*native_window)
-                .write(Rc::into_raw(window.0.clone()).cast_mut().cast());
+                .write(Arc::into_raw(window.0.clone()).cast_mut().cast());
             let _: () = msg_send![native_window, setDelegate: native_window];
             (*native_view)
                 .class()
                 .instance_variable(WINDOW_STATE_IVAR)
                 .expect("GPUI view state ivar")
                 .load_ptr::<*mut c_void>(&*native_view)
-                .write(Rc::into_raw(window.0.clone()).cast_mut().cast());
+                .write(Arc::into_raw(window.0.clone()).cast_mut().cast());
 
             if let Some(title) = titlebar
                 .as_ref()
@@ -1325,8 +1586,21 @@ impl MacWindow {
             match kind {
                 WindowKind::Normal | WindowKind::Floating => {
                     if kind == WindowKind::Floating {
+                        // NSPanel defaults to hiding when the app deactivates. Clear that so
+                        // floating windows stay visible above normal windows when focus moves to
+                        // another app, matching the expected "always on top" behavior.
+                        let _: () = msg_send![native_window, setFloatingPanel: Bool::YES];
+                        let _: () = msg_send![native_window, setHidesOnDeactivate: Bool::NO];
                         // Let the window float keep above normal windows.
                         let _: () = msg_send![native_window, setLevel: NSFloatingWindowLevel];
+                        // "Always on top" has to hold across Spaces and over
+                        // fullscreen apps too, or the panel is simply left
+                        // behind on the Space it was opened on.
+                        let _: () = msg_send![
+                            native_window,
+                            setCollectionBehavior: NSWindowCollectionBehavior::CanJoinAllSpaces
+                                | NSWindowCollectionBehavior::FullScreenAuxiliary
+                        ];
                         let _: () = msg_send![native_window, setAcceptsMouseMovedEvents: Bool::YES];
                     } else {
                         let _: () = msg_send![native_window, setLevel: NSNormalWindowLevel];
@@ -1421,6 +1695,11 @@ impl MacWindow {
                 let mut window_state = window.0.lock();
                 window_state.move_traffic_light();
                 window_state.sheet_parent = sheet_parent;
+                // A window that is never shown gets no occlusion change to
+                // start its link from.
+                if render_while_hidden {
+                    window_state.start_display_link();
+                }
             }
 
             Ok(window)
@@ -1488,9 +1767,10 @@ impl MacWindow {
 impl Drop for MacWindow {
     fn drop(&mut self) {
         let mut this = self.0.lock();
+        this.printing.close();
         // `accesskit_macos::SubclassingAdapter::for_window` strong-retains the
         // window's content view, and that content view keeps the `GPUIView` it
-        // hosts alive. Together with the `Rc<Mutex<MacWindowState>>` parked in
+        // hosts alive. Together with the `Arc<Mutex<MacWindowState>>` parked in
         // both views' `windowState` ivar, that forms
         // `MacWindowState -> adapter -> content view -> GPUIView -> MacWindowState`,
         // a cycle the delegate/`frame_source` teardown below cannot break. Drop
@@ -1498,12 +1778,14 @@ impl Drop for MacWindow {
         // renderer's command queue are actually released with the window.
         drop(this.accesskit_adapter.take());
         this.renderer.destroy();
+        this.native_view_backdrops.remove_all();
         let window = this.native_window;
         let sheet_parent = this.sheet_parent.take();
-        match &mut this.frame_source {
-            FrameSource::View(link) => link.invalidate(),
-            FrameSource::DisplayLink(frame_source) => drop(frame_source.take()),
+        this.frame_source.take();
+        if let Some(view_frames) = &this.view_frames {
+            view_frames.invalidate();
         }
+        this.view_link.take();
         unsafe {
             let _: () = msg_send![this.native_window, setDelegate: ptr::null_mut::<AnyObject>()];
         }
@@ -1511,6 +1793,16 @@ impl Drop for MacWindow {
         // A delivery task queued by `report_visibility` may still run after the
         // GPUI window is gone; without a callback it has nothing to notify.
         this.visibility_callback.take();
+        // The accessibility adapter retains the window's content view, whose
+        // GPUIView subview holds a raw `Arc` back to this state, so leaving
+        // the adapter in place keeps the state — and with it the renderer,
+        // its layer, drawables and atlas — alive after the window is gone.
+        // Take it out here and release it once the window has closed. The
+        // last mouse-down event and context menu are dropped the same way so
+        // no other AppKit object retained by the state can close that loop.
+        let accesskit_adapter = this.accesskit_adapter.take();
+        let last_left_mouse_down_event = this.last_left_mouse_down_event.take();
+        let active_context_menu = this.active_context_menu.take();
         this.foreground_executor
             .spawn(async move {
                 unsafe {
@@ -1518,6 +1810,9 @@ impl Drop for MacWindow {
                         let _: () = msg_send![parent, endSheet: window];
                     }
                     let _: () = msg_send![window, close];
+                    drop(accesskit_adapter);
+                    drop(last_left_mouse_down_event);
+                    drop(active_context_menu);
                     let _: *mut AnyObject = msg_send![window, autorelease];
                 }
             })
@@ -1634,7 +1929,11 @@ impl PlatformWindow for MacWindow {
     }
 
     fn set_tabbing_identifier(&self, tabbing_identifier: Option<String>) {
-        let native_window = self.0.lock().native_window;
+        let native_window = {
+            let mut lock = self.0.lock();
+            lock.native_tabbing = tabbing_identifier.is_some();
+            lock.native_window
+        };
         unsafe {
             let allows_automatic_window_tabbing = tabbing_identifier.is_some();
             if allows_automatic_window_tabbing {
@@ -1795,6 +2094,23 @@ impl PlatformWindow for MacWindow {
         }
     }
 
+    fn set_appearance_override(&self, appearance: Option<WindowAppearance>) {
+        // `setAppearance:` synchronously notifies effective-appearance
+        // observers (`view_did_change_effective_appearance`), which take this
+        // window's state lock — holding it across the call deadlocks the main
+        // thread on the first application.
+        let native_window = self.0.lock().native_window;
+        unsafe {
+            let native_appearance: *mut AnyObject = match appearance {
+                Some(appearance) => {
+                    crate::window_appearance::window_appearance_to_native(appearance)
+                }
+                None => ptr::null_mut(),
+            };
+            let _: () = msg_send![native_window, setAppearance: native_appearance];
+        }
+    }
+
     fn display(&self) -> Option<Rc<dyn PlatformDisplay>> {
         let screen: *mut AnyObject = unsafe { msg_send![self.0.lock().native_window, screen] };
         let display_id = display_id_for_screen(screen)?;
@@ -1824,6 +2140,20 @@ impl PlatformWindow for MacWindow {
 
     fn take_input_handler(&mut self) -> Option<PlatformInputHandler> {
         self.0.as_ref().lock().input_handler.take()
+    }
+
+    fn print_pdf(&self, options: gpui::PrintPdfOptions) -> oneshot::Receiver<anyhow::Result<gpui::PrintOutcome>> {
+        let (parent, owner, executor) = {
+            let state = self.0.lock();
+            // SAFETY: MacWindow owns this NSWindow; retaining it keeps the object alive
+            // while native completion unwinds after GPUI has closed its owner.
+            let parent = unsafe { Retained::retain(state.native_window .cast::<NSWindow>()) };
+            (parent, state.printing.clone(), state.foreground_executor.clone())
+        };
+        if let Some(parent) = parent { return crate::printing::print_pdf(parent, self.1, options, owner, &executor); }
+        let (sender, receiver) = oneshot::channel();
+        if sender.send(Err(anyhow::anyhow!("The print window has closed"))).is_err() { log::debug!("Print receiver closed before owner lookup"); }
+        receiver
     }
 
     fn prompt(
@@ -1980,15 +2310,34 @@ impl PlatformWindow for MacWindow {
 
     fn set_background_appearance(&self, background_appearance: WindowBackgroundAppearance) {
         let mut this = self.0.as_ref().lock();
+        let appearance_changed = this.background_appearance != background_appearance;
         this.background_appearance = background_appearance;
 
-        let opaque = background_appearance == WindowBackgroundAppearance::Opaque;
-        this.renderer.update_transparency(!opaque);
+        // `MicaBackdrop` on macOS is a Finder-style backdrop: the WINDOW
+        // stays opaque to the window server — whole-window compositing
+        // (shadow, color handling) matches a normal opaque window exactly —
+        // while the Metal layer goes transparent, so translucent regions
+        // reveal a behind-window `NSVisualEffectView` beneath it (its
+        // behind-window sampling works in opaque windows). `Blurred` keeps
+        // the fully non-opaque window with the Liquid Glass material.
+        let opaque_window = matches!(
+            background_appearance,
+            WindowBackgroundAppearance::Opaque
+                | WindowBackgroundAppearance::MicaBackdrop
+                | WindowBackgroundAppearance::MicaAltBackdrop
+        );
+        let transparent_layer = background_appearance != WindowBackgroundAppearance::Opaque;
+        this.renderer.update_transparency(transparent_layer);
 
         unsafe {
-            let _: () = msg_send![this.native_window, setOpaque: opaque.to_objc()];
-            let background_color = if opaque {
+            let _: () = msg_send![this.native_window, setOpaque: opaque_window.to_objc()];
+            let background_color = if background_appearance == WindowBackgroundAppearance::Opaque
+            {
                 NSColor::colorWithSRGBRed_green_blue_alpha(0f64, 0f64, 0f64, 1f64)
+            } else if opaque_window {
+                // Behind the backdrop view; an opaque window needs an opaque
+                // fallback fill.
+                NSColor::windowBackgroundColor()
             } else {
                 // Not using `+[NSColor clearColor]` to avoid broken shadow.
                 NSColor::colorWithSRGBRed_green_blue_alpha(0f64, 0f64, 0f64, 0.0001)
@@ -1996,18 +2345,58 @@ impl PlatformWindow for MacWindow {
             let _: () = msg_send![this.native_window, setBackgroundColor: &*background_color];
             this.native_views.background = None;
 
-            if background_appearance != WindowBackgroundAppearance::Blurred {
+            let wants_backdrop_view = matches!(
+                background_appearance,
+                WindowBackgroundAppearance::Blurred
+                    | WindowBackgroundAppearance::MicaBackdrop
+                    | WindowBackgroundAppearance::MicaAltBackdrop
+            );
+            // Recreate on appearance changes so Blurred ↔ Mica switches
+            // swap the backing view class (glass vs visual-effect).
+            if appearance_changed || !wants_backdrop_view {
                 if let Some(blur_view) = this.blurred_view {
                     let _: () = msg_send![blur_view, removeFromSuperview];
                     this.blurred_view = None;
                 }
-            } else if this.blurred_view.is_none() {
+            }
+            if wants_backdrop_view && this.blurred_view.is_none() {
                 let content_view: *mut AnyObject = msg_send![this.native_window, contentView];
                 let frame: NSRect = msg_send![content_view, bounds];
-                let blur_view: *mut AnyObject = msg_send![BLURRED_VIEW_CLASS, alloc];
-                let blur_view: *mut AnyObject = msg_send![blur_view, initWithFrame: frame];
-                let _: () = msg_send![blur_view, setAutoresizingMask: NSAutoresizingMaskOptions::ViewWidthSizable
-                        | NSAutoresizingMaskOptions::ViewHeightSizable];
+                // On macOS 26+ use the native Liquid Glass material
+                // (`NSGlassEffectView`), which refracts the window's
+                // backdrop with edge lensing and highlights instead of the
+                // plain frosted blur of `NSVisualEffectView`. Fall back to
+                // the blurred view when the class isn't available, and use
+                // it always for the opaque-window Mica modes (the glass
+                // view needs a non-opaque window to sample the desktop).
+                let glass_class = if background_appearance == WindowBackgroundAppearance::Blurred {
+                    AnyClass::get(c"NSGlassEffectView")
+                } else {
+                    None
+                };
+                let blur_view: *mut AnyObject = if let Some(glass_class) = glass_class {
+                    let view: *mut AnyObject = msg_send![glass_class, alloc];
+                    msg_send![view, initWithFrame: frame]
+                } else if opaque_window {
+                    // Mica: a plain, natively-configured visual effect
+                    // view with the real sidebar material. BlurredView's
+                    // Selection material + stripped backdrop layers are
+                    // tuned for the colorless non-opaque blur; what
+                    // remains of them in an opaque window renders as a
+                    // glowing wash instead of glass.
+                    let view: *mut AnyObject = msg_send![class!(NSVisualEffectView), alloc];
+                    let view: *mut AnyObject = msg_send![view, initWithFrame: frame];
+                    let _: () = msg_send![view, setMaterial: NSVisualEffectMaterial::Sidebar];
+                    let _: () =
+                        msg_send![view, setState: NSVisualEffectState::FollowsWindowActiveState];
+                    view
+                } else {
+                    let view: *mut AnyObject = msg_send![BLURRED_VIEW_CLASS, alloc];
+                    msg_send![view, initWithFrame: frame]
+                };
+                let _: () = msg_send![blur_view, setAutoresizingMask: NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable];
+                apply_glass_style(blur_view, this.glass_style);
+                apply_glass_tint(blur_view, this.glass_tint);
 
                 let _: () = msg_send![
                     content_view,
@@ -2015,6 +2404,15 @@ impl PlatformWindow for MacWindow {
                     positioned: NSWindowOrderingMode::Below,
                     relativeTo: ptr::null_mut::<AnyObject>()
                 ];
+                // Start in the state the key-status observer keeps it in
+                // afterwards; a blur created for an inactive window otherwise
+                // shows until the next key change. Only the blurred mode: the
+                // observer hides that one alone, and a Mica backdrop follows
+                // the window's active state through its own material state.
+                if background_appearance == WindowBackgroundAppearance::Blurred {
+                    let is_key = this.native_window().isKeyWindow();
+                    let _: () = msg_send![blur_view, setHidden: (!is_key).to_objc()];
+                }
                 this.blurred_view = Some(msg_send![blur_view, autorelease]);
             }
         }
@@ -2022,6 +2420,28 @@ impl PlatformWindow for MacWindow {
 
     fn background_appearance(&self) -> WindowBackgroundAppearance {
         self.0.as_ref().lock().background_appearance
+    }
+
+    fn set_background_glass_tint(&self, tint: Option<Rgba>) {
+        let blurred_view = {
+            let mut this = self.0.as_ref().lock();
+            this.glass_tint = tint;
+            this.blurred_view
+        };
+        if let Some(blurred_view) = blurred_view {
+            unsafe { apply_glass_tint(blurred_view, tint) };
+        }
+    }
+
+    fn set_background_glass_style(&self, style: WindowGlassStyle) {
+        let blurred_view = {
+            let mut this = self.0.as_ref().lock();
+            this.glass_style = style;
+            this.blurred_view
+        };
+        if let Some(blurred_view) = blurred_view {
+            unsafe { apply_glass_style(blurred_view, style) };
+        }
     }
 
     fn is_subpixel_rendering_supported(&self) -> bool {
@@ -2094,6 +2514,118 @@ impl PlatformWindow for MacWindow {
                 }
             })
             .detach();
+    }
+
+    fn can_show_native_context_menu(&self) -> bool {
+        unsafe { !CONTEXT_MENU_TARGET_CLASS.is_null() }
+    }
+
+    fn show_native_context_menu(
+        &self,
+        menu: Vec<NativeMenuItem>,
+        position: Point<Pixels>,
+        keymap: &Keymap,
+        on_select: Box<dyn FnOnce(Option<usize>)>,
+    ) {
+        let target_class = unsafe { CONTEXT_MENU_TARGET_CLASS };
+        if target_class.is_null() {
+            on_select(None);
+            return;
+        }
+        let this = self.0.clone();
+        let mut lock = self.0.lock();
+        let native_view = lock.native_view.as_ptr();
+        let content_height = lock.content_size().height;
+        let executor = lock.foreground_executor.clone();
+
+        unsafe {
+            let selection = Box::into_raw(Box::new(Cell::new(-1isize)));
+            let target: *mut AnyObject = msg_send![target_class, alloc];
+            let target: *mut AnyObject = msg_send![target, init];
+            *ivar_slot(&*target, CONTEXT_MENU_SELECTION_IVAR) = selection.cast::<c_void>();
+
+            let mut next_tag: NSInteger = 0;
+            let ns_menu = create_native_context_menu(&menu, target, keymap, &mut next_tag);
+            lock.context_menu_generation += 1;
+            let generation = lock.context_menu_generation;
+            // Deliberately an `Arc` of a non-`Send` type: see the struct's
+            // doc — the count must be atomic because `MacWindowState` is
+            // `Send`, while every AppKit call in the teardown hops to the
+            // main thread itself.
+            #[allow(clippy::arc_with_non_send_sync)]
+            let invocation = Arc::new(ActiveContextMenu {
+                generation,
+                menu: ns_menu,
+                target,
+                selection,
+            });
+            // Replaces the previous invocation's slot. If that invocation is
+            // still in flight its popup/report task holds the other reference,
+            // so nothing is freed under it; once both are gone the menu closed
+            // long ago and anything it could still be sent has been delivered.
+            lock.active_context_menu = Some(Arc::clone(&invocation));
+            drop(lock);
+
+            let native_view: *mut AnyObject = msg_send![native_view, retain];
+
+            let ns_position = NSPoint::new(
+                f64::from(position.x),
+                f64::from(content_height - position.y),
+            );
+            // Popping up the menu runs a nested, modal event loop, so it must not
+            // happen while a state lock is held or from inside the current event's
+            // dispatch — defer it to the executor.
+            let inner_executor = executor.clone();
+            executor
+                .spawn(async move {
+                    // A later invocation queued before this one ran has already
+                    // replaced it as the window's current menu; presenting a
+                    // stale menu on top of (or instead of) the newer one would
+                    // be wrong, so skip the popup and report a dismissal. Once
+                    // the check passes no input event can supersede this
+                    // invocation before the popup returns: the check and the
+                    // popup share the main thread, and the tracking session
+                    // consumes input. The popup's nested run loop does still
+                    // service timers and other run-loop sources, so one of
+                    // those can replace the window's slot mid-popup; that is
+                    // harmless because this task owns its own reference to the
+                    // invocation and reports through it, not through the slot.
+                    let superseded = {
+                        let state = this.lock();
+                        state
+                            .active_context_menu
+                            .as_ref()
+                            .map(|active| active.generation)
+                            != Some(generation)
+                    };
+                    if superseded {
+                        on_select(None);
+                        let _: () = msg_send![native_view, release];
+                        return;
+                    }
+                    let _: Bool = msg_send![
+                        invocation.menu,
+                        popUpMenuPositioningItem: ptr::null_mut::<AnyObject>(),
+                        atLocation: ns_position,
+                        inView: native_view
+                    ];
+                    // The chosen item's action message can be delivered through
+                    // the main run loop after the tracking session ends, so read
+                    // the selection on the next tick, not immediately. The task
+                    // owns its invocation, so the read hits this menu's own
+                    // still-live cell even if a newer menu has replaced it in
+                    // the window state, and a completed selection is never
+                    // converted into a dismissal by that replacement.
+                    inner_executor
+                        .spawn(async move {
+                            let picked = (*invocation.selection).get();
+                            on_select((picked >= 0).then_some(picked as usize));
+                            let _: () = msg_send![native_view, release];
+                        })
+                        .detach();
+                })
+                .detach();
+        }
     }
 
     fn minimize(&self) {
@@ -2172,8 +2704,58 @@ impl PlatformWindow for MacWindow {
         }
     }
 
+    fn frame_waker(&self) -> Option<Rc<dyn Fn()>> {
+        // Only the shared flag and a weak handle to the view link are
+        // captured, never the window state, so the waker (stored in GPUI's
+        // invalidator, which the request-frame callback owns) cannot keep
+        // the window alive.
+        let frame_demand = self.0.lock().frame_demand.clone();
+        let view_frames = self.2.as_ref().map(Rc::downgrade);
+        Some(Rc::new(move || {
+            frame_demand.store(true, Ordering::Release);
+            if let Some(view_frames) = view_frames.as_ref().and_then(std::rc::Weak::upgrade) {
+                view_frames.wake();
+            }
+        }))
+    }
+
+    // GPUI calls this without waking the frame waker when a window only needs
+    // a present, so a paused view link must resume here too.
+    fn schedule_frame(&self) {
+        if let Some(view_frames) = &self.2 {
+            view_frames.wake();
+        }
+    }
+
+    // Without this GPUI wakes the frame source after every frame of a scene
+    // that animates on its own, so the link runs on every refresh between the
+    // animation's steps, however far apart.
+    fn request_frame_at(&self, at: Instant) -> bool {
+        let Some(wait) = deferred_frame_wait(Instant::now(), at) else {
+            return false;
+        };
+        let mut lock = self.0.lock();
+        let frame_demand = lock.frame_demand.clone();
+        let view_frames = self.2.as_ref().map(Rc::downgrade);
+        let timer = lock.foreground_executor.background_executor().timer(wait);
+        // As in `frame_waker`, the window state is not captured.
+        let wake = lock.foreground_executor.spawn(async move {
+            timer.await;
+            frame_demand.store(true, Ordering::Release);
+            if let Some(view_frames) = view_frames.as_ref().and_then(std::rc::Weak::upgrade) {
+                view_frames.wake();
+            }
+        });
+        lock.deferred_frame = Some(wake);
+        true
+    }
+
     fn on_request_frame(&self, callback: Box<dyn FnMut(RequestFrameOptions)>) {
         self.0.as_ref().lock().request_frame_callback = Some(callback);
+    }
+
+    fn set_interactive_until(&self, until: Instant) {
+        self.0.as_ref().lock().interactive_until = Some(until);
     }
 
     fn on_input(&self, callback: Box<dyn FnMut(PlatformInput) -> gpui::DispatchEventResult>) {
@@ -2276,16 +2858,7 @@ impl PlatformWindow for MacWindow {
     }
 
     fn draw(&self, scene: &gpui::Scene) {
-        if let Some(view_link) = &self.2 {
-            view_link.did_present();
-        }
-        let mut this = self.0.lock();
-        let native_view_layout = native_views::plan_layout(&this, scene);
-        native_views::update_background(&mut this, scene);
-        native_views::scene_drawn(&mut this, scene);
-        this.renderer.draw(scene);
-        drop(this);
-        native_views::apply_layout(&self.0, native_view_layout);
+        self.present(scene);
     }
 
     unsafe fn attach_native_view(
@@ -2317,21 +2890,26 @@ impl PlatformWindow for MacWindow {
         self.0.lock().native_views.key_down_before_callback = Some(callback);
     }
 
-    // GPUI calls this without waking the frame waker when a window only needs
-    // a present, so a paused view link must resume here too.
-    fn schedule_frame(&self) {
-        if let Some(view_link) = &self.2 {
-            view_link.wake();
+    fn present(&self, scene: &gpui::Scene) -> PresentReport {
+        if let Some(view_frames) = &self.2 {
+            view_frames.did_present();
         }
-    }
-
-    fn frame_waker(&self) -> Option<Rc<dyn Fn()>> {
-        let view_link = Rc::downgrade(self.2.as_ref()?);
-        Some(Rc::new(move || {
-            if let Some(view_link) = view_link.upgrade() {
-                view_link.wake();
-            }
-        }))
+        let mut this = self.0.lock();
+        let native_view_layout = native_views::plan_layout(&this, scene);
+        let backdrops = native_view_backdrops::plan(&this, scene);
+        native_views::update_background(&mut this, scene);
+        native_views::scene_drawn(&mut this, scene);
+        // Every present comes through here (gpui core never calls `draw`),
+        // so the occluded-window release has to happen here too, or a window
+        // keeps the intermediates a stray draw rebuilt while it was hidden.
+        let report = this.renderer.draw(scene);
+        this.release_intermediates_if_occluded();
+        drop(this);
+        // After the present, with the window state unlocked: AppKit calls
+        // back into the window as a view's frame or first responder changes.
+        native_views::apply_layout(&self.0, native_view_layout);
+        native_view_backdrops::apply(&self.0, backdrops);
+        report
     }
 
     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
@@ -2367,9 +2945,9 @@ impl PlatformWindow for MacWindow {
             "screen_display_id": display_id_for_screen(screen),
             "frame": [frame.origin.x, frame.origin.y, frame.size.width, frame.size.height],
             "backing_scale_factor": window.backingScaleFactor(),
-            "frame_source": match &state.frame_source {
-                FrameSource::View(frames) => {
-                    let debug = frames.debug_state();
+            "frame_source": match (&state.view_frames, &state.frame_source) {
+                (Some(view_frames), _) if state.view_display_link_active() => {
+                    let debug = view_frames.debug_state();
                     serde_json::json!({
                         "kind": "CADisplayLink",
                         "attached": debug.attached,
@@ -2378,8 +2956,8 @@ impl PlatformWindow for MacWindow {
                         "woken": debug.woken,
                     })
                 }
-                FrameSource::DisplayLink(Some(frame_source)) => frame_source.debug_state(),
-                FrameSource::DisplayLink(None) => serde_json::json!({
+                (_, Some(frame_source)) => frame_source.debug_state(),
+                (_, None) => serde_json::json!({
                     "kind": "CVDisplayLink",
                     "attached": false,
                 }),
@@ -2751,14 +3329,51 @@ unsafe fn is_gpui_window(window: *mut AnyObject) -> bool {
     }
 }
 
-unsafe fn get_window_state(object: &AnyObject) -> Rc<Mutex<MacWindowState>> {
+/// Applies `style` to a glass backdrop view. Only `NSGlassEffectView`
+/// responds to `setStyle:`; the plain visual-effect fallbacks are left
+/// untouched. Raw values: 0 = regular, 1 = clear (verified by reading the
+/// property back).
+unsafe fn apply_glass_style(view: *mut AnyObject, style: WindowGlassStyle) {
+    unsafe {
+        let responds: Bool = msg_send![view, respondsToSelector: sel!(setStyle:)];
+        if responds == Bool::YES {
+            let style_value: NSInteger = match style {
+                WindowGlassStyle::Regular => 0,
+                WindowGlassStyle::Clear => 1,
+            };
+            let _: () = msg_send![view, setStyle: style_value];
+        }
+    }
+}
+
+/// Applies `tint` to a glass backdrop view. Only `NSGlassEffectView` responds
+/// to `setTintColor:`; the plain visual-effect fallbacks are left untouched.
+/// `None` restores the untinted adaptive material.
+unsafe fn apply_glass_tint(view: *mut AnyObject, tint: Option<Rgba>) {
+    unsafe {
+        let responds: Bool = msg_send![view, respondsToSelector: sel!(setTintColor:)];
+        if responds == Bool::YES {
+            let color = tint.map(|tint| {
+                NSColor::colorWithSRGBRed_green_blue_alpha(
+                    tint.r as f64,
+                    tint.g as f64,
+                    tint.b as f64,
+                    tint.a as f64,
+                )
+            });
+            let _: () = msg_send![view, setTintColor: color.as_deref()];
+        }
+    }
+}
+
+unsafe fn get_window_state(object: &AnyObject) -> Arc<Mutex<MacWindowState>> {
     unsafe {
         let raw = *object
             .class()
             .instance_variable(WINDOW_STATE_IVAR)
             .expect("GPUI window state ivar")
             .load::<*mut c_void>(object);
-        let rc1 = Rc::from_raw(raw as *mut Mutex<MacWindowState>);
+        let rc1 = Arc::from_raw(raw as *mut Mutex<MacWindowState>);
         let rc2 = rc1.clone();
         mem::forget(rc1);
         rc2
@@ -2769,7 +3384,7 @@ unsafe fn get_window_state(object: &AnyObject) -> Rc<Mutex<MacWindowState>> {
 ///
 /// AppKit can call methods it defines on a window, unlike the delegate methods
 /// GPUI adds, while the window is still being initialized or deallocated.
-unsafe fn window_state_if_set(object: &AnyObject) -> Option<Rc<Mutex<MacWindowState>>> {
+unsafe fn window_state_if_set(object: &AnyObject) -> Option<Arc<Mutex<MacWindowState>>> {
     unsafe {
         let raw = *object
             .class()
@@ -2779,7 +3394,7 @@ unsafe fn window_state_if_set(object: &AnyObject) -> Option<Rc<Mutex<MacWindowSt
         if raw.is_null() {
             return None;
         }
-        let state = Rc::from_raw(raw as *mut Mutex<MacWindowState>);
+        let state = Arc::from_raw(raw as *mut Mutex<MacWindowState>);
         let clone = state.clone();
         mem::forget(state);
         Some(clone)
@@ -2796,7 +3411,7 @@ unsafe fn drop_window_state(object: &AnyObject) {
         // Cleared so that anything the superclass calls while deallocating sees no state.
         *ivar.load_ptr::<*mut c_void>(object) = ptr::null_mut();
         if !raw.is_null() {
-            drop(Rc::from_raw(raw as *mut Mutex<MacWindowState>));
+            drop(Arc::from_raw(raw as *mut Mutex<MacWindowState>));
         }
     }
 }
@@ -3048,7 +3663,7 @@ extern "C" fn handle_key_event(
             // If we're composing, send the key to the input handler first;
             // otherwise we only send to the input handler if we don't have a matching binding.
             // The input handler may call `do_command_by_selector` if it doesn't know how to handle
-            // a key. If it does so, it will return YES so we won't send the key twice.
+            // a key. If it does so, it will return Bool::YES so we won't send the key twice.
             // We also do this for non-printing keys (like arrow keys and escape) as the IME menu
             // may need them even if there is no marked text;
             // however we skip keys with control or the input handler adds control-characters to the buffer.
@@ -3155,7 +3770,7 @@ extern "C" fn handle_key_event(
 
 extern "C" fn handle_view_event(this: &AnyObject, _: Sel, native_event: *mut AnyObject) {
     let window_state = unsafe { get_window_state(this) };
-    let weak_window_state = Rc::downgrade(&window_state);
+    let weak_window_state = Arc::downgrade(&window_state);
     let mut lock = window_state.as_ref().lock();
     let window_height = lock.content_size().height;
     let native_event_type: NSEventType = unsafe { msg_send![native_event, type] };
@@ -3342,7 +3957,7 @@ fn visibility(state: &MacWindowState) -> WindowVisibility {
     }
 }
 
-fn report_visibility(window_state: &Rc<Mutex<MacWindowState>>) {
+fn report_visibility(window_state: &Arc<Mutex<MacWindowState>>) {
     let state = window_state.lock();
     if state.last_visibility.is_none() {
         return;
@@ -3382,18 +3997,33 @@ extern "C" fn window_did_change_occlusion_state(this: &AnyObject, _: Sel, _: *mu
         .occlusionState()
         .contains(NSWindowOcclusionState::Visible)
     {
-        if let FrameSource::View(frames) = &lock.frame_source {
-            let frames = frames.clone();
+        if let Some(view_frames) = lock.view_frames.clone() {
             let native_view = lock.native_view.cast::<NSView>();
+            let view_link = lock.view_link.clone();
             // AppKit may call back into the view while creating the link.
             drop(lock);
-            rebuild_view_display_link(&frames, native_view);
+            rebuild_view_display_link(&view_frames, native_view, &view_link);
             lock = window_state.lock();
         }
+        lock.renderer.restore_drawables();
         lock.move_traffic_light();
         lock.start_display_link();
+    } else if lock.render_while_hidden {
+        // Hands the window from its view link to the CVDisplayLink, which
+        // keeps pacing it while hidden.
+        if lock.view_display_link_active() {
+            lock.start_display_link();
+        }
     } else {
         lock.stop_display_link();
+        // Nothing paints an occluded window, so its drawable-sized
+        // intermediate textures can go; the first draw after it becomes
+        // visible again recreates them. Its in-flight drawable counts
+        // start afresh too, so one raised by a lost presented handler
+        // does not outlive the stretch of presenting it happened in.
+        lock.renderer.release_intermediate_textures();
+        lock.renderer.forget_drawables_in_flight();
+        lock.renderer.release_drawables();
     }
     drop(lock);
     // The only visibility source: AppKit posts this for covering, minimizing,
@@ -3410,16 +4040,34 @@ extern "C" fn window_did_change_occlusion_state(this: &AnyObject, _: Sel, _: *mu
 /// why moving the window to another display revived it. macOS occludes windows
 /// while their display sleeps or reconnects and marks them visible once it is
 /// ready, so a link created then binds to the live display.
-fn rebuild_view_display_link(frames: &DisplayLinkFrames, native_view: NonNull<NSView>) {
+fn rebuild_view_display_link(
+    frames: &DisplayLinkFrames,
+    native_view: NonNull<NSView>,
+    view_link: &CurrentViewLink,
+) {
+    // The window is visible, so its `GPUIView` is alive.
     frames.rebuild(|target, selector| {
-        // The window is visible, so its `GPUIView` is alive, and `DisplayLink`
-        // supplies a target implementing `selector`.
-        unsafe {
-            native_view
-                .as_ref()
-                .displayLinkWithTarget_selector(target, selector)
-        }
+        create_view_display_link(native_view, view_link, target, selector)
     });
+}
+
+/// Asks `native_view` for a `CADisplayLink` that calls `selector` on `target`,
+/// and records it as the window's current link.
+fn create_view_display_link(
+    native_view: NonNull<NSView>,
+    view_link: &CurrentViewLink,
+    target: &AnyObject,
+    selector: Sel,
+) -> Retained<CADisplayLink> {
+    // SAFETY: callers pass the window's live `GPUIView` (an `NSView`
+    // subclass), and `DisplayLink` supplies a target implementing `selector`.
+    let link = unsafe {
+        native_view
+            .as_ref()
+            .displayLinkWithTarget_selector(target, selector)
+    };
+    view_link.replace(Some(link.clone()));
+    link
 }
 
 extern "C" fn window_did_resize(this: &AnyObject, _: Sel, _: *mut AnyObject) {
@@ -3465,7 +4113,7 @@ extern "C" fn window_did_fail_to_exit_fullscreen(this: &AnyObject, _: Sel, _: *m
 
 extern "C" fn window_did_exit_fullscreen(this: &AnyObject, _: Sel, _: *mut AnyObject) {
     // SAFETY: This method is registered only on GPUI window classes, which initialize
-    // WINDOW_STATE_IVAR with an Rc<Mutex<MacWindowState>> during window creation.
+    // WINDOW_STATE_IVAR with an Arc<Mutex<MacWindowState>> during window creation.
     let window_state = unsafe { get_window_state(this) };
     let mut lock = window_state.as_ref().lock();
     lock.is_exiting_fullscreen = false;
@@ -3500,7 +4148,7 @@ extern "C" fn window_did_move(this: &AnyObject, _: Sel, _: *mut AnyObject) {
 }
 
 // Update the window scale factor and drawable size, and call the resize callback if any.
-fn update_window_scale_factor(window_state: &Rc<Mutex<MacWindowState>>) {
+fn update_window_scale_factor(window_state: &Arc<Mutex<MacWindowState>>) {
     let mut lock = window_state.as_ref().lock();
     let scale_factor = lock.scale_factor();
     let size = lock.content_size();
@@ -3529,7 +4177,9 @@ fn update_window_scale_factor(window_state: &Rc<Mutex<MacWindowState>>) {
 extern "C" fn window_did_change_screen(this: &AnyObject, _: Sel, _: *mut AnyObject) {
     let window_state = unsafe { get_window_state(this) };
     let mut lock = window_state.as_ref().lock();
-    if matches!(lock.frame_source, FrameSource::DisplayLink(_)) {
+    // A view link follows its window between displays; a CVDisplayLink is
+    // per display, so it has to be joined again.
+    if !lock.view_display_link_active() {
         lock.start_display_link();
     }
     drop(lock);
@@ -3537,7 +4187,7 @@ extern "C" fn window_did_change_screen(this: &AnyObject, _: Sel, _: *mut AnyObje
     report_display_change(&window_state);
 }
 
-fn report_display_change(window_state: &Rc<Mutex<MacWindowState>>) {
+fn report_display_change(window_state: &Arc<Mutex<MacWindowState>>) {
     let executor = window_state.lock().foreground_executor.clone();
     // AppKit can post screen changes while GPUI is updating a window, e.g.
     // from `setFrame:`, so deliver after that update completes.
@@ -3582,7 +4232,32 @@ extern "C" fn window_did_change_key_status(this: &AnyObject, selector: Sel, _: *
         return;
     }
 
+    // In glass mode, render inactive windows opaque (drop the blur) to match
+    // macOS and avoid the GPU cost of the effect on background windows. The
+    // user-requested appearance stays in `background_appearance`; only the
+    // effective rendering follows the active state.
+    if lock.background_appearance == WindowBackgroundAppearance::Blurred {
+        unsafe {
+            // Keep the Metal layer transparent; only hide the blur on inactive
+            // windows and fill the system window background color (adapts to
+            // light/dark). The translucent content then shows over that solid
+            // surface instead of being dimmed over the (now hidden) blur.
+            // Active windows stay near-clear so the blur shows through.
+            let background_color = if is_active {
+                // Not using `+[NSColor clearColor]` to avoid broken shadow.
+                NSColor::colorWithSRGBRed_green_blue_alpha(0f64, 0f64, 0f64, 0.0001)
+            } else {
+                NSColor::textBackgroundColor()
+            };
+            let _: () = msg_send![lock.native_window, setBackgroundColor: &*background_color];
+            if let Some(blur_view) = lock.blurred_view {
+                let _: () = msg_send![blur_view, setHidden: (!is_active).to_objc()];
+            }
+        }
+    }
+
     let executor = lock.foreground_executor.clone();
+    let native_window = lock.native_window;
     drop(lock);
 
     let a11y_events = {
@@ -3602,13 +4277,38 @@ extern "C" fn window_did_change_key_status(this: &AnyObject, selector: Sel, _: *
     // This is only done on subsequent activations (not the first) to ensure the initial focus
     // path is properly established. Without this guard, the focus state would remain unset until
     // the first mouse click, causing keybindings to be non-functional.
+    //
+    // It is also only done for a window that shares a native tab group with another, or that can
+    // be a native tab and was hidden. The frame presents inside a Core Animation transaction,
+    // on the main thread, while AppKit's activation is still in progress, so a wait for a
+    // drawable there (a compositor still holding the window's drawables from before it was
+    // deactivated) stalls the activation for every app, not just this one. A visible window with
+    // no sibling tab has no tab switch to hide, and its display link, which runs whenever the
+    // window is visible, presents on the next refresh. A hidden window's display link is stopped,
+    // so without this frame it would show its content from before it was hidden until the
+    // occlusion change restarts the link and a refresh passes: this is the tab left in front
+    // after closing the one above it, which AppKit may already have taken out of the group. A
+    // window given no tabbing identifier is never a tab, so a hidden one (behind another app's
+    // window and brought forward with Cmd-Tab) is left to its display link.
     if selector == sel!(windowDidBecomeKey:) && is_active {
+        // Asked before the window-state lock is taken, so nothing AppKit does in answering can
+        // find it held.
+        let shares_a_tab_group = unsafe {
+            let tabbed_windows: *mut AnyObject = msg_send![native_window, tabbedWindows];
+            !tabbed_windows.is_null() && {
+                let count: NSUInteger = msg_send![tabbed_windows, count];
+                count > 1
+            }
+        };
         let window_state = unsafe { get_window_state(this) };
         let mut lock = window_state.lock();
 
         if lock.activated_least_once {
-            if let Some(mut callback) = lock.request_frame_callback.take() {
-                lock.renderer.set_presents_with_transaction(true);
+            let display_link_running = lock.display_link_running();
+            if (shares_a_tab_group || (lock.native_tabbing && !display_link_running))
+                && let Some(mut callback) = lock.request_frame_callback.take()
+            {
+                lock.set_presents_with_transaction(true);
                 lock.stop_display_link();
                 drop(lock);
                 callback(RequestFrameOptions {
@@ -3619,7 +4319,7 @@ extern "C" fn window_did_change_key_status(this: &AnyObject, selector: Sel, _: *
 
                 let mut lock = window_state.lock();
                 lock.request_frame_callback = Some(callback);
-                lock.renderer.set_presents_with_transaction(false);
+                lock.set_presents_with_transaction(false);
                 lock.start_display_link();
             }
         } else {
@@ -3662,6 +4362,7 @@ extern "C" fn close_window(this: &AnyObject, _: Sel) {
             let window_state = get_window_state(this);
             let mut lock = window_state.as_ref().lock();
             let was_closed = lock.closed.swap(true, Ordering::AcqRel);
+            lock.printing.close();
             (
                 (!was_closed).then_some(lock.native_view),
                 lock.close_callback.take(),
@@ -3740,7 +4441,14 @@ extern "C" fn display_layer(this: &AnyObject, _: Sel, _: *mut AnyObject) {
     let window_state = unsafe { get_window_state(this) };
     let mut lock = window_state.lock();
     if let Some(mut callback) = lock.request_frame_callback.take() {
-        lock.renderer.set_presents_with_transaction(true);
+        // The frame presents inside the Core Animation transaction that
+        // resizes the window, so it lands in step with the new window frame.
+        // A present deferred here would be retried on the next display
+        // refresh, outside the transaction, and show stretched until then.
+        // That cannot happen while the layer's `nextDrawable` waits for a
+        // drawable, where a ptr::null_mut() drops the frame instead; an acquire that can
+        // give up without one has to keep this present in the transaction.
+        lock.set_presents_with_transaction(true);
         lock.stop_display_link();
         drop(lock);
         callback(RequestFrameOptions {
@@ -3751,11 +4459,24 @@ extern "C" fn display_layer(this: &AnyObject, _: Sel, _: *mut AnyObject) {
 
         let mut lock = window_state.lock();
         lock.request_frame_callback = Some(callback);
-        lock.renderer.set_presents_with_transaction(false);
+        lock.set_presents_with_transaction(false);
         lock.start_display_link();
         drop(lock);
         native_views::check_pointer_after_frame(&window_state);
     }
+}
+
+/// The shortest wait for which a window stops its frame source until a frame
+/// GPUI asked for at a later time. A paused link takes a refresh or two to
+/// deliver again, which a 30 or 60 fps animation would show as a late step,
+/// so a nearer frame is waited for with the link running.
+const MIN_DEFERRED_FRAME_WAIT: Duration = Duration::from_millis(100);
+
+/// How long to sleep for a frame GPUI asked for at `at`, or `None` when it is
+/// too near to stop the frame source for.
+fn deferred_frame_wait(now: Instant, at: Instant) -> Option<Duration> {
+    at.checked_duration_since(now)
+        .filter(|wait| *wait >= MIN_DEFERRED_FRAME_WAIT)
 }
 
 extern "C" fn step(view: *mut c_void) {
@@ -3764,42 +4485,72 @@ extern "C" fn step(view: *mut c_void) {
     let mut lock = window_state.lock();
 
     if let Some(mut callback) = lock.request_frame_callback.take() {
-        let signal = match &lock.frame_source {
-            FrameSource::DisplayLink(Some(frame_source)) => frame_source.take_signal(),
-            _ => None,
-        };
-        let (signal_at, signal_source) = signal.map_or(
-            (None, FrameRequestSource::NativeCallback),
-            |(at, source)| (Some(at), source),
-        );
+        let (signal_at, signal_source) = lock
+            .frame_source
+            .as_ref()
+            .and_then(WindowFrameSource::take_signal)
+            .map_or(
+                (None, FrameRequestSource::NativeCallback),
+                |(at, source)| (Some(at), source),
+            );
+        let frame_deadline = lock
+            .frame_source
+            .as_ref()
+            .and_then(WindowFrameSource::take_frame_deadline)
+            .filter(|_| {
+                lock.interactive_until
+                    .is_some_and(|until| Instant::now() < until)
+            });
         drop(lock);
+        let frame_work = frame_deadline.and_then(crate::frame_work_interval::frame_starts);
         callback(RequestFrameOptions {
             signal_at,
             signal_source,
             ..Default::default()
         });
+        drop(frame_work);
         window_state.lock().request_frame_callback = Some(callback);
         native_views::check_pointer_after_frame(&window_state);
     }
 }
 
-fn display_link_frame(window_state: &Rc<Mutex<MacWindowState>>) {
+/// One tick of the view's `CADisplayLink`: GPUI's frame request. The link
+/// pauses after a tick in which GPUI neither presented nor asked for another
+/// frame (see [`DisplayLinkFrames`]).
+fn display_link_frame(window_state: &Arc<Mutex<MacWindowState>>) {
     let signal_at = PlatformFrameSignal::capture(gpui_scheduler::Instant::now);
     let mut lock = window_state.lock();
-    let FrameSource::View(frames) = &lock.frame_source else {
+    let Some(frames) = lock.view_frames.clone() else {
         return;
     };
-    let frames = frames.clone();
     let Some(mut callback) = lock.request_frame_callback.take() else {
         return;
     };
+    let target_timestamp = lock
+        .view_link
+        .borrow()
+        .as_ref()
+        .map(|link| link.targetTimestamp());
+    let frame_deadline = target_timestamp
+        .and_then(|target| {
+            crate::media_time_to_host_time(target, objc2_core_video::CVGetHostClockFrequency())
+        })
+        .map(|target| {
+            crate::display_link_frame_deadline(objc2_core_video::CVGetCurrentHostTime(), target)
+        })
+        .filter(|_| {
+            lock.interactive_until
+                .is_some_and(|until| Instant::now() < until)
+        });
     drop(lock);
     frames.begin_frame();
+    let frame_work = frame_deadline.and_then(crate::frame_work_interval::frame_starts);
     callback(RequestFrameOptions {
         signal_at,
         signal_source: FrameRequestSource::NativeCallback,
         ..Default::default()
     });
+    drop(frame_work);
     window_state.lock().request_frame_callback = Some(callback);
     frames.end_frame();
     native_views::check_pointer_after_frame(window_state);
@@ -3812,13 +4563,12 @@ fn draw_after_input(this: &AnyObject) {
     let signal_at = PlatformFrameSignal::capture(gpui_scheduler::Instant::now);
     let window_state = unsafe { get_window_state(this) };
     let mut lock = window_state.lock();
-    let FrameSource::View(view_link) = &lock.frame_source else {
+    let Some(view_link) = lock.view_frames.clone() else {
         return;
     };
     if !view_link.has_pending_wake() || !view_link.can_draw_early() {
         return;
     }
-    let view_link = view_link.clone();
     let Some(mut callback) = lock.request_frame_callback.take() else {
         return;
     };
@@ -4004,6 +4754,11 @@ extern "C" fn do_command_by_selector(this: &AnyObject, _: Sel, _: Sel) {
 }
 
 extern "C" fn view_did_change_effective_appearance(this: &AnyObject, _: Sel) {
+    // The reentrancy hazard here (`setAppearance:` fires this observer
+    // synchronously, so a programmatic appearance change made while GPUI holds
+    // an `App` borrow would re-enter it) is handled upstream in
+    // `gpui::Window`'s `on_appearance_changed` callback, which defers the
+    // update onto the foreground executor.
     unsafe {
         let state = get_window_state(this);
         let appearance_changed_callback = {
@@ -4231,7 +4986,7 @@ async fn synthetic_drag(
 /// Sends the specified FileDropEvent using `PlatformInput::FileDrop` to the window
 /// state and updates the window state according to the event passed.
 fn send_file_drop_event(
-    window_state: Rc<Mutex<MacWindowState>>,
+    window_state: Arc<Mutex<MacWindowState>>,
     file_drop_event: FileDropEvent,
 ) -> bool {
     let external_files_dragged = match file_drop_event {
@@ -4468,6 +5223,26 @@ extern "C" fn toggle_tab_bar(this: &AnyObject, _sel: Sel, _id: *mut AnyObject) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_frame_due_soon_keeps_the_frame_source_running() {
+        let now = Instant::now();
+        // The steps of a 60 and a 30 fps animation, and a frame already due.
+        for wait in [Duration::from_millis(16), Duration::from_millis(33)] {
+            assert_eq!(deferred_frame_wait(now, now + wait), None, "{wait:?}");
+        }
+        assert_eq!(deferred_frame_wait(now, now), None);
+        assert_eq!(deferred_frame_wait(now + Duration::from_secs(1), now), None);
+    }
+
+    #[test]
+    fn a_frame_due_later_is_slept_for() {
+        let now = Instant::now();
+        // An inactive window's animation step, and one held for a day.
+        for wait in [Duration::from_millis(250), Duration::from_secs(24 * 60 * 60)] {
+            assert_eq!(deferred_frame_wait(now, now + wait), Some(wait), "{wait:?}");
+        }
+    }
 
     #[test]
     fn display_id_for_screen_handles_missing_metadata() {

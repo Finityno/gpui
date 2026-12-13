@@ -6,7 +6,7 @@ use windows::Win32::Graphics::Direct3D11::D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION;
 
 use crate::FontRenderingParams;
 use crate::directx_devices::DirectXDevices;
-use crate::directx_renderer::D3D11Renderer;
+use crate::directx_renderer::DirectXRenderer;
 
 /// Headless frames start from opaque black, like the Metal and wgpu headless renderers.
 const CLEAR_COLOR: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
@@ -14,7 +14,7 @@ const CLEAR_COLOR: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
 /// Renders scenes into an offscreen Direct3D 11 texture, with the same pipelines
 /// that draw GPUI windows on Windows.
 pub struct D3D11HeadlessRenderer {
-    renderer: D3D11Renderer,
+    renderer: DirectXRenderer,
     #[cfg(feature = "bench-support")]
     gpu_frame_profiler: profiler::GpuFrameProfiler,
 }
@@ -24,11 +24,11 @@ impl D3D11HeadlessRenderer {
     /// Machines without a GPU get the WARP software adapter.
     pub fn new() -> Result<Self> {
         let devices = DirectXDevices::new().context("Creating DirectX devices")?;
-        let renderer = D3D11Renderer::new_offscreen(&devices, headless_font_rendering_params())
+        let renderer = DirectXRenderer::new_offscreen(&devices, headless_font_rendering_params())
             .context("Creating headless DirectX renderer")?;
         Ok(Self {
             #[cfg(feature = "bench-support")]
-            gpu_frame_profiler: profiler::GpuFrameProfiler::new(renderer.device_context().clone()),
+            gpu_frame_profiler: profiler::GpuFrameProfiler::new(devices.device_context.clone()),
             renderer,
         })
     }
@@ -41,8 +41,8 @@ impl D3D11HeadlessRenderer {
                 && size.height.0 as u32 <= D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION,
             "invalid headless render target size: {size:?}"
         );
-        self.renderer.try_resize(size)?;
-        self.renderer.render(scene, CLEAR_COLOR)?;
+        self.renderer.resize(size)?;
+        self.renderer.draw(scene, CLEAR_COLOR)?;
         self.renderer.check_device()
     }
 
@@ -70,7 +70,7 @@ impl gpui::PlatformHeadlessRenderer for D3D11HeadlessRenderer {
         size: Size<DevicePixels>,
     ) -> Result<image::RgbaImage> {
         self.render(scene, size)?;
-        self.renderer.read_render_target()
+        self.renderer.read_back_render_target()
     }
 
     fn render_scene(&mut self, scene: &Scene, size: Size<DevicePixels>) -> Result<()> {

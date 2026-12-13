@@ -87,6 +87,42 @@ impl PathTiles {
         &self.curves
     }
 
+    /// These tiles moved by `delta`, in device pixels. A curve's quadratic
+    /// terms are relative to its start, so only positions move.
+    pub(crate) fn translated(&self, delta: Point<f32>) -> Self {
+        let moved = |position: Point<f32>| point(position.x + delta.x, position.y + delta.y);
+        Self {
+            bounds: Bounds {
+                origin: point(
+                    ScaledPixels(self.bounds.origin.x.0 + delta.x),
+                    ScaledPixels(self.bounds.origin.y.0 + delta.y),
+                ),
+                size: self.bounds.size,
+            },
+            tiles: self
+                .tiles
+                .iter()
+                .map(|tile| PathTile {
+                    top_left: moved(tile.top_left),
+                    bottom_right: moved(tile.bottom_right),
+                    reference: moved(tile.reference),
+                    curves_top_left: moved(tile.curves_top_left),
+                    curves_bottom_right: moved(tile.curves_bottom_right),
+                    ..*tile
+                })
+                .collect(),
+            curves: self
+                .curves
+                .iter()
+                .map(|curve| PathCurve {
+                    p0: moved(curve.p0),
+                    p1: moved(curve.p1),
+                    ..*curve
+                })
+                .collect(),
+        }
+    }
+
     /// Drops the tiles that lie entirely outside `mask`.
     pub(crate) fn retain_visible(&mut self, mask: Bounds<ScaledPixels>) {
         self.tiles.retain(|tile| {

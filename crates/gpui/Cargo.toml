@@ -21,6 +21,7 @@ links = "gpui"
 workspace = true
 
 [features]
+text-allocation-validation = []
 default = ["font-kit", "wayland", "x11", "windows-manifest"]
 test-support = [
     "headless-renderer",
@@ -183,12 +184,14 @@ rand = { workspace = true, default-features = true }
 static_assertions = "1.1"
 gpui_scheduler = { workspace = true, features = ["test-support"] }
 
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+# The native view examples host AppKit views through objc2 directly; gpui
+# itself does not depend on these bindings.
+objc2.workspace = true
+
 [target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
 http_client = { workspace = true, features = ["test-support"] }
 proptest.workspace = true
-
-[target.'cfg(target_os = "macos")'.dev-dependencies]
-objc2.workspace = true
 
 [target.'cfg(target_family = "wasm")'.dev-dependencies]
 gpui_platform_web.workspace = true
@@ -204,6 +207,10 @@ ignored = [
     "objc2",
     "objc2-metal",
 ]
+
+[[example]]
+name = "backdrop_blur"
+path = "examples/backdrop_blur.rs"
 
 [[example]]
 name = "native_view"

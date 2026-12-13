@@ -9,7 +9,7 @@ use std::{
 
 use crate::{
     App, Asset, Bounds, Element, GlobalElementId, Hitbox, InspectorElementId, InteractiveElement,
-    Interactivity, LayoutId, Pixels, Point, Radians, SharedString, Size, SpriteAnimation,
+    Interactivity, LayoutId, Pixels, Point, Radians, SharedString, Size,
     StyleRefinement, Styled, TransformationMatrix, Window, ease_in_out, ease_out_quint, heartbeat,
     linear, point, px, quadratic, radians, size,
 };
@@ -23,6 +23,7 @@ pub struct Svg {
     external_path: Option<SharedString>,
     data: Option<Arc<[u8]>>,
     data_path: Option<SharedString>,
+    rotation_period: Option<Duration>,
 }
 
 /// Create a new SVG element.
@@ -35,6 +36,7 @@ pub fn svg() -> Svg {
         external_path: None,
         data: None,
         data_path: None,
+        rotation_period: None,
     }
 }
 
@@ -82,6 +84,16 @@ impl Svg {
     /// starting transformation, so keep its motion close to them.
     pub fn with_timed_transformation(mut self, transformation: TimedTransformation) -> Self {
         self.transformation = Some(transformation);
+        self
+    }
+
+    /// Turn the SVG clockwise about its centre, one full turn per `period`,
+    /// for as long as it is on screen. The window turns it before every
+    /// present (see [`Window::with_rotation_animation`]), so a spinner turns
+    /// without its view drawing again. Like a transformation, this changes
+    /// only the rendering.
+    pub fn with_rotation_animation(mut self, period: std::time::Duration) -> Self {
+        self.rotation_period = Some(period);
         self
     }
 }
@@ -155,32 +167,67 @@ impl Element for Svg {
             window,
             cx,
             |style, window, cx| {
-                let center = bounds.center();
-                let scale_factor = window.scale_factor();
-                let animation = self
-                    .transformation
-                    .filter(|timed| timed.is_animated() && !cx.reduce_motion())
-                    .map(|timed| SpriteAnimation::new(timed, center, scale_factor));
-                // Without an animation, such as with reduced motion, the SVG is
-                // drawn at its starting transformation.
-                let pose = self.transformation.map(|timed| timed.from);
-                let transformation = pose
-                    .map(|pose| pose.into_matrix(center, scale_factor))
-                    .unwrap_or_default();
-                // The scene applies an animated sprite's alpha before each present,
-                // on top of the color it is inserted with.
-                let alpha = match animation {
-                    Some(_) => 1.,
-                    None => pose.map_or(1., |pose| pose.alpha_factor()),
-                };
+                let reduce_motion = cx.reduce_motion();
+                let mut paint_contents = |window: &mut Window| {
+                    let center = bounds.center();
+                    let scale_factor = window.scale_factor();
+                    let animation = self
+                        .transformation
+                        .filter(|timed| timed.is_animated() && !reduce_motion);
+                    // Without an animation, such as with reduced motion, the SVG is
+                    // drawn at its starting transformation.
+                    let pose = self.transformation.map(|timed| timed.from);
+                    let transformation = pose
+                        .map(|pose| pose.into_matrix(center, scale_factor))
+                        .unwrap_or_default();
+                    // The scene applies an animated sprite's alpha before each present,
+                    // on top of the color it is inserted with.
+                    let alpha = match animation {
+                        Some(_) => 1.,
+                        None => pose.map_or(1., |pose| pose.alpha_factor()),
+                    };
 
-                if let Some((data, path)) = self.data.as_ref().zip(self.data_path.as_ref()) {
-                    if let Some(color) = style.text.color {
+                    if let Some((data, path)) = self.data.as_ref().zip(self.data_path.as_ref()) {
+                        if let Some(color) = style.text.color {
+                            window
+                                .paint_animated_svg(
+                                    bounds,
+                                    path.clone(),
+                                    Some(&**data),
+                                    transformation,
+                                    animation,
+                                    color.opacity(alpha),
+                                    cx,
+                                )
+                                .log_err();
+                        }
+                    } else if let Some((path, color)) =
+                        self.external_path.as_ref().zip(style.text.color)
+                    {
+                        let Some(bytes) = window
+                            .use_asset::<SvgAsset>(path, cx)
+                            .and_then(|asset| asset.log_err())
+                        else {
+                            return;
+                        };
+
                         window
                             .paint_animated_svg(
                                 bounds,
                                 path.clone(),
-                                Some(&**data),
+                                Some(&bytes),
+                                transformation,
+                                animation,
+                                color.opacity(alpha),
+                                cx,
+                            )
+                            .log_err();
+                    } else if let Some((path, color)) = self.path.as_ref().zip(style.text.color) {
+                        window
+                            .paint_animated_svg(
+                                bounds,
+                                path.clone(),
+                                None,
                                 transformation,
                                 animation,
                                 color.opacity(alpha),
@@ -188,39 +235,10 @@ impl Element for Svg {
                             )
                             .log_err();
                     }
-                } else if let Some((path, color)) =
-                    self.external_path.as_ref().zip(style.text.color)
-                {
-                    let Some(bytes) = window
-                        .use_asset::<SvgAsset>(path, cx)
-                        .and_then(|asset| asset.log_err())
-                    else {
-                        return;
-                    };
-
-                    window
-                        .paint_animated_svg(
-                            bounds,
-                            path.clone(),
-                            Some(&bytes),
-                            transformation,
-                            animation,
-                            color.opacity(alpha),
-                            cx,
-                        )
-                        .log_err();
-                } else if let Some((path, color)) = self.path.as_ref().zip(style.text.color) {
-                    window
-                        .paint_animated_svg(
-                            bounds,
-                            path.clone(),
-                            None,
-                            transformation,
-                            animation,
-                            color.opacity(alpha),
-                            cx,
-                        )
-                        .log_err();
+                };
+                match self.rotation_period {
+                    Some(period) if !reduce_motion => window.with_rotation_animation(period, paint_contents),
+                    _ => paint_contents(window),
                 }
             },
         )
@@ -554,7 +572,7 @@ mod tests {
     use std::{cell::Cell, f32::consts::FRAC_PI_2, rc::Rc, time::Duration};
 
     use crate::{
-        Context, Easing, IntoElement, Render, SpriteAnimationId, Styled, TestAppContext,
+        Context, Easing, IntoElement, Render, Styled, TestAppContext,
         TimedTransformation, Transformation, VisualTestContext, Window, div, prelude::*, px, red,
         size, svg,
     };
@@ -607,13 +625,13 @@ mod tests {
             cx.executor().advance_clock(advance);
             cx.update(|window, cx| {
                 window.simulate_next_frame(cx);
-                window.advance_scene_animations(cx);
+                window.rendered_frame.scene.advance_time_animations_at(cx.background_executor().now() - cx.synced_animation_epoch);
                 let sprite = window
                     .rendered_frame
                     .scene
                     .monochrome_sprites
                     .iter()
-                    .find(|sprite| sprite.animation != SpriteAnimationId::NONE)
+                    .find(|sprite| sprite.effect.animation != 0)
                     .expect("the SVG should be painted as an animated sprite");
                 let center = sprite.bounds.center();
                 let [[a, b], [c, d]] = sprite.transformation.rotation_scale;
