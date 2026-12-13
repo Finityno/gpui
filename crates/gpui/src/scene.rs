@@ -1285,14 +1285,29 @@ impl Scene {
                 .is_some_and(|end| std::time::Instant::now() < end)
     }
 
+    pub(crate) fn transition_interval(&self) -> Option<std::time::Duration> {
+        // Compare with the time actually sampled by the last present. The
+        // clock can cross the deadline between sampling and scheduling.
+        if self.transitioned.is_empty() {
+            return None;
+        }
+        self.transitions.iter()
+            .filter(|entry| self.last_advanced_at.is_none_or(|at| at < entry.transition.ends_at()))
+            .map(|entry| entry.transition.min_frame_interval)
+            .min()
+    }
+
     /// Whether anything in this finished scene moves with time on its own, so
     /// presenting it again later shows something new.
     pub fn has_time_animations(&self) -> bool {
+        self.has_looping_animations() || self.transitions_in_flight()
+    }
+
+    pub(crate) fn has_looping_animations(&self) -> bool {
         !self.animated_monochrome_sprites.is_empty()
             || !self.rotating_monochrome_sprites.is_empty()
             || !self.animated_subpixel_sprites.is_empty()
             || !self.animated_quads.is_empty()
-            || self.transitions_in_flight()
     }
 
     /// Whether a time animation of this finished scene moves something (an
@@ -5336,6 +5351,8 @@ pub struct TimeTransition {
     from_opacity: f32,
     to_opacity: f32,
     opacity_span: (f32, f32),
+    opacity_exponent: f32,
+    min_frame_interval: std::time::Duration,
     easing: fn(f32) -> f32,
 }
 
@@ -5351,6 +5368,8 @@ impl TimeTransition {
             from_opacity: 1.0,
             to_opacity: 1.0,
             opacity_span: (0.0, 1.0),
+            opacity_exponent: 1.0,
+            min_frame_interval: std::time::Duration::ZERO,
             easing: |progress| progress,
         }
     }
@@ -5366,6 +5385,21 @@ impl TimeTransition {
     pub fn opacity(mut self, from: f32, to: f32) -> Self {
         self.from_opacity = from;
         self.to_opacity = to;
+        self
+    }
+
+    /// Apply a power ease-out to opacity after the shared easing curve.
+    pub fn opacity_exponent(mut self, exponent: f32) -> Self {
+        if exponent.is_finite() && exponent > 0.0 {
+            self.opacity_exponent = exponent;
+        }
+        self
+    }
+
+    /// Limit presentations requested by this transition alone. Faster
+    /// animations and content updates still sample it at the current time.
+    pub fn min_frame_interval(mut self, interval: std::time::Duration) -> Self {
+        self.min_frame_interval = interval;
         self
     }
 
@@ -5427,9 +5461,21 @@ impl TimeTransition {
         } else {
             0.0
         };
-        let eased = (self.easing)(span_progress);
+        let mut eased = (self.easing)(span_progress);
+        if self.opacity_exponent != 1.0 {
+            eased = 1.0 - (1.0 - eased.clamp(0.0, 1.0)).powf(self.opacity_exponent);
+        }
         self.from_opacity + (self.to_opacity - self.from_opacity) * eased
     }
+}
+
+/// A presentation-time transition attached to glyphs by their UTF-8 cluster start.
+#[derive(Clone, Debug)]
+pub struct GlyphFade {
+    /// Byte offsets in the complete styled text, including newline bytes.
+    pub range: std::ops::Range<usize>,
+    /// Multiplies the foreground opacity without changing shaping or hit testing.
+    pub transition: TimeTransition,
 }
 
 /// A [`TimeTransition`] as the scene applies it: offsets in device pixels.
