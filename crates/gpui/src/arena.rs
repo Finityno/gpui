@@ -145,8 +145,18 @@ impl Arena {
         }
     }
 
+    pub(crate) fn for_events() -> Self {
+        // Most dispatches fit on a single page. Keep the original spill
+        // size so a large event can still be delivered in one allocation.
+        let mut arena = Self::new(16 * 1024);
+        arena.chunk_size = NonZeroUsize::new(1024 * 1024).unwrap_or(arena.chunk_size);
+        arena
+    }
+
     pub(crate) fn capacity(&self) -> usize {
-        self.chunks.len() * self.chunk_size.get()
+        self.chunks.first().map_or(0, |first| {
+            first.end.addr() - first.start.addr() + (self.chunks.len() - 1) * self.chunk_size.get()
+        })
     }
 
     #[cfg(test)]
@@ -407,6 +417,20 @@ mod tests {
     use std::{cell::Cell, rc::Rc};
 
     use super::*;
+
+    #[test]
+    fn event_arena_spills_large_events_without_overwriting_small_ones() {
+        let mut arena = Arena::for_events();
+        assert_eq!(arena.capacity(), 16 * 1024);
+        let first = arena.alloc(|| 42usize);
+        let large = arena.alloc(|| [7u8; 32768]);
+        assert_eq!(large[32767], 7);
+        assert_eq!(*first, 42);
+        assert_eq!(arena.capacity(), 1040 * 1024);
+        drop((first, large));
+        arena.clear();
+        assert_eq!(*arena.alloc(|| 43usize), 43);
+    }
 
     #[test]
     fn test_arena() {

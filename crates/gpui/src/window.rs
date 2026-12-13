@@ -1944,7 +1944,7 @@ pub struct Window {
     /// Whether a transition in the rendered scene has yet to land, so the
     /// window presents it on every frame rather than at the time-animation
     /// rate.
-    scene_transitioning: Rc<Cell<bool>>,
+    scene_transitioning: Rc<Cell<Option<Duration>>>,
     /// When the rendered scene was last presented.
     last_present_at: Rc<Cell<Option<Instant>>>,
     /// Tracks recent input event timestamps to determine if input is arriving at a high rate.
@@ -2440,7 +2440,7 @@ impl Window {
         let needs_present = Rc::new(Cell::new(false));
         let scene_animates = Rc::new(Cell::new(false));
         let scene_moves = Rc::new(Cell::new((false, Duration::ZERO)));
-        let scene_transitioning = Rc::new(Cell::new(false));
+        let scene_transitioning = Rc::new(Cell::new(None::<Duration>));
         let last_present_at = Rc::new(Cell::new(None));
         let next_frame_callbacks: Rc<RefCell<Vec<FrameCallback>>> = Default::default();
         let input_rate_tracker = Rc::new(RefCell::new(InputRateTracker::default()));
@@ -2795,8 +2795,8 @@ impl Window {
                 let needs_present = request_frame_options.require_presentation
                     || needs_present.get()
                     || (high_rate_input && !skip_clean_sustain())
-                    || (scene_transitioning.get()
-                        && presented_within(time_transition_frame_interval()))
+                    || (scene_transitioning.get().is_some_and(|interval|
+                        presented_within(time_transition_frame_interval().max(interval))))
                     || (scene_animates.get()
                         && last_present_at.get().is_none_or(|last_present| {
                             let interval = scene_animation_interval(
@@ -2818,7 +2818,7 @@ impl Window {
                     "draw={should_draw} force={force_render} dirty_views={} callbacks={has_next_frame_callbacks} active={} required={} owed={} sustain={high_rate_input} transitions={} animation={}",
                     invalidator.inner.borrow().dirty_views.len(), active.get(),
                     request_frame_options.require_presentation, needs_present_before,
-                    scene_transitioning.get(), scene_animates.get()
+                    scene_transitioning.get().is_some(), scene_animates.get()
                 );
                 if should_draw {
                     measure("frame duration", || {
@@ -2914,7 +2914,7 @@ impl Window {
                     || present_owed
                     || deferred_force_render
                     || input_rate_tracker.borrow().is_high_rate();
-                let animating = scene_animates.get() || scene_transitioning.get();
+                let animating = scene_animates.get() || scene_transitioning.get().is_some();
                 let waits_for_next_step = !needs_next_frame_now
                     && animating
                     && next_time_animation_present_at(
@@ -2936,7 +2936,7 @@ impl Window {
                 if needs_next_frame_now || (animating && !waits_for_next_step) {
                     if invalidator.is_dirty()
                         || !next_frame_callbacks.borrow().is_empty()
-                        || scene_animates.get()
+                        || animating
                         || present_owed
                     {
                         handle
@@ -3543,7 +3543,7 @@ fn next_time_animation_present_at(
     last_present: Option<Instant>,
     animates: bool,
     moves: (bool, Duration),
-    transitioning: bool,
+    transitioning: Option<Duration>,
     active: bool,
     inactive_frame_interval: Option<Duration>,
 ) -> Option<Instant> {
@@ -3553,7 +3553,7 @@ fn next_time_animation_present_at(
     };
     let animation = animates
         .then(|| due_after(scene_animation_interval(active, moves.0, inactive_frame_interval).max(moves.1)));
-    let transition = transitioning.then(|| due_after(time_transition_frame_interval()));
+    let transition = transitioning.map(|interval| due_after(time_transition_frame_interval().max(interval)));
     match (animation, transition) {
         (Some(animation), Some(transition)) => Some(animation.min(transition)),
         (animation, transition) => animation.or(transition),
@@ -5290,11 +5290,11 @@ impl Window {
             self.rendered_frame.retained_views.forget_layouts();
         }
         self.scene_animates
-            .set(self.rendered_frame.scene.has_time_animations());
+            .set(self.rendered_frame.scene.has_looping_animations());
         self.scene_moves
             .set((self.rendered_frame.scene.has_motion_animations(), self.rendered_frame.scene.animation_frame_interval().unwrap_or_default()));
         self.scene_transitioning
-            .set(self.rendered_frame.scene.transitions_in_flight());
+            .set(self.rendered_frame.scene.transition_interval());
         #[cfg(feature = "profiler")]
         self.mark_draw_phase(draw_profile::DrawClockPhase::Focus);
         let current_focus_path = self.rendered_frame.focus_path();
@@ -5497,9 +5497,9 @@ impl Window {
         // A transition that has landed stops asking for frames here, since
         // nothing draws the scene again to say so.
         self.scene_transitioning
-            .set(self.rendered_frame.scene.transitions_in_flight());
+            .set(self.rendered_frame.scene.transition_interval());
         self.scene_animates
-            .set(self.rendered_frame.scene.has_time_animations());
+            .set(self.rendered_frame.scene.has_looping_animations());
         self.scene_moves
             .set((self.rendered_frame.scene.has_motion_animations(), self.rendered_frame.scene.animation_frame_interval().unwrap_or_default()));
         let previous_present_at = self.last_present_at.replace(Some(Instant::now()));
@@ -5541,8 +5541,8 @@ impl Window {
             present_start,
             self.window_profiler.now(),
             self.active.get(),
-            !self.next_frame_callbacks.borrow().is_empty() || self.scene_animates.get(),
-            self.scene_animates.get(),
+            !self.next_frame_callbacks.borrow().is_empty() || self.scene_animates.get() || self.scene_transitioning.get().is_some(),
+            self.scene_animates.get() || self.scene_transitioning.get().is_some(),
             report,
         );
         self.needs_present.set(false);

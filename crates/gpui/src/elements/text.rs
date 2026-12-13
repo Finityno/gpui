@@ -491,6 +491,7 @@ impl Element for SharedString {
 /// For text with a uniform style, you can usually avoid calling this constructor
 /// and just pass text directly.
 pub struct StyledText {
+    glyph_fades: Box<[crate::GlyphFade]>,
     text: SharedString,
     runs: Option<Vec<TextRun>>,
     delayed_highlights: Option<Vec<(Range<usize>, HighlightStyle)>>,
@@ -502,12 +503,21 @@ impl StyledText {
     /// Construct a new styled text element from the given string.
     pub fn new(text: impl Into<SharedString>) -> Self {
         StyledText {
+            glyph_fades: Box::default(),
             text: text.into(),
             runs: None,
             delayed_highlights: None,
             delayed_font_family_overrides: None,
             layout: TextLayout::default(),
         }
+    }
+
+    /// Fade glyphs in ordered, disjoint byte ranges. Backgrounds and
+    /// decorations stay fixed. A ligature follows its first byte.
+    pub fn with_glyph_fades(mut self, fades: Vec<crate::GlyphFade>) -> Self {
+        debug_assert!(fades.windows(2).all(|pair| pair[0].range.end <= pair[1].range.start));
+        self.glyph_fades = fades.into_boxed_slice();
+        self
     }
 
     /// Get the layout for this element. This can be used to map indices to pixels and vice versa.
@@ -707,7 +717,9 @@ impl Element for StyledText {
         window: &mut Window,
         cx: &mut App,
     ) {
-        self.layout.paint(&self.text, window, cx)
+        if let Err(error) = self.layout.paint_lines(TextPaintPass::All, &self.glyph_fades, window, cx) {
+            measurement::report_unmeasured(&format!("text not painted: {error}"), &self.text);
+        }
     }
 }
 
@@ -986,7 +998,7 @@ impl TextLayout {
     }
 
     fn paint(&self, text: &str, window: &mut Window, cx: &mut App) {
-        if let Err(error) = self.paint_lines(TextPaintPass::All, window, cx) {
+        if let Err(error) = self.paint_lines(TextPaintPass::All, &[], window, cx) {
             measurement::report_unmeasured(&format!("text not painted: {error}"), text);
         }
     }
@@ -995,17 +1007,18 @@ impl TextLayout {
     /// content, such as highlights, between the backgrounds and the text. Follow it with
     /// [`Self::paint_foreground`] to paint the glyphs.
     pub fn paint_background(&self, window: &mut Window, cx: &mut App) -> anyhow::Result<()> {
-        self.paint_lines(TextPaintPass::Background, window, cx)
+        self.paint_lines(TextPaintPass::Background, &[], window, cx)
     }
 
     /// Paints the glyphs and decorations of the text without the run backgrounds.
     pub fn paint_foreground(&self, window: &mut Window, cx: &mut App) -> anyhow::Result<()> {
-        self.paint_lines(TextPaintPass::Foreground, window, cx)
+        self.paint_lines(TextPaintPass::Foreground, &[], window, cx)
     }
 
     fn paint_lines(
         &self,
         pass: TextPaintPass,
+        fades: &[crate::GlyphFade],
         window: &mut Window,
         cx: &mut App,
     ) -> anyhow::Result<()> {
@@ -1028,7 +1041,10 @@ impl TextLayout {
         // fonts can reach, which is asked for only when a line could be.
         let visible = window.content_mask().bounds;
         let mut slack = None;
+        let mut next_start = 0;
         for line in &element_state.lines {
+            let start = next_start;
+            next_start += line.len() + 1;
             let height = line.size(line_height).height;
             if line_origin.y > visible.bottom() || line_origin.y + height < visible.top() {
                 let slack = *slack.get_or_insert_with(|| {
@@ -1054,13 +1070,16 @@ impl TextLayout {
                 .log_err();
             }
             if matches!(pass, TextPaintPass::All | TextPaintPass::Foreground) {
-                line.paint(
+                let first = fades.partition_point(|fade| fade.range.end <= start);
+                let count = fades[first..].partition_point(|fade| fade.range.start < start + line.len());
+                line.paint_with_fades(
                     line_origin,
                     line_height,
                     text_style.text_align,
                     Some(bounds),
                     window,
-                    cx,
+                    start,
+                    &fades[first..first + count],
                 )
                 .log_err();
             }

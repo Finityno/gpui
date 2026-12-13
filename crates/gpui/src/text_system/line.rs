@@ -140,6 +140,7 @@ impl ShapedLine {
             window,
             &mut paint_underline,
             Some(LineGlyphsLayout::Shaped(self.layout.clone())),
+            0, &[],
         )
     }
 
@@ -392,6 +393,7 @@ impl LineLayout {
             window,
             &mut |_, origin, width, style, window| window.paint_underline(origin, width, style),
             None,
+            0, &[],
         )
     }
 
@@ -455,6 +457,19 @@ impl WrappedLine {
         window: &mut Window,
         _cx: &mut App,
     ) -> Result<()> {
+        self.paint_with_fades(origin, line_height, align, bounds, window, 0, &[])
+    }
+
+    pub(crate) fn paint_with_fades(
+        &self,
+        origin: Point<Pixels>,
+        line_height: Pixels,
+        align: TextAlign,
+        bounds: Option<Bounds<Pixels>>,
+        window: &mut Window,
+        line_start: usize,
+        fades: &[crate::GlyphFade],
+    ) -> Result<()> {
         let align_width = match bounds {
             Some(bounds) => Some(bounds.size.width),
             None => self.layout.wrap_width,
@@ -470,7 +485,10 @@ impl WrappedLine {
             &self.wrap_boundaries,
             window,
             &mut |_, origin, width, style, window| window.paint_underline(origin, width, style),
-            Some(LineGlyphsLayout::Wrapped(self.layout.clone())),
+            // Cached lines carry no per-cluster timing. Never replay or
+            // populate that cache for a line with live transitions.
+            fades.is_empty().then(|| LineGlyphsLayout::Wrapped(self.layout.clone())),
+            line_start, fades,
         )?;
 
         Ok(())
@@ -523,6 +541,8 @@ fn paint_line(
         &mut Window,
     ),
     glyphs_layout: Option<LineGlyphsLayout>,
+    line_start: usize,
+    fades: &[crate::GlyphFade],
 ) -> Result<()> {
     let line_bounds = line_paint_bounds(
         origin,
@@ -563,6 +583,7 @@ fn paint_line(
         let mut current_strikethrough: Option<(Point<Pixels>, StrikethroughStyle)> = None;
         let content_mask = window.content_mask();
         let mut glyph_painter = LineGlyphPainter::new(window);
+        let mut last_fade = None;
         let mut glyph_origin = point(
             aligned_origin_x(
                 origin,
@@ -803,13 +824,37 @@ fn paint_line(
                     && cull_left + max_glyph_size.width * 3. > content_mask.bounds.left();
 
                 if visible {
-                    if glyph.is_emoji {
+                    // Visual order can run backwards through UTF-8 offsets.
+                    let previous = if fades.is_empty() {
+                        None
+                    } else {
+                        let index = line_start + glyph.index;
+                        let slot = fades.partition_point(|fade| fade.range.end <= index);
+                        fades.get(slot).filter(|fade| fade.range.contains(&index)).and_then(|fade| {
+                            let scale_factor = window.scale_factor();
+                            let scene = &mut window.next_frame.scene;
+                            let id = match last_fade {
+                                Some((cached, id)) if cached == slot => id,
+                                _ => {
+                                    let id = scene.push_transition(crate::SceneTransition {
+                                        transition: fade.transition,
+                                        scale_factor,
+                                        parent: scene.current_transition(),
+                                    })?;
+                                    last_fade = Some((slot, id));
+                                    id
+                                }
+                            };
+                            Some(scene.set_current_transition(id))
+                        })
+                    };
+                    let painted = if glyph.is_emoji {
                         window.paint_emoji(
                             glyph_origin + baseline_offset + vertical_offset,
                             run.font_id,
                             glyph.id,
                             layout.font_size,
-                        )?;
+                        )
                     } else {
                         glyph_painter.paint_glyph(
                             window,
@@ -818,8 +863,12 @@ fn paint_line(
                             glyph.id,
                             layout.font_size,
                             color,
-                        )?;
+                        )
+                    };
+                    if let Some(previous) = previous {
+                        window.next_frame.scene.set_current_transition(previous);
                     }
+                    painted?;
                 }
             }
         }
@@ -1492,6 +1541,7 @@ mod tests {
                         window.paint_underline(origin, width, style);
                     },
                     None,
+                    0, &[],
                 )
                 .unwrap();
                 let (start, width) = if zero_advance {
@@ -2669,6 +2719,55 @@ mod pre_cull_regression_tests {
         assert_ne!(repainted, first);
         assert_eq!(draw(false), (repainted.clone(), 1));
         assert_eq!(draw(true).0, repainted);
+    }
+
+    #[test]
+    fn glyph_fades_follow_byte_offsets_without_polluting_cached_lines() -> Result<()> {
+        use std::time::{Duration, Instant};
+        struct FadingText {
+            transition: crate::TimeTransition,
+            fading: Rc<Cell<bool>>,
+        }
+        impl Render for FadingText {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let mut text = crate::StyledText::new("abc\ndefg");
+                if self.fading.get() {
+                    text = text.with_glyph_fades(vec![crate::GlyphFade {
+                        range: 5..7, transition: self.transition,
+                    }]);
+                }
+                div().w(px(200.)).child(text)
+            }
+        }
+        let mut cx = TestAppContext::build_with_text_system(
+            TestDispatcher::new(0), None, Arc::new(InkedTextSystem(NoopTextSystem)),
+        );
+        let start = Instant::now() + Duration::from_secs(10);
+        let interval = Duration::from_millis(33);
+        let transition = crate::TimeTransition::new(start, Duration::from_secs(1))
+            .opacity(0., 1.).opacity_exponent(2.).min_frame_interval(interval);
+        assert_eq!(transition.opacity_at(start), 0.);
+        assert_eq!(transition.opacity_at(start + Duration::from_millis(500)), 0.75);
+        assert_eq!(transition.opacity_at(transition.ends_at()), 1.);
+        let fading = Rc::new(Cell::new(false));
+        let window = cx.add_window({
+            let fading = fading.clone();
+            move |_, _| FadingText { transition, fading }
+        });
+        cx.update_window(window.into(), |_, window, cx| {
+            for active in [false, true, true, false] {
+                fading.set(active);
+                window.refresh();
+                window.draw(cx).clear(cx);
+                let scene = &window.rendered_frame.scene;
+                assert_eq!(scene.transition_interval(), active.then_some(interval));
+                assert_eq!(scene.monochrome_sprites.len(), 7);
+                assert_eq!(scene.monochrome_sprites.iter().filter(|sprite| sprite.pad != 0).count(),
+                    if active { 2 } else { 0 });
+                assert_eq!(scene.transitions.len(), usize::from(active));
+            }
+        })?;
+        Ok(())
     }
 
     /// Every glyph whose ink lands inside the content mask has to reach the scene. The mask here
