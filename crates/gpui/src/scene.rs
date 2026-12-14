@@ -1620,6 +1620,7 @@ impl Scene {
             *rect = rect.clamped_to(viewport);
         }
         let viewport_area = viewport.width.0.max(0) as i64 * viewport.height.0.max(0) as i64;
+        DamageRect::coalesce(&mut merged, viewport_area, &frosted);
         let damaged_area: i64 = merged.iter().map(DamageRect::area).sum();
         if damaged_area * MAX_DAMAGE_SHARE_DENOMINATOR > viewport_area {
             return false;
@@ -2342,6 +2343,44 @@ impl DamageRect {
                 width: DevicePixels(self.right - self.left),
                 height: DevicePixels(self.bottom - self.top),
             },
+        }
+    }
+
+    /// Each scissor repeats every batch. Five lines of changing glyphs
+    /// can therefore cost more to encode than a whole frame. Spend at most
+    /// another sixteenth of the viewport filling gaps, never more than the
+    /// current damage, and never turn a partial frame into a full one.
+    fn coalesce(rects: &mut Vec<Self>, viewport_area: i64, blurs: &[Self]) {
+        if rects.len() < 3 {
+            return;
+        }
+        let area: i64 = rects.iter().map(Self::area).sum();
+        let mut budget = area.min(viewport_area / 16)
+            .min(viewport_area / MAX_DAMAGE_SHARE_DENOMINATOR - area);
+        while budget > 0 && rects.len() > 1 {
+            let mut best: Option<(i64, usize, usize, Self)> = None;
+            for (index, first) in rects.iter().enumerate() {
+                for (other, second) in rects.iter().enumerate().skip(index + 1) {
+                    let union = first.union(second);
+                    let cost = union.area() - first.area() - second.area();
+                    if cost > budget || best.is_some_and(|(least, ..)| cost >= least) {
+                        continue;
+                    }
+                    // Keep the disjoint-scissor invariant and never expose
+                    // a sliver of a blur outside its complete sampling area.
+                    if rects.iter().enumerate().any(|(position, rect)| {
+                        position != index && position != other && union.intersects(rect)
+                    }) || blurs.iter().any(|blur| union.intersects(blur)
+                        && !first.intersects(blur) && !second.intersects(blur)) {
+                        continue;
+                    }
+                    best = Some((cost, index, other, union));
+                }
+            }
+            let Some((cost, index, other, union)) = best else { break };
+            rects[index] = union;
+            rects.swap_remove(other);
+            budget -= cost;
         }
     }
 
@@ -3477,6 +3516,33 @@ mod tests {
         let mut damage = Vec::new();
         assert!(scene.time_animation_damage(device_viewport(1000, 1000), scene.last_advanced_at(), &mut damage));
         assert_eq!(damage, vec![device_rect(0, 0, 47, 31)]);
+    }
+
+    #[test]
+    fn damage_coalesces_lines_but_respects_distant_regions_and_blur_gaps() {
+        use super::DamageRect;
+        let lines = || (0..5).map(|row| DamageRect {
+            left: 100, right: 1200, top: 50 + row * 64, bottom: 94 + row * 64,
+        }).collect::<Vec<_>>();
+        let mut rects = lines();
+        let area = 3000 * 1900;
+        DamageRect::coalesce(&mut rects, area, &[]);
+        assert_eq!(rects, [DamageRect { left: 100, top: 50, right: 1200, bottom: 350 }]);
+
+        let blur = DamageRect { left: 500, right: 600, top: 96, bottom: 110 };
+        let distant = DamageRect { left: 2600, right: 2620, top: 1500, bottom: 1520 };
+        let mut rects = lines();
+        rects.push(distant);
+        DamageRect::coalesce(&mut rects, area, &[blur]);
+        assert!(rects.contains(&distant));
+        assert!(rects.iter().all(|rect| !rect.intersects(&blur)));
+        assert!(lines().iter().all(|line| rects.iter().any(|rect| rect.union(line) == *rect)));
+        for (index, rect) in rects.iter().enumerate() {
+            assert!(rects[index + 1..].iter().all(|other| !rect.intersects(other)));
+        }
+        let mut near_limit = lines();
+        DamageRect::coalesce(&mut near_limit, 500_000, &[]);
+        assert_eq!(near_limit, lines());
     }
 
     #[test]
