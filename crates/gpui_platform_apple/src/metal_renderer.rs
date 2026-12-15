@@ -373,7 +373,6 @@ pub struct MetalRenderer {
     backdrop_downsample_override: Option<u32>,
     depth_write_state: MetalDepthStencilState,
     depth_test_state: MetalDepthStencilState,
-    unit_vertices: MetalBuffer,
     instance_buffer_pool: Arc<Mutex<InstanceBufferPool>>,
     sprite_atlas: Arc<MetalAtlas>,
     core_video_texture_cache: CFRetained<CVMetalTextureCache>,
@@ -745,13 +744,6 @@ impl MetalRenderer {
             ))
             .context("loading Metal library")?;
 
-        fn to_float2_bits(point: PointF) -> u64 {
-            let mut output = point.y.to_bits() as u64;
-            output <<= 32;
-            output |= point.x.to_bits() as u64;
-            output
-        }
-
         // Shared memory can be used only if CPU and GPU share the same memory space.
         // https://developer.apple.com/documentation/metal/setting-resource-storage-modes
         // iOS does not support managed resources. Its simulator may report a
@@ -762,29 +754,6 @@ impl MetalRenderer {
         // allocating backing store in system memory.
         // https://developer.apple.com/documentation/metal/mtlgpufamily
         let is_apple_gpu = device.supportsFamily(MTLGPUFamily::Apple1);
-
-        let unit_vertices = [
-            to_float2_bits(point(0., 0.)),
-            to_float2_bits(point(1., 0.)),
-            to_float2_bits(point(0., 1.)),
-            to_float2_bits(point(0., 1.)),
-            to_float2_bits(point(1., 0.)),
-            to_float2_bits(point(1., 1.)),
-        ];
-        // SAFETY: Metal copies the live array using its exact byte length.
-        let unit_vertices = unsafe {
-            device.newBufferWithBytes_length_options(
-                NonNull::from(&unit_vertices).cast(),
-                mem::size_of_val(&unit_vertices),
-                if is_unified_memory {
-                    MTLResourceOptions::StorageModeShared
-                        | MTLResourceOptions::CPUCacheModeWriteCombined
-                } else {
-                    MTLResourceOptions::StorageModeManaged
-                },
-            )
-        }
-        .context("allocating unit vertex buffer")?;
 
         let path_tiles_pipeline_state = build_pipeline_state(
             &device,
@@ -976,7 +945,6 @@ impl MetalRenderer {
             backdrop_downsample_override: None,
             depth_write_state,
             depth_test_state,
-            unit_vertices,
             instance_buffer_pool,
             sprite_atlas,
             core_video_texture_cache,
@@ -1318,12 +1286,6 @@ impl MetalRenderer {
                 zfar: 1.,
             });
             encoder.setRenderPipelineState(pipeline_state);
-            set_vertex_buffer(
-                &encoder,
-                BackdropBlurPassInputIndex::Vertices as usize,
-                &self.unit_vertices,
-                0,
-            );
             set_fragment_value(&encoder, BackdropBlurPassInputIndex::Pass as usize, &pass);
             set_fragment_slice(
                 &encoder,
@@ -1331,7 +1293,7 @@ impl MetalRenderer {
                 taps.as_slice(),
             );
             set_fragment_texture(&encoder, BackdropBlurPassInputIndex::Source as usize, source);
-            draw_triangles(&encoder, 6);
+            draw_unit_instances(&encoder, 0..1);
             encoder.endEncoding();
         }
 
@@ -1355,12 +1317,6 @@ impl MetalRenderer {
             }
         };
         command_encoder.setRenderPipelineState(&composite);
-        set_vertex_buffer(
-            &command_encoder,
-            BackdropBlurInputIndex::Vertices as usize,
-            &self.unit_vertices,
-            0,
-        );
         set_vertex_buffer(
             &command_encoder,
             BackdropBlurInputIndex::Blurs as usize,
@@ -1388,7 +1344,7 @@ impl MetalRenderer {
             BackdropBlurInputIndex::Blurred as usize,
             &primary,
         );
-        draw_triangles(&command_encoder, 6);
+        draw_unit_instances(&command_encoder, 0..1);
         Ok(command_encoder)
     }
 
@@ -2641,12 +2597,6 @@ impl MetalRenderer {
         command_encoder.setRenderPipelineState(&self.native_views_pipeline_state);
         set_vertex_buffer(
             command_encoder,
-            SurfaceInputIndex::Vertices as usize,
-            &self.unit_vertices,
-            0,
-        );
-        set_vertex_buffer(
-            command_encoder,
             SurfaceInputIndex::Surfaces as usize,
             &instances.native_views.buffer,
             instances.native_views.offset,
@@ -2671,12 +2621,6 @@ impl MetalRenderer {
         }
 
         command_encoder.setRenderPipelineState(&self.shadows_pipeline_state);
-        set_vertex_buffer(
-            command_encoder,
-            ShadowInputIndex::Vertices as usize,
-            &self.unit_vertices,
-            0,
-        );
         set_vertex_buffer(
             command_encoder,
             ShadowInputIndex::Shadows as usize,
@@ -2713,12 +2657,6 @@ impl MetalRenderer {
         }
 
         command_encoder.setRenderPipelineState(pipeline_state);
-        set_vertex_buffer(
-            command_encoder,
-            QuadInputIndex::Vertices as usize,
-            &self.unit_vertices,
-            0,
-        );
         set_vertex_buffer(
             command_encoder,
             QuadInputIndex::Quads as usize,
@@ -2758,12 +2696,6 @@ impl MetalRenderer {
         }
 
         command_encoder.setRenderPipelineState(&self.path_tiles_pipeline_state);
-        set_vertex_buffer(
-            command_encoder,
-            PathTileInputIndex::Vertices as usize,
-            &self.unit_vertices,
-            0,
-        );
         for (index, region) in [
             (PathTileInputIndex::Tiles as usize, &instances.path_tiles),
             (PathTileInputIndex::Curves as usize, &instances.path_curves),
@@ -2792,12 +2724,6 @@ impl MetalRenderer {
         }
 
         command_encoder.setRenderPipelineState(&self.underlines_pipeline_state);
-        set_vertex_buffer(
-            command_encoder,
-            UnderlineInputIndex::Vertices as usize,
-            &self.unit_vertices,
-            0,
-        );
         set_vertex_buffer(
             command_encoder,
             UnderlineInputIndex::Underlines as usize,
@@ -2888,12 +2814,6 @@ impl MetalRenderer {
         command_encoder.setRenderPipelineState(pipeline_state);
         set_vertex_buffer(
             command_encoder,
-            SpriteInputIndex::Vertices as usize,
-            &self.unit_vertices,
-            0,
-        );
-        set_vertex_buffer(
-            command_encoder,
             SpriteInputIndex::Sprites as usize,
             &sprite_instances.buffer,
             sprite_instances.offset,
@@ -2936,12 +2856,6 @@ impl MetalRenderer {
         }
 
         command_encoder.setRenderPipelineState(&self.surfaces_pipeline_state);
-        set_vertex_buffer(
-            command_encoder,
-            SurfaceInputIndex::Vertices as usize,
-            &self.unit_vertices,
-            0,
-        );
         set_vertex_buffer(
             command_encoder,
             SurfaceInputIndex::Surfaces as usize,
@@ -3638,27 +3552,15 @@ fn set_fragment_texture(command_encoder: &RenderEncoderRef, index: usize, textur
     unsafe { command_encoder.setFragmentTexture_atIndex(Some(texture), index) }
 }
 
-/// Draws `vertex_count` vertices of the bound vertex buffer as triangles.
-fn draw_triangles(command_encoder: &RenderEncoderRef, vertex_count: usize) {
-    // SAFETY: Callers bind a vertex buffer holding at least `vertex_count` vertices.
-    unsafe {
-        command_encoder.drawPrimitives_vertexStart_vertexCount(
-            MTLPrimitiveType::Triangle,
-            0,
-            vertex_count,
-        )
-    }
-}
-
-/// Draws one unit quad (six vertices) for every instance in `instances`.
+/// Each instance emits two triangles sharing the top-right to bottom-left diagonal.
 fn draw_unit_instances(command_encoder: &RenderEncoderRef, instances: Range<usize>) {
-    // SAFETY: Callers bind the six unit vertices and an instance buffer holding every index in
-    // `instances`.
+    // SAFETY: The shader derives all four corners from the vertex id.
+    // Callers bind instance data covering the full base-instance range.
     unsafe {
         command_encoder.drawPrimitives_vertexStart_vertexCount_instanceCount_baseInstance(
-            MTLPrimitiveType::Triangle,
+            MTLPrimitiveType::TriangleStrip,
             0,
-            6,
+            4,
             instances.len(),
             instances.start,
         )
@@ -4385,14 +4287,12 @@ impl InstanceBufferWriter {
 
 #[repr(C)]
 enum ShadowInputIndex {
-    Vertices = 0,
     Shadows = 1,
     ViewportSize = 2,
 }
 
 #[repr(C)]
 enum BackdropBlurInputIndex {
-    Vertices = 0,
     Blurs = 1,
     ViewportSize = 2,
     Pass = 3,
@@ -4401,7 +4301,6 @@ enum BackdropBlurInputIndex {
 
 #[repr(C)]
 enum BackdropBlurPassInputIndex {
-    Vertices = 0,
     Pass = 1,
     Taps = 2,
     Source = 3,
@@ -4409,7 +4308,6 @@ enum BackdropBlurPassInputIndex {
 
 #[repr(C)]
 enum QuadInputIndex {
-    Vertices = 0,
     Quads = 1,
     ViewportSize = 2,
     QuadIndices = 3,
@@ -4417,14 +4315,12 @@ enum QuadInputIndex {
 
 #[repr(C)]
 enum UnderlineInputIndex {
-    Vertices = 0,
     Underlines = 1,
     ViewportSize = 2,
 }
 
 #[repr(C)]
 enum SpriteInputIndex {
-    Vertices = 0,
     Sprites = 1,
     ViewportSize = 2,
     AtlasTextureSize = 3,
@@ -4436,7 +4332,6 @@ enum SpriteInputIndex {
 
 #[repr(C)]
 enum SurfaceInputIndex {
-    Vertices = 0,
     Surfaces = 1,
     ViewportSize = 2,
     TextureSize = 3,
@@ -4446,7 +4341,6 @@ enum SurfaceInputIndex {
 
 #[repr(C)]
 enum PathTileInputIndex {
-    Vertices = 0,
     Tiles = 1,
     Curves = 2,
     Paints = 3,

@@ -75,6 +75,7 @@ renames **Unreleased** to the version and date, and starts a new empty
 
 ### Changed
 
+- gpui_platform_apple: Generate four vertices per rectangular instance and remove the shared corner buffer.
 - gpui_platform_apple: Upload fewer glyphs on repeated partial presents.
 - gpui: Reuse stable animation damage and avoid redundant presents during a shimmer pause.
 - gpui: Reduce the space used to record glyphs and replay stationary text in runs.
