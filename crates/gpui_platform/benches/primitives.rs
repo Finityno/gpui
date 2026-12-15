@@ -482,6 +482,49 @@ fn text_lines(criterion: &mut criterion::Criterion<gpui::BenchMeasurement>) {
     group.finish();
 }
 
+// Isolate the damage query after animation sampling. Geometry is fixed
+// over the life of the scene, including when individual pulses change.
+fn animation_damage(criterion: &mut criterion::Criterion<gpui::BenchMeasurement>) {
+    let mut group = criterion.benchmark_group("Primitives/damage");
+    for count in [1, 132, 1024] {
+        let mut scene = Scene::default();
+        let cycle = gpui::OpacityCycle::new(
+            Duration::from_secs(1), [(0., 0.), (0.25, 1.), (0.75, 1.), (1., 0.)],
+        );
+        for index in 0..count {
+            let bounds = Bounds::new(
+                point(px(10. + 12. * (index % 128) as f32), px(10. + 24. * (index / 128) as f32)),
+                size(px(10.), px(18.)),
+            ).scale(1.);
+            scene.insert_opacity_cycled_quad(gpui::Quad {
+                bounds,
+                content_mask: ContentMask { bounds },
+                background: Background::from(gpui::black()),
+                ..Default::default()
+            }, cycle);
+        }
+        scene.finish();
+        scene.advance_time_animations();
+        let previous = scene.last_advanced_at();
+        scene.advance_time_animations();
+        let viewport = size(DevicePixels(3000), DevicePixels(1900));
+        let mut damage = Vec::new();
+        assert!(scene.time_animation_damage(viewport, previous, &mut damage));
+        let expected = damage.clone();
+        assert!(!expected.is_empty());
+        let report = bench_metrics::MetricReport::new();
+        group.bench_function(count.to_string(), |bencher| {
+            report.iter(bencher, || {
+                let partial = scene.time_animation_damage(viewport, previous, &mut damage);
+                std::hint::black_box((partial, &damage));
+            });
+            assert_eq!(damage, expected);
+        });
+        report.print("  ");
+    }
+    group.finish();
+}
+
 #[gpui::bench(inputs = cases(), input_name = "case", group = "Primitives/paint", fps = 120)]
 fn paint_rectangles(case: &Case, cx: &mut BenchAppContext) {
     let mut window = cx.add_empty_window();
@@ -514,6 +557,6 @@ gpui::bench_group!(
         .warm_up_time(Duration::from_millis(500))
         .measurement_time(Duration::from_secs(1))
         .sample_size(20);
-    targets = paint_rectangles, scene_ordering, scene_finish, text_lines
+    targets = paint_rectangles, scene_ordering, scene_finish, text_lines, animation_damage
 );
 gpui::bench_main!(benches);

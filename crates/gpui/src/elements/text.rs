@@ -30,20 +30,29 @@ static SHIMMER_EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
 /// the web `linear-gradient(120deg, ...)` shiny-text idiom.
 pub const DEFAULT_SHIMMER_ANGLE: f32 = 120.0;
 
-/// Progress of the band across its travel, in `0..=1`. `hold` reserves a
-/// fraction of the cycle for the band to sit off the end of the text, which
-/// reads as a pause between sweeps.
-pub(crate) fn shimmer_delta(period: Duration, hold: f32) -> f32 {
+pub(crate) fn shimmer_elapsed(now: Instant) -> Duration {
+    now.saturating_duration_since(*SHIMMER_EPOCH)
+}
+
+/// Progress across the text and time until the band leaves its offscreen
+/// hold. Sampling both from the same instant avoids parking the last
+/// visible frame when the clock crosses the hold boundary during a paint.
+pub(crate) fn shimmer_sample(elapsed: Duration, period: Duration, hold: f32) -> (f32, Duration) {
     let period = period.as_secs_f64();
     if period <= 0.0 {
-        return 0.0;
+        return (0.0, Duration::ZERO);
     }
     // Uptime in f32 loses about 8 ms per ulp after a day and 62 ms after a
-    // week and a half, which quantizes the sweep into visible steps; only
-    // the unit phase is narrowed.
-    let phase = (SHIMMER_EPOCH.elapsed().as_secs_f64() / period).rem_euclid(1.0) as f32;
+    // week and a half, which quantizes the sweep into visible steps.
+    let phase = (elapsed.as_secs_f64() / period).rem_euclid(1.0);
     let sweep = 1.0 - hold.clamp(0.0, 0.95);
-    (phase / sweep).min(1.0)
+    let progress = (phase as f32 / sweep).min(1.0);
+    let remaining = if progress == 1.0 {
+        Duration::try_from_secs_f64((1.0 - phase) * period).unwrap_or_default()
+    } else {
+        Duration::ZERO
+    };
+    (progress, remaining)
 }
 
 /// Unit sweep vector for a CSS gradient angle, in y-down screen space.
@@ -1184,7 +1193,7 @@ impl TextLayout {
             crate::window::TextShimmerStyle {
                 origin: shimmer_origin,
                 highlight_color,
-                band_origin: band_start + travel * shimmer_delta(style.period, style.hold),
+                band_origin: band_start + travel * shimmer_sample(SHIMMER_EPOCH.elapsed(), style.period, style.hold).0,
                 band_width,
                 direction,
                 // `pow(0.0, 0.0)` is undefined in the shading languages, and a
