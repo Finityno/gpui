@@ -165,10 +165,8 @@ bool coordinates_are_precise(Bounds_ScaledPixels bounds) {
 
 // The rectangle, as (left, top, right, bottom) in device pixels, in which
 // every pixel of a solid-filled quad is its plain background at full clip
-// coverage: farther from each edge than any corner radius and any border
-// reaches, with a pixel to spare for antialiasing (an unrounded, borderless
-// quad has neither, so all of it), and inside every rounded clip it draws in
-// by more than that clip's corners and antialiasing reach. Empty for every
+// coverage. Inset far enough to clear the inner border, corner arcs and
+// antialiasing ramp, including those of every enclosing clip. Empty for every
 // other fill, whose colour depends on the position. The fragment shader
 // returns the background there without loading the quad, evaluating its
 // outline or walking its clips, which for a large translucent panel is
@@ -182,7 +180,17 @@ float4 quad_solid_interior(Quad quad, constant RoundedClipNode *masks) {
                      max(quad.corner_radii.bottom_right, quad.corner_radii.bottom_left));
   float border = max(max(quad.border_widths.top, quad.border_widths.right),
                      max(quad.border_widths.bottom, quad.border_widths.left));
-  float inset = (radius == 0.0 && border == 0.0) ? 0.0 : max(radius, border) + 1.0;
+  // For a circular corner the diagonal is the closest the inset box gets
+  // to the arc. Insetting by (1 - 1/sqrt(2)) times the radius suffices.
+  // Round up and keep the full border and a pixel for antialiasing.
+  // Unequal borders use an approximate elliptical distance, so stay out
+  // of that part of the shader entirely.
+  bool same_width = border >= 0.0 && radius >= 0.0 &&
+                    quad.border_widths.left == quad.border_widths.right &&
+                    quad.border_widths.top == quad.border_widths.bottom &&
+                    quad.border_widths.left == quad.border_widths.top;
+  float inset = (radius == 0.0 && border == 0.0) ? 0.0 :
+      (same_width ? radius * 0.30 + border : max(radius, border)) + 1.0;
   float4 interior = float4(quad.bounds.origin.x + inset,
                            quad.bounds.origin.y + inset,
                            quad.bounds.origin.x + quad.bounds.size.width - inset,
@@ -1928,11 +1936,11 @@ float4 fill_color(Background background,
 }
 
 // How far inside a rounded clip's bounds a point must be for the clip to
-// cover it fully: past its largest corner and the antialiasing ramp.
+// cover it fully. Use the same diagonal bound as quad_solid_interior.
 float rounded_clip_interior_inset(RoundedClipNode mask) {
   float radius = max(max(mask.corner_radii.top_left, mask.corner_radii.top_right),
                      max(mask.corner_radii.bottom_right, mask.corner_radii.bottom_left));
-  return max(radius, 0.5) + 0.25;
+  return max(radius, 0.0) * 0.30 + 0.75;
 }
 
 float rounded_clip_coverage(uint index, float2 position, constant RoundedClipNode *masks) {
