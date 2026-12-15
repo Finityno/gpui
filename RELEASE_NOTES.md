@@ -75,8 +75,8 @@ renames **Unreleased** to the version and date, and starts a new empty
 
 ### Changed
 
+- gpui: Reduce the space used to record glyphs and replay stationary text in runs.
 - gpui_platform_apple: Batch disjoint animation updates and reduce the minimum Metal upload buffer size.
-
 - gpui_platform_macos: Keep high-rate input pacing armed while skipping optional presents of unchanged frames.
 - gpui_platform_apple: Reuse unchanged pixels during scene animations in the render pass on supported GPUs.
 - gpui_platform_windows: Retain the DirectWrite family lookup fallback when font set lookup fails.

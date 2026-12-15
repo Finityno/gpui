@@ -3977,12 +3977,9 @@ fn draw_both<V: 'static>(
             let mut layers: Vec<String> = window
                 .rendered_frame
                 .scene
-                .paint_operations
+                .painted_layers
                 .iter()
-                .filter_map(|operation| match operation {
-                    crate::scene::PaintOperation::StartLayer(layer) => Some(format!("{layer:?}")),
-                    _ => None,
-                })
+                .map(|layer| format!("{layer:?}"))
                 .collect();
             layers.sort();
             lines.extend(layers);
