@@ -2216,7 +2216,7 @@ pub struct AtlasState<Backend> {
     tiles_by_key: FxHashMap<AtlasKey, AtlasTile>,
     /// Every live tile, grouped by the page it sits on, with the frame it was
     /// last drawn. Ordered so `retire_unused` can walk the pages round-robin.
-    pages: BTreeMap<AtlasPageKey, FxHashMap<TileId, AtlasTileRecord>>,
+    pages: BTreeMap<AtlasPageKey, AtlasPage>,
     /// Frames seen through `note_frame_drawn`. Never reset, not even by
     /// `clear`: `Window` compares it against the frame it last presented at to
     /// decide whether its retained scene may name retired tiles.
@@ -2234,6 +2234,13 @@ type AtlasPageKey = (u32, u32);
 
 fn atlas_page_key(id: AtlasTextureId) -> AtlasPageKey {
     (id.kind as u32, id.index)
+}
+
+struct AtlasPage {
+    records: FxHashMap<TileId, AtlasTileRecord>,
+    // Touching or removing a tile can only advance the oldest use. A
+    // stale lower bound costs an early scan but cannot delay retirement.
+    oldest_possible_use: u64,
 }
 
 struct AtlasTileRecord {
@@ -2301,10 +2308,7 @@ impl<Backend> AtlasState<Backend> {
         // collapses to one lookup, and a run of sprites on one page to one
         // page lookup.
         let mut previous: Option<(AtlasTextureId, TileId)> = None;
-        let mut page: Option<(
-            AtlasTextureId,
-            Option<&mut FxHashMap<TileId, AtlasTileRecord>>,
-        )> = None;
+        let mut page: Option<(AtlasTextureId, Option<&mut AtlasPage>)> = None;
         let tiles = scene
             .monochrome_sprites
             .iter()
@@ -2326,8 +2330,8 @@ impl<Backend> AtlasState<Backend> {
             // A scene can name a tile this atlas no longer holds (a retained
             // scene outliving the idle window before `Window` catches it);
             // there is nothing to mark then.
-            if let Some((_, Some(records))) = page.as_mut()
-                && let Some(record) = records.get_mut(&tile.tile_id)
+            if let Some((_, Some(page))) = page.as_mut()
+                && let Some(record) = page.records.get_mut(&tile.tile_id)
             {
                 record.last_used_frame = frame;
             }
@@ -2338,7 +2342,7 @@ impl<Backend> AtlasState<Backend> {
         if let Some(record) = self
             .pages
             .get_mut(&atlas_page_key(tile.texture_id))
-            .and_then(|records| records.get_mut(&tile.tile_id))
+            .and_then(|page| page.records.get_mut(&tile.tile_id))
         {
             record.last_used_frame = self.frame;
         }
@@ -2347,7 +2351,11 @@ impl<Backend> AtlasState<Backend> {
     fn record(&mut self, tile: AtlasTile, key: AtlasKey) {
         self.pages
             .entry(atlas_page_key(tile.texture_id))
-            .or_default()
+            .or_insert_with(|| AtlasPage {
+                records: FxHashMap::default(),
+                oldest_possible_use: self.frame,
+            })
+            .records
             .insert(
                 tile.tile_id,
                 AtlasTileRecord {
@@ -2359,9 +2367,9 @@ impl<Backend> AtlasState<Backend> {
 
     fn forget(&mut self, tile: AtlasTile) {
         let page_key = atlas_page_key(tile.texture_id);
-        if let Some(records) = self.pages.get_mut(&page_key) {
-            records.remove(&tile.tile_id);
-            if records.is_empty() {
+        if let Some(page) = self.pages.get_mut(&page_key) {
+            page.records.remove(&tile.tile_id);
+            if page.records.is_empty() {
                 self.pages.remove(&page_key);
             }
         }
@@ -2419,16 +2427,27 @@ impl<Backend: AtlasBackend> AtlasState<Backend> {
                 .or_else(|| self.pages.iter().next()),
             None => self.pages.iter().next(),
         };
-        let Some((&page_key, records)) = next else {
+        let Some((&page_key, page)) = next else {
             return 0;
         };
         self.retire_cursor = Some(page_key);
         let frame = self.frame;
-        let idle: Vec<AtlasKey> = records
-            .values()
-            .filter(|record| frame.saturating_sub(record.last_used_frame) >= max_idle_frames)
-            .map(|record| record.key.clone())
-            .collect();
+        if frame.saturating_sub(page.oldest_possible_use) < max_idle_frames {
+            return 0;
+        }
+
+        let mut oldest = frame;
+        let mut idle = Vec::new();
+        for record in page.records.values() {
+            if frame.saturating_sub(record.last_used_frame) >= max_idle_frames {
+                idle.push(record.key.clone());
+            } else {
+                oldest = oldest.min(record.last_used_frame);
+            }
+        }
+        if let Some(page) = self.pages.get_mut(&page_key) {
+            page.oldest_possible_use = oldest;
+        }
         let retired = idle.len();
         for key in idle {
             self.remove(&key);
@@ -4867,6 +4886,33 @@ mod atlas_tests {
             state.note_frame_drawn(scene);
             state.retire_unused(IDLE);
         }
+    }
+
+    #[test]
+    fn hot_pages_skip_scans_until_a_tile_can_expire() -> Result<()> {
+        let mut state = AtlasState::new(PagedAtlasBackend::default());
+        let hot = insert_sized(&mut state, glyph_key(0, 1, 14.0), glyph_size())?;
+        let page_key = atlas_page_key(hot.texture_id);
+        let scene = scene_drawing(&[hot]);
+        for frame in 1..=4 {
+            state.note_frame_drawn(&scene);
+            assert_eq!(state.retire_unused(4), 0);
+            let bound = state.pages.get(&page_key).map(|page| page.oldest_possible_use);
+            assert_eq!(bound, Some(if frame < 4 { 0 } else { 4 }));
+        }
+
+        let cold = glyph_key(0, 2, 14.0);
+        insert_sized(&mut state, cold.clone(), glyph_size())?;
+        state.note_frame_drawn(&scene);
+        assert_eq!(state.retire_unused(4), 0);
+        state.note_frame_drawn(&scene);
+        // A shorter threshold must take effect immediately.
+        assert_eq!(state.retire_unused(2), 1);
+        assert!(!state.contains(&cold));
+        assert_eq!(state.retire_unused(1), 0);
+        assert_eq!(state.retire_unused(0), 1);
+        assert!(state.pages.is_empty());
+        Ok(())
     }
 
     #[test]
