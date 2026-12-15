@@ -545,7 +545,10 @@ impl StyledText {
             self.delayed_highlights.is_none(),
             "Can't use `with_default_highlights` and `with_highlights`"
         );
-        let runs = Self::compute_runs(&self.text, default_style, highlights);
+        let highlights = highlights.into_iter();
+        // A one-shot iterator can have a gap before each highlight and a tail.
+        let capacity = highlights.size_hint().0 * 2 + 1;
+        let runs = Self::compute_runs(&self.text, default_style, highlights, capacity);
         self.with_runs(runs)
     }
 
@@ -571,15 +574,30 @@ impl StyledText {
         self
     }
 
+    fn delayed_runs(
+        text: &str,
+        default_style: &TextStyle,
+        highlights: Vec<(Range<usize>, HighlightStyle)>,
+    ) -> Vec<TextRun> {
+        // Adjacent syntax spans have no default run between them. We
+        // already own these ranges, so count only the gaps that exist.
+        let mut end = 0;
+        let mut capacity = highlights.len();
+        for (range, _) in &highlights {
+            capacity += usize::from(end < range.start);
+            end = range.end;
+        }
+        capacity += usize::from(end < text.len());
+        Self::compute_runs(text, default_style, highlights, capacity)
+    }
+
     fn compute_runs(
         text: &str,
         default_style: &TextStyle,
         highlights: impl IntoIterator<Item = (Range<usize>, HighlightStyle)>,
+        capacity: usize,
     ) -> Vec<TextRun> {
-        let highlights = highlights.into_iter();
-        // Each highlight yields at most itself and the gap before it, plus one
-        // trailing run; sizing for that up front spares the regrowth copies.
-        let mut runs = Vec::with_capacity(highlights.size_hint().0 * 2 + 1);
+        let mut runs = Vec::with_capacity(capacity);
         let mut ix = 0;
         for (range, highlight) in highlights {
             if ix < range.start {
@@ -685,7 +703,7 @@ impl Element for StyledText {
         let font_family_overrides = self.delayed_font_family_overrides.take();
         let mut runs = self.runs.take().or_else(|| {
             self.delayed_highlights.take().map(|delayed_highlights| {
-                Self::compute_runs(&self.text, &window.text_style(), delayed_highlights)
+                Self::delayed_runs(&self.text, &window.text_style(), delayed_highlights)
             })
         });
 
@@ -1708,6 +1726,26 @@ impl Element for InteractiveText {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn delayed_highlights_allocate_only_the_runs_they_emit() {
+        let style = TextStyle::default();
+        let emphasis = HighlightStyle {
+            font_weight: Some(crate::FontWeight::BOLD),
+            ..Default::default()
+        };
+        let marks = vec![(1..3, emphasis), (3..6, emphasis), (7..8, emphasis)];
+        let text = "Aβ文 BC";
+        let runs = StyledText::delayed_runs(text, &style, marks);
+        let marked = style.clone().highlight(emphasis);
+        assert_eq!(runs, vec![
+            style.to_run(1), marked.to_run(2), marked.to_run(3),
+            style.to_run(1), marked.to_run(1), style.to_run(1),
+        ]);
+        assert_eq!(runs.capacity(), runs.len());
+        assert!(StyledText::delayed_runs("", &style, Vec::new()).is_empty());
+        assert_eq!(StyledText::delayed_runs("abc", &style, Vec::new()), [style.to_run(3)]);
+    }
 
     #[test]
     fn aligned_text_positions_follow_each_visual_row() {

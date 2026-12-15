@@ -359,17 +359,17 @@ fn carry_measurement(layout: &TextLayout) -> Option<TextLayoutInner> {
 /// alone. `runs` must split the lines as the runs they were shaped with did;
 /// see [`TextMeasureInputs::shapes_as`].
 fn update_decoration_runs(lines: &mut [WrappedLine], runs: &[TextRun]) {
-    let mut runs = runs.iter().filter(|run| run.len > 0).cloned().peekable();
+    let mut runs = runs.iter().filter(|run| run.len > 0).map(|run| (run, run.len)).peekable();
     for line in lines.iter_mut() {
         let line_len = line.text.len();
         line.decoration_runs.clear();
         let mut offset = 0;
         while offset < line_len {
-            let Some(run) = runs.peek_mut() else {
+            let Some((run, remaining)) = runs.peek_mut() else {
                 log::warn!("`TextRun`s do not cover the entire shaped text");
                 break;
             };
-            let len_within_line = cmp::min(line_len - offset, run.len);
+            let len_within_line = cmp::min(line_len - offset, *remaining);
             if let Some(last_run) = line.decoration_runs.last_mut()
                 && last_run.color == run.color
                 && last_run.underline == run.underline
@@ -386,16 +386,16 @@ fn update_decoration_runs(lines: &mut [WrappedLine], runs: &[TextRun]) {
                     strikethrough: run.strikethrough,
                 });
             }
-            run.len -= len_within_line;
-            if run.len == 0 {
+            *remaining -= len_within_line;
+            if *remaining == 0 {
                 runs.next();
             }
             offset += len_within_line;
         }
         // Skip the `\n` that separated this line from the next.
-        if let Some(run) = runs.peek_mut() {
-            run.len -= 1;
-            if run.len == 0 {
+        if let Some((_, remaining)) = runs.peek_mut() {
+            *remaining -= 1;
+            if *remaining == 0 {
                 runs.next();
             }
         }
@@ -496,8 +496,13 @@ fn measure_text(
                 cached.wrap_width.is_some() && cached.size.is_some() && !cached.unmeasured_fallback
             });
 
-    let runs = inputs.runs();
-    let runs = &*runs;
+    let plain;
+    let runs = if inputs.plain() {
+        plain = inputs.text_style.to_run(inputs.text.len());
+        std::slice::from_ref(&plain)
+    } else {
+        &inputs.runs[..]
+    };
     // Only truncation needs a line wrapper and an affix: taking the
     // wrapper resolves the font and locks the wrapper pool.
     let (text, runs) = if let Some(truncate_width) = truncate_width
