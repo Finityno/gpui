@@ -12,10 +12,12 @@ float4 tile_texel_centers(AtlasTile tile, constant Size_DevicePixels *atlas_size
   return float4(first / size, last / size);
 }
 
-// The scissor selects unchanged pixels. Reading in device coordinates
-// avoids any filtering or interpolation along damage edges.
-vertex float4 previous_frame_vertex(uint id [[vertex_id]]) {
-  return float4(id == 1 ? 3.0 : -1.0, id == 2 ? 3.0 : -1.0, 0.0, 1.0);
+// Each strip covers an unchanged rectangle. Read in device coordinates
+// to avoid filtering or interpolation along damage edges.
+vertex float4 previous_frame_vertex(uint id [[vertex_id]], uint instance [[instance_id]],
+                                    constant float4 *bounds [[buffer(0)]]) {
+  float4 edges = bounds[instance];
+  return float4((id & 1u) ? edges.z : edges.x, (id & 2u) ? edges.w : edges.y, 0.0, 1.0);
 }
 
 fragment float4 previous_frame_fragment(float4 position [[position]],

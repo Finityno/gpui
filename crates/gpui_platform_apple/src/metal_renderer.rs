@@ -190,7 +190,7 @@ pub struct InstanceBufferPool {
 
 /// A pool buffer can never shrink below this; it is also the size every
 /// window starts from.
-const INSTANCE_BUFFER_FLOOR_SIZE: usize = 2 * 1024 * 1024;
+const INSTANCE_BUFFER_FLOOR_SIZE: usize = 128 * 1024;
 
 /// How many consecutive low-use frames it takes to halve the buffer size.
 /// Two seconds at 60fps: long enough that a burst of complex frames with
@@ -2061,10 +2061,26 @@ impl MetalRenderer {
             }
             (buffer, None)
         } else {
+            // Reserve the dominant contiguous uploads before renting the first
+            // buffer. Paths, packed effects and culled sprites have variable
+            // sizes and can still spill through the writer's normal grow path.
+            let mut minimum = mem::size_of_val(scene.quads.as_slice())
+                + mem::size_of_val(scene.shadows.as_slice())
+                + mem::size_of_val(scene.underlines.as_slice())
+                + mem::size_of_val(scene.rounded_clips.as_slice());
+            if previous_frame.is_none() || !self.cull_damage {
+                minimum += mem::size_of_val(scene.polychrome_sprites.as_slice())
+                    + mem::size_of_val(scene.blended_quad_indices.as_slice())
+                    + mem::size_of_val(scene.opaque_quad_indices.as_slice());
+                if !self.compact_glyphs {
+                    minimum += mem::size_of_val(scene.monochrome_sprites.as_slice());
+                }
+            }
             let mut writer = InstanceBufferWriter::new(
                 &self.device,
                 &self.instance_buffer_pool,
                 self.is_unified_memory,
+                minimum,
             )?;
             let layer = if self.reuse_glyph_layers && previous_frame.is_none() && !self.attributing {
                 GlyphLayer::resolve(&mut self.glyph_layer, &self.device, scene)
@@ -2323,9 +2339,7 @@ impl MetalRenderer {
         }
         let alpha = if self.opaque { 1. } else { 0. };
 
-        // The clear covers the whole target, so each damaged rectangle is
-        // drawn from the clear colour up, as in a full frame, and the copy
-        // that follows replaces everything outside them.
+        // Render damaged pixels from the same clear colour as a full frame.
         let mut command_encoder = new_command_encoder_for_texture(
             &command_buffer,
             texture,
@@ -2341,14 +2355,27 @@ impl MetalRenderer {
         )?;
         bind_rounded_clips(&command_encoder, &instances.rounded_clips);
 
-        // Damage rectangles never overlap, so each one's depth prepass
-        // writes only depth that its own draws test against.
-        let regions = damage.as_ref().map_or(1, Vec::len);
-        for region in 0..regions {
-            let scissor = damage
-                .as_ref()
-                .and_then(|rects| rects.get(region))
-                .map(scissor_rect);
+        // Seal the gaps with the previous colour at depth 1. Every scene
+        // pipeline tests strictly Greater, even when quad_depth saturates,
+        // so all islands can share one traversal and one opaque prepass.
+        // A blur can end this pass, so its depth must survive the restart.
+        let reaches_blur = |rects: &[Bounds<DevicePixels>], blur: &BackdropBlur| {
+            rects.iter().any(|rect| scissor_reaches_blur(&scissor_rect(rect), blur))
+        };
+        let joined = if let (Some(rects), Some(pipeline), Some(previous)) =
+            (damage.as_deref(), &self.previous_frame_pipeline, previous_frame)
+            && rects.len() > 1
+            && (store_depth || !scene.backdrop_blurs.iter().any(|blur| reaches_blur(rects, blur)))
+        {
+            command_encoder.setDepthStencilState(Some(&self.depth_write_state));
+            draw_undamaged(&command_encoder, pipeline, previous, rects, viewport_size);
+            rects.iter().copied().reduce(|bounds, rect| bounds.union(&rect))
+        } else {
+            None
+        };
+        let regions = joined.as_ref().map(slice::from_ref).or(damage.as_deref());
+        for region in 0..regions.map_or(1, <[_]>::len) {
+            let scissor = regions.map(|rects| scissor_rect(&rects[region]));
             if let Some(scissor) = scissor {
                 command_encoder.setScissorRect(scissor);
             }
@@ -2359,7 +2386,10 @@ impl MetalRenderer {
             let mut pending_blurs = scene
                 .backdrop_blurs
                 .iter()
-                .filter(|blur| scissor.is_none_or(|scissor| scissor_reaches_blur(&scissor, blur)))
+                .filter(|blur| match damage.as_deref() {
+                    Some(rects) if joined.is_some() => reaches_blur(rects, blur),
+                    _ => scissor.is_none_or(|scissor| scissor_reaches_blur(&scissor, blur)),
+                })
                 .peekable();
             // Erased inside every damaged rectangle they reach: the clear
             // put the window's own colour back there.
@@ -2554,8 +2584,9 @@ impl MetalRenderer {
         // A separate blit after the render pass can wake another GPU engine
         // and retain a large graphics allocation for even a tiny fade.
         if let (Some(previous), Some(rects), Some(pipeline)) =
-            (previous_frame, &damage, &self.previous_frame_pipeline)
+            (previous_frame.filter(|_| joined.is_none()), &damage, &self.previous_frame_pipeline)
         {
+            command_encoder.setDepthStencilState(None);
             draw_undamaged(&command_encoder, pipeline, previous, rects, viewport_size);
         }
         command_encoder.endEncoding();
@@ -3337,15 +3368,37 @@ fn draw_undamaged(
     damage: &[Bounds<DevicePixels>],
     viewport: Size<DevicePixels>,
 ) {
-    encoder.setDepthStencilState(None);
     encoder.setRenderPipelineState(pipeline);
-    set_viewport(encoder, viewport, 0., 1.);
+    set_viewport(encoder, viewport, 1., 1.);
     set_fragment_texture(encoder, 0, previous);
-    for rect in undamaged_rects(damage, viewport) {
-        encoder.setScissorRect(scissor_rect(&rect));
-        // SAFETY: The vertex shader generates the triangle from ids 0..3
-        // and reads no vertex buffers.
-        unsafe { encoder.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, 3) }
+    encoder.setScissorRect(MTLScissorRect {
+        x: 0, y: 0, width: viewport.width.0 as usize, height: viewport.height.0 as usize,
+    });
+    let scale_x = 2. / viewport.width.0 as f32;
+    let scale_y = -2. / viewport.height.0 as f32;
+    // Keep the inline argument below Metal's 4 KiB limit even if the
+    // scene's cap on disjoint regions changes.
+    let mut edges = [[0.0f32; 4]; 128];
+    for chunk in undamaged_rects(damage, viewport).chunks(edges.len()) {
+        for (dest, rect) in edges.iter_mut().zip(chunk) {
+            *dest = [
+                rect.left().0 as f32 * scale_x - 1.,
+                rect.top().0 as f32 * scale_y + 1.,
+                rect.right().0 as f32 * scale_x - 1.,
+                rect.bottom().0 as f32 * scale_y + 1.,
+            ];
+        }
+        let bounds = &edges[..chunk.len()];
+        // SAFETY: Metal copies a float4 per instance. The vertex shader
+        // indexes one per strip and generates its four corners from ids.
+        unsafe {
+            encoder.setVertexBytes_length_atIndex(
+                NonNull::from(bounds).cast(), mem::size_of_val(bounds), 0,
+            );
+            encoder.drawPrimitives_vertexStart_vertexCount_instanceCount(
+                MTLPrimitiveType::TriangleStrip, 0, 4, bounds.len(),
+            );
+        }
     }
 }
 
@@ -4099,8 +4152,15 @@ impl InstanceBufferWriter {
         device: &ProtocolObject<dyn MTLDevice>,
         pool: &Arc<Mutex<InstanceBufferPool>>,
         unified_memory: bool,
+        minimum: usize,
     ) -> Result<Self> {
-        let current = pool.lock().acquire(device, unified_memory)?;
+        let current = {
+            let mut pool = pool.lock();
+            if minimum > pool.buffer_size && minimum <= MAX_INSTANCE_BUFFER_SIZE {
+                pool.reset(minimum.next_power_of_two());
+            }
+            pool.acquire(device, unified_memory)?
+        };
         Ok(Self {
             device: device.retain(),
             pool: pool.clone(),
@@ -4775,6 +4835,39 @@ mod instance_buffer_pool_tests {
         let third = pool.acquire(&device, unified).expect("allocating an instance buffer");
         pool.release(third);
         assert_eq!(pool.render_memory.published(gauge), floor * 2);
+    }
+
+    #[test]
+    fn small_frames_pool_only_the_buffers_they_need() -> anyhow::Result<()> {
+        use objc2_metal::MTLResource as _;
+        let Some(device) = objc2_metal::MTLCreateSystemDefaultDevice() else {
+            return Ok(());
+        };
+        let mut pool = InstanceBufferPool::default();
+        let unified = device.hasUnifiedMemory();
+        let mut bytes = 0;
+        let mut frames = Vec::new();
+        for _ in 0..3 {
+            let buffer = pool.acquire(&device, unified)?;
+            bytes += buffer.metal_buffer.allocatedSize();
+            frames.push(buffer);
+        }
+        println!("three small Metal buffers allocated {bytes} bytes");
+        for buffer in frames {
+            pool.release(buffer);
+        }
+        assert!(pool.render_memory.published(RenderMemoryGauge::InstanceBuffers) <= 3 * 128 * 1024);
+
+        let pool = std::sync::Arc::new(parking_lot::Mutex::new(pool));
+        for (bytes, expected) in [(155_248, 256 * 1024), (264_560, 512 * 1024), (1_500_000, 2 * 1024 * 1024)] {
+            let mut writer = super::InstanceBufferWriter::new(&device, &pool, unified, bytes)?;
+            assert_eq!(writer.current.size, expected);
+            writer.allocate::<u8>(bytes)?;
+            assert!(writer.filled.is_empty());
+            let buffer = writer.finish();
+            pool.lock().release(buffer);
+        }
+        Ok(())
     }
 
     /// One large frame inside the window — a big window drawing once while a
@@ -6999,6 +7092,44 @@ mod partial_present_tests {
         });
         scene.finish();
         scene
+    }
+
+    #[test]
+    fn disjoint_damage_preserves_the_gap_even_under_a_full_window_quad() -> anyhow::Result<()> {
+        let mut renderer = MetalRenderer::new_headless(Arc::new(Mutex::new(InstanceBufferPool::default())))?;
+        renderer.update_transparency(true);
+        renderer.update_intermediate_textures(SIZE)?;
+        let solid = |color| {
+            let mut scene = Scene::default();
+            let mut fill = quad(rect(0., 0., 96., 64.), color);
+            fill.corner_radii = Corners::default();
+            scene.insert_primitive(fill);
+            scene.insert_primitive(quad(rect(0., 0., 96., 64.), gpui::black().opacity(0.3)));
+            scene.finish();
+            scene
+        };
+        let previous = target(&renderer);
+        let old = draw(&mut renderer, &solid(gpui::blue().opacity(0.5)), &previous, None);
+        let scene = solid(gpui::white());
+        let reference = target(&renderer);
+        let fresh = draw(&mut renderer, &scene, &reference, None);
+        let islands = [(0, 0, 13, 14), (35, 7, 1, 56), (50, 51, 46, 13)];
+        for (left, top, width, height) in islands {
+            renderer.damage_rects.push(Bounds::new(
+                gpui::point(DevicePixels(left), DevicePixels(top)),
+                gpui::size(DevicePixels(width), DevicePixels(height)),
+            ));
+        }
+        let next = target(&renderer);
+        let partial = draw(&mut renderer, &scene, &next, Some(&previous));
+        for (x, y, pixel) in partial.enumerate_pixels() {
+            let changed = islands.iter().any(|&(left, top, width, height)| {
+                (left..left + width).contains(&(x as i32)) && (top..top + height).contains(&(y as i32))
+            });
+            let expected = if changed { &fresh } else { &old };
+            assert_eq!(pixel, expected.get_pixel(x, y), "at ({x}, {y})");
+        }
+        Ok(())
     }
 
     #[test]
