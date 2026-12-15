@@ -565,7 +565,7 @@ fn paint_line(
         });
         let recording = match glyphs_key {
             Some(key) => {
-                if window.replay_line_glyphs(&key) {
+                if window.replay_line_glyphs(&key, decoration_runs) {
                     return Ok(());
                 }
                 Some(window.record_line_glyphs(key))
@@ -575,6 +575,7 @@ fn paint_line(
         let padding_top = (line_height - layout.ascent - layout.descent) / 2.;
         let baseline_offset = point(px(0.), padding_top + layout.ascent);
         let underline_y_offset = underline_y_offset(line_height, layout.ascent, layout.descent);
+        let all_runs = decoration_runs;
         let mut decoration_runs = decoration_runs.iter();
         let mut wraps = wrap_boundaries.iter().peekable();
         let mut run_end = 0;
@@ -583,6 +584,7 @@ fn paint_line(
         let mut current_strikethrough: Option<(Point<Pixels>, StrikethroughStyle)> = None;
         let content_mask = window.content_mask();
         let mut glyph_painter = LineGlyphPainter::new(window);
+        let mut single_baseline = wrap_boundaries.is_empty();
         let mut last_fade = None;
         let mut glyph_origin = point(
             aligned_origin_x(
@@ -817,6 +819,7 @@ fn paint_line(
                         visible
                     }
                 };
+                single_baseline &= row_visible && !glyph.is_emoji && vertical_offset.y == px(0.);
                 // And the horizontal half, for a box `max_glyph_size.width * 3.` wide.
                 let cull_left = glyph_origin.x - max_glyph_size.width;
                 let visible = row_visible
@@ -907,7 +910,7 @@ fn paint_line(
         }
 
         if let Some(recording) = recording {
-            window.finish_line_glyphs(recording);
+            window.finish_line_glyphs(recording, single_baseline.then_some(&glyph_painter), all_runs);
         }
         Ok(())
     })
@@ -2399,8 +2402,8 @@ mod pre_cull_regression_tests {
     }
 
     /// A line painted again unchanged copies its glyph sprites from the frame
-    /// before, and one moved or recoloured paints them afresh; either way the
-    /// frame holds the sprites drawing it from scratch would.
+    /// before, and one moved sideways or recoloured paints them afresh. The
+    /// frame holds the same sprites as a fresh paint.
     #[test]
     fn a_line_painted_again_unchanged_replays_the_sprites_it_painted() {
         let mut cx = TestAppContext::build_with_text_system(
@@ -2447,6 +2450,27 @@ mod pre_cull_regression_tests {
         let (again, replayed) = draw(false);
         assert_eq!(replayed, 1);
         assert_eq!(again, first);
+
+        for y in [44., 58., 20.] {
+            origin.set(point(px(10.), px(y)));
+            let (scrolled, replayed) = draw(false);
+            assert_eq!(replayed, 1);
+            if y == 20. {
+                assert_eq!(scrolled, first);
+            } else {
+                assert_ne!(scrolled, first);
+            }
+        }
+        for y in [44., 44.125, 44.75, 50.5] {
+            origin.set(point(px(10.), px(y)));
+            assert_eq!(draw(false).0, draw(true).0);
+        }
+        origin.set(point(px(10.), px(-3.)));
+        let (edge, replayed) = draw(false);
+        assert_eq!(replayed, 0);
+        assert_eq!(edge, draw(true).0);
+        origin.set(point(px(10.), px(20.)));
+        assert_eq!(draw(false), (first.clone(), 0));
 
         origin.set(point(px(10.3), px(20.)));
         let (moved, replayed) = draw(false);

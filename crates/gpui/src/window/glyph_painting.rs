@@ -16,7 +16,7 @@ use crate::{
 use anyhow::Result;
 use gpui_util::collections::{FxBuildHasher, FxHashMap};
 use smallvec::SmallVec;
-use std::{borrow::Cow, hash::BuildHasher, mem, ops::Range, sync::Arc};
+use std::{borrow::Cow, collections::hash_map::Entry, hash::BuildHasher, mem, ops::Range, sync::Arc};
 
 /// How the glyphs of one run are rasterized: the part of a glyph's
 /// [`RenderGlyphParams`] that depends on its font, size and colour rather
@@ -35,6 +35,8 @@ pub(crate) struct LineGlyphPainter {
     effect: SpriteEffect,
     element_opacity: f32,
     run: Option<GlyphRun>,
+    // Include even the sprites later discarded by the exact mask cull.
+    ink: Range<f32>,
 }
 
 /// What the glyphs of a run share while its font, size and colour stay the
@@ -59,6 +61,7 @@ impl LineGlyphPainter {
             effect: window.current_text_effect(),
             element_opacity: window.element_opacity(),
             run: None,
+            ink: f32::INFINITY..f32::NEG_INFINITY,
         }
     }
 
@@ -273,15 +276,14 @@ impl LineGlyphsLayout {
 
 /// Everything the glyph sprites of a line without underlines or
 /// strikethroughs depend on: its layout (and wrapping), where and how it is
-/// placed, the colour of each run, and what the window paints glyphs with.
-/// Two lines that agree on all of it paint the same sprites.
+/// placed, and what the window paints glyphs with. Run colours are checked
+/// separately against the recorded line.
 pub(crate) struct LineGlyphsKey {
     layout: LineGlyphsLayout,
     origin: (u32, u32),
     line_height: u32,
     align: TextAlign,
     align_width: Option<u32>,
-    colors: SmallVec<[(u32, Hsla); 8]>,
     /// As painting asked for it, before snapping: painting culls by both.
     content_mask: ContentMask<Pixels>,
     element_opacity: u32,
@@ -290,28 +292,46 @@ pub(crate) struct LineGlyphsKey {
 }
 
 impl LineGlyphsKey {
-    fn slot(&self) -> (usize, (u32, u32)) {
-        (self.layout.address(), self.origin)
+    fn column(&self) -> (usize, u32) {
+        (self.layout.address(), self.origin.0)
     }
 
-    fn matches(&self, other: &Self) -> bool {
-        self.layout.same(&other.layout)
-            && self.origin == other.origin
-            && self.line_height == other.line_height
-            && self.align == other.align
-            && self.align_width == other.align_width
-            && self.content_mask == other.content_mask
-            && self.element_opacity == other.element_opacity
-            && self.scale_factor == other.scale_factor
-            && self.rendering == other.rendering
-            && self.colors.len() == other.colors.len()
-            && self
-                .colors
-                .iter()
-                .zip(&other.colors)
-                .all(|((len, color), (other_len, other_color))| {
-                    len == other_len && same_color(color, other_color)
-                })
+    fn matches_column(&self, other: &Self) -> bool {
+        let Self {
+            layout, origin, line_height, align, align_width, content_mask,
+            element_opacity, scale_factor, rendering,
+        } = self;
+        layout.same(&other.layout)
+            && origin.0 == other.origin.0
+            && *line_height == other.line_height
+            && *align == other.align
+            && *align_width == other.align_width
+            && *content_mask == other.content_mask
+            && *element_opacity == other.element_opacity
+            && *scale_factor == other.scale_factor
+            && *rendering == other.rendering
+    }
+
+    // Quantize the two actual baselines, never their difference. Rounding
+    // across zero or changing subpixel variants can otherwise select a
+    // different raster even for a whole-pixel scroll.
+    fn baseline(&self) -> Option<(f32, u8)> {
+        let layout: &LineLayout = match &self.layout {
+            LineGlyphsLayout::Shaped(line) => line,
+            LineGlyphsLayout::Wrapped(line) => &line.unwrapped_layout,
+        };
+        let y = Pixels(f32::from_bits(self.origin.1));
+        let height = Pixels(f32::from_bits(self.line_height));
+        if !(y >= self.content_mask.bounds.top() && y + height <= self.content_mask.bounds.bottom()) {
+            return None;
+        }
+        let offset = (height - layout.ascent - layout.descent) / 2. + layout.ascent;
+        let scaled = (y + offset).0 * f32::from_bits(self.scale_factor);
+        // Leave room for both the delta and the integer raster offset
+        // to be added exactly in f32, including repeated reverse scrolls.
+        (scaled.abs() < 1_048_576.).then(|| {
+            super::quantize_glyph_coordinate::<{ super::SUBPIXEL_VARIANTS_Y }>(scaled)
+        })
     }
 }
 
@@ -331,11 +351,18 @@ pub(crate) struct LineGlyphsRecording {
 }
 
 struct PaintedLineGlyphs {
+    // Keep these only when recording. A cache hit can check the incoming
+    // decoration slice directly, even on a line with many highlight runs.
+    colors: SmallVec<[(u32, Hsla); 8]>,
+    // Only a single row with one baseline can move its ink uniformly.
+    ink: Option<Range<f32>>,
     key: LineGlyphsKey,
     /// The line's sprites among the paint operations of the frame it was
     /// painted in.
     operations: Range<usize>,
 }
+
+type LineSlot = ((usize, u32), Option<u32>);
 
 /// The glyph sprites of the lines painted in the last frame, by layout and
 /// origin, and those of the lines painted so far in this one.
@@ -348,8 +375,8 @@ struct PaintedLineGlyphs {
 /// have retired them.
 #[derive(Default)]
 pub(crate) struct LineGlyphCache {
-    previous: FxHashMap<(usize, (u32, u32)), PaintedLineGlyphs>,
-    current: FxHashMap<(usize, (u32, u32)), PaintedLineGlyphs>,
+    previous: FxHashMap<LineSlot, PaintedLineGlyphs>,
+    current: FxHashMap<LineSlot, PaintedLineGlyphs>,
     /// The atlas generation the last frame's tiles were handed out in.
     atlas_generation: u64,
     #[cfg(test)]
@@ -357,6 +384,20 @@ pub(crate) struct LineGlyphCache {
 }
 
 impl LineGlyphCache {
+    // The first occurrence is addressable across a vertical scroll. Keep
+    // additional copies of repeated labels at their exact positions.
+    fn keep(&mut self, line: PaintedLineGlyphs) {
+        let column = line.key.column();
+        match self.current.entry((column, None)) {
+            Entry::Vacant(entry) => {
+                entry.insert(line);
+            }
+            Entry::Occupied(_) => {
+                self.current.insert((column, Some(line.key.origin.1)), line);
+            }
+        }
+    }
+
     /// Ends a draw: the lines it painted become those the next one can
     /// paint again.
     pub(crate) fn finish_draw(&mut self) {
@@ -402,12 +443,8 @@ impl Window {
         if !self.text_shimmer_stack.is_empty() && !super::text_shimmer_disabled() {
             return None;
         }
-        let mut colors = SmallVec::new();
-        for run in decoration_runs {
-            if run.underline.is_some() || run.strikethrough.is_some() {
-                return None;
-            }
-            colors.push((run.len, run.color));
+        if decoration_runs.iter().any(|run| run.underline.is_some() || run.strikethrough.is_some()) {
+            return None;
         }
         Some(LineGlyphsKey {
             layout,
@@ -415,7 +452,6 @@ impl Window {
             line_height: line_height.0.to_bits(),
             align,
             align_width: align_width.map(|width| width.0.to_bits()),
-            colors,
             content_mask: self.current_content_mask(),
             element_opacity: self.element_opacity().to_bits(),
             scale_factor: self.scale_factor().to_bits(),
@@ -430,19 +466,59 @@ impl Window {
     /// Paints the glyphs of the line `key` describes by copying the sprites
     /// the last frame painted for it, if it painted that line. Returns false,
     /// having painted nothing, when it did not.
-    pub(crate) fn replay_line_glyphs(&mut self, key: &LineGlyphsKey) -> bool {
-        let slot = key.slot();
-        let Some(mut painted) = self.line_glyph_cache.previous.remove(&slot) else {
-            return false;
+    pub(crate) fn replay_line_glyphs(
+        &mut self,
+        key: &LineGlyphsKey,
+        runs: &[DecorationRun],
+    ) -> bool {
+        let previous = &mut self.line_glyph_cache.previous;
+        let column = key.column();
+        let primary = (column, None);
+        let exact = (column, Some(key.origin.1));
+        let mut painted = match previous.entry(primary) {
+            Entry::Occupied(entry) if entry.get().key.origin.1 == key.origin.1 => entry.remove(),
+            _ => {
+                let Some(line) = previous.remove(&exact).or_else(|| previous.remove(&primary)) else {
+                    return false;
+                };
+                line
+            }
         };
-        if !painted.key.matches(key) {
+        if !painted.key.matches_column(key)
+            || painted.colors.len() != runs.len()
+            || painted.colors.iter().zip(runs).any(|((len, color), run)| {
+                *len != run.len || !same_color(color, &run.color)
+            })
+        {
             return false;
+        }
+        let mut shift = 0.;
+        if painted.key.origin.1 != key.origin.1 {
+            let Some(ink) = painted.ink.as_mut() else { return false };
+            let (Some((old, old_phase)), Some((new, new_phase))) =
+                (painted.key.baseline(), key.baseline()) else { return false };
+            if old_phase != new_phase {
+                return false;
+            }
+            shift = new - old;
+            let mask = self.snapped_content_mask().bounds;
+            // Neither the old nor the new ink can touch a vertical cull.
+            // A previously clipped line may be missing entire sprites.
+            if !(ink.start >= mask.top().0 && ink.end <= mask.bottom().0
+                && ink.start + shift >= mask.top().0 && ink.end + shift <= mask.bottom().0
+                && ink.start >= -2_097_152. && ink.end <= 2_097_152.)
+            {
+                return false;
+            }
+            ink.start += shift;
+            ink.end += shift;
+            painted.key.origin.1 = key.origin.1;
         }
         let start = self.next_frame.scene.glyph_watermark();
         if !self
             .next_frame
             .scene
-            .replay_glyph_sprites(&self.rendered_frame.scene, painted.operations.clone())
+            .replay_glyph_sprites(&self.rendered_frame.scene, painted.operations.clone(), shift)
         {
             return false;
         }
@@ -450,7 +526,7 @@ impl Window {
             return true;
         };
         painted.operations = operations;
-        self.line_glyph_cache.current.insert(slot, painted);
+        self.line_glyph_cache.keep(painted);
         #[cfg(test)]
         {
             self.line_glyph_cache.replayed_lines += 1;
@@ -471,20 +547,24 @@ impl Window {
     /// for the next frame to paint again, unless it painted something other
     /// than glyph sprites, or a glyph whose raster bounds are asked again
     /// each time it is painted.
-    pub(crate) fn finish_line_glyphs(&mut self, recording: LineGlyphsRecording) {
+    pub(crate) fn finish_line_glyphs(
+        &mut self,
+        recording: LineGlyphsRecording,
+        row: Option<&LineGlyphPainter>,
+        runs: &[DecorationRun],
+    ) {
         if recording.unremembered_glyphs != self.glyph_raster_cache.unremembered_glyphs {
             return;
         }
         let Some(operations) = self.next_frame.scene.glyph_sprites_since(recording.start) else {
             return;
         };
-        self.line_glyph_cache.current.insert(
-            recording.key.slot(),
-            PaintedLineGlyphs {
-                key: recording.key,
-                operations,
-            },
-        );
+        self.line_glyph_cache.keep(PaintedLineGlyphs {
+            key: recording.key,
+            colors: runs.iter().map(|run| (run.len, run.color)).collect(),
+            operations,
+            ink: row.filter(|line| line.ink.start < line.ink.end).map(|line| line.ink.clone()),
+        });
     }
 
     /// The extents of `font_id` at `font_size`, which painting a line asks
@@ -553,7 +633,7 @@ impl Window {
 
     fn paint_glyph_in_run(
         &mut self,
-        line: &LineGlyphPainter,
+        line: &mut LineGlyphPainter,
         run: &GlyphRun,
         origin: Point<Pixels>,
         glyph_id: GlyphId,
@@ -615,6 +695,8 @@ impl Window {
             origin: integer_origin + raster_bounds.origin.map(Into::into),
             size: tile.bounds.size.map(Into::into),
         };
+        line.ink.start = line.ink.start.min(bounds.top().0);
+        line.ink.end = line.ink.end.max(bounds.bottom().0);
         let color = run.sprite_color;
         if subpixel_rendering {
             self.next_frame.scene.insert_subpixel_sprite(SubpixelSprite {
