@@ -153,6 +153,10 @@ pub struct Scene {
     pub opaque_quad_indices: Vec<u32>,
     /// Sweeps referenced by `SpriteEffect::animation`.
     shimmer_animations: Vec<ShimmerAnimation>,
+    /// Earliest restart among the sweeps sampled for the last present.
+    shimmer_hold: std::time::Duration,
+    /// The fixed footprint of looping animations on one finished scene.
+    loop_damage: std::cell::OnceCell<LoopDamage>,
     /// Turns referenced by `SpriteEffect::animation` with
     /// [`ROTATION_ANIMATION`] set.
     rotation_animations: Vec<SpriteMotion>,
@@ -259,6 +263,8 @@ impl Scene {
         self.transitioned.clear();
         self.transitions_end_at = None;
         self.last_advanced_at = None;
+        self.shimmer_hold = std::time::Duration::ZERO;
+        self.loop_damage.take();
     }
 
     /// Shrinks this scene's vectors to twice the fill of `rendered`, the
@@ -1252,6 +1258,8 @@ impl Scene {
         self.gather_transitioned();
         self.content_id = NEXT_SCENE_CONTENT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.last_advanced_at = None;
+        self.shimmer_hold = std::time::Duration::ZERO;
+        self.loop_damage.take();
     }
 
     /// Drops every occurrence of a native view but the one painted first,
@@ -1392,9 +1400,12 @@ impl Scene {
     }
 
     pub(crate) fn animation_frame_interval(&self) -> Option<std::time::Duration> {
-        if !self.animated_monochrome_sprites.is_empty() || !self.animated_subpixel_sprites.is_empty()
-            || !self.animated_quads.is_empty() {
+        if !self.animated_quads.is_empty() {
             return None;
+        }
+        if !self.animated_monochrome_sprites.is_empty() || !self.animated_subpixel_sprites.is_empty() {
+            return (self.rotating_monochrome_sprites.is_empty() && !self.shimmer_hold.is_zero())
+                .then_some(self.shimmer_hold);
         }
         self.rotating_monochrome_sprites.iter().map(|&(index, ..)| {
             let id = self.monochrome_sprites[index as usize].effect.animation & !ROTATION_ANIMATION;
@@ -1405,17 +1416,16 @@ impl Scene {
         }).min()
     }
 
-    pub(crate) fn advance_time_animations_at(&mut self, elapsed: std::time::Duration) {
-        let now = std::time::Instant::now();
-        self.last_advanced_at = Some(now);
-        if !self.has_time_animations() && self.transitioned.is_empty() {
-            return;
-        }
+    fn advance_shimmers(&mut self, elapsed: std::time::Duration) {
+        let mut delay = std::time::Duration::MAX;
         let animations = &self.shimmer_animations;
         let mut current = (0, 0.0);
         let mut band_origin = |animation: u32| {
             if current.0 != animation {
-                current = (animation, animations[animation as usize - 1].band_origin());
+                let sweep = &animations[animation as usize - 1];
+                let (progress, remaining) = crate::elements::shimmer_sample(elapsed, sweep.period, sweep.hold);
+                delay = delay.min(remaining);
+                current = (animation, sweep.band_start + sweep.travel * progress);
             }
             current.1
         };
@@ -1426,6 +1436,20 @@ impl Scene {
         for &index in &self.animated_subpixel_sprites {
             let effect = &mut self.subpixel_sprites[index as usize].effect;
             effect.band_origin = band_origin(effect.animation);
+        }
+        // Bound the wake deadline even for an application-defined period
+        // too long to represent as an Instant.
+        self.shimmer_hold = delay.min(std::time::Duration::from_secs(60));
+    }
+
+    pub(crate) fn advance_time_animations_at(&mut self, elapsed: std::time::Duration) {
+        let now = std::time::Instant::now();
+        self.last_advanced_at = Some(now);
+        if !self.has_time_animations() && self.transitioned.is_empty() {
+            return;
+        }
+        if !self.animated_monochrome_sprites.is_empty() || !self.animated_subpixel_sprites.is_empty() {
+            self.advance_shimmers(crate::elements::shimmer_elapsed(now));
         }
         for &index in &self.animated_quads {
             let quad = &mut self.quads[index as usize];
@@ -1540,6 +1564,19 @@ impl Scene {
         let Some(presented_at) = presented_at else {
             return false;
         };
+        // A spinner and an offset cycle contribute their entire sweep.
+        // Only transitions move that footprint. Check both samples, since
+        // an older presentation may still need the last transition step.
+        let stable = self.transitions.is_empty() || self.transitions_end_at.is_some_and(|end| {
+            presented_at >= end && self.last_advanced_at.is_some_and(|current| current >= end)
+        });
+        if stable
+            && let Some(cached) = self.loop_damage.get()
+            && cached.viewport == viewport
+        {
+            damage.extend_from_slice(&cached.rects);
+            return true;
+        }
         let mut rects = Vec::new();
         if !self.transitions.is_empty()
             && !self.transitions_end_at.is_some_and(|end| presented_at >= end)
@@ -1602,7 +1639,14 @@ impl Scene {
                 rects.extend(DamageRect::covering(&swept, &quad.content_mask, viewport));
             }
         }
-        self.finish_damage(rects, viewport, damage)
+        let partial = self.finish_damage(rects, viewport, damage);
+        if partial && stable && !damage.is_empty() {
+            self.loop_damage.get_or_init(|| LoopDamage {
+                viewport,
+                rects: smallvec::SmallVec::from_slice(damage),
+            });
+        }
+        partial
     }
 
     /// Prove that two independently built static scenes differ only at
@@ -2326,6 +2370,11 @@ pub fn quad_depth(quad_id: u32) -> f32 {
 }
 
 static NEXT_SCENE_CONTENT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+struct LoopDamage {
+    viewport: Size<DevicePixels>,
+    rects: smallvec::SmallVec<[Bounds<DevicePixels>; 2]>,
+}
 
 /// Past this many rectangles, [`Scene::time_animation_damage`] draws the one
 /// bounding them all: every rectangle repeats the frame's draw calls.
@@ -3629,6 +3678,47 @@ mod tests {
 
         scene.finish();
         assert_ne!(scene.content_id(), content_id);
+    }
+
+    #[test]
+    fn loop_damage_respects_the_viewport_and_finished_content() {
+        let mut scene = shimmer_scene_with_glyphs_at(&[(100., 100.), (500., 600.)]);
+        let large = device_viewport(1000, 1000);
+        let small = device_viewport(250, 250);
+        let mut damage = Vec::new();
+        scene.finish();
+        scene.advance_time_animations();
+        let first = scene.last_advanced_at();
+        for (viewport, expected) in [(large, 2), (small, 1), (large, 2)] {
+            scene.advance_time_animations();
+            assert!(scene.time_animation_damage(viewport, first, &mut damage));
+            assert_eq!(damage.len(), expected);
+        }
+        assert!(!scene.time_animation_damage(large, None, &mut damage));
+        scene.insert_primitive(shimmering_glyph(1));
+        scene.finish();
+        scene.advance_time_animations();
+        assert!(scene.time_animation_damage(large, scene.last_advanced_at(), &mut damage));
+        assert_eq!(damage.len(), 3);
+    }
+
+    #[test]
+    fn shimmer_hold_waits_only_while_every_sweep_is_parked() {
+        use std::time::Duration;
+        let mut scene = shimmer_scene_with_glyphs_at(&[(10., 10.)]);
+        scene.shimmer_animations[0].hold = 0.25;
+        let other = scene.push_shimmer_animation(ShimmerAnimation {
+            period: Duration::from_millis(900), hold: 0.1,
+            ..scene.shimmer_animations[0]
+        });
+        scene.insert_primitive(shimmering_glyph(other));
+        scene.finish();
+        scene.advance_shimmers(Duration::from_millis(800));
+        assert_eq!(scene.animation_frame_interval(), None);
+        scene.advance_shimmers(Duration::from_millis(850));
+        assert_eq!(scene.animation_frame_interval(), Some(Duration::from_millis(50)));
+        scene.advance_shimmers(Duration::from_millis(900));
+        assert_eq!(scene.animation_frame_interval(), None);
     }
 
     /// A line of shimmering glyphs is damaged as one rectangle, not one per
@@ -5844,12 +5934,6 @@ impl ScaledOffsetCycle {
             size: rest.size,
         };
         rest.union(&peak)
-    }
-}
-
-impl ShimmerAnimation {
-    fn band_origin(&self) -> f32 {
-        self.band_start + self.travel * crate::elements::shimmer_delta(self.period, self.hold)
     }
 }
 
