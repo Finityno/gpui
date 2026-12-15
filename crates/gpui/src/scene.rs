@@ -2123,9 +2123,69 @@ impl DrawOrderScratch {
         sorted.extend(self.permutation.iter().map(|&index| items[index as usize]));
     }
 
+    // A page of glyphs often spans only a few orders and a compact run
+    // of tile ids. Count those pairs directly if a bounded table suffices.
+    #[inline(never)]
+    fn sort_dense_page<T>(&mut self, items: &[T], key: &impl Fn(&T) -> (u32, u32, u32)) -> bool {
+        let Some(first) = items.first() else {
+            return false;
+        };
+        let (mut first_order, texture, mut first_tile) = key(first);
+        let (mut last_order, mut last_tile) = (first_order, first_tile);
+        // Reuse the radix buffer with at most 25% more entries than a
+        // regular pass and cap the active counters at 64 KiB.
+        let limit = items.len().saturating_add(items.len() / 4).min(8192);
+        for item in items {
+            let (order, page, tile) = key(item);
+            if page != texture || tile.abs_diff(first_tile) as usize >= limit {
+                return false;
+            }
+            first_order = first_order.min(order);
+            first_tile = first_tile.min(tile);
+            last_order = last_order.max(order);
+            last_tile = last_tile.max(tile);
+        }
+        let tile_count = (last_tile - first_tile).saturating_add(1) as usize;
+        let order_count = (last_order - first_order).saturating_add(1) as usize;
+        let buckets = order_count.saturating_mul(tile_count);
+        if buckets > limit {
+            return false;
+        }
+        self.radix_scratch.clear();
+        // Leave room for new glyphs as the user types, without doubling
+        // a nearly full table whenever the range grows by one tile.
+        if self.radix_scratch.capacity() < buckets {
+            self.radix_scratch.reserve_exact(buckets.next_multiple_of(1024));
+        }
+        self.radix_scratch.resize(buckets, 0);
+        let offsets = &mut self.radix_scratch;
+        self.keys.clear();
+        self.keys.extend(items.iter().map(|item| {
+            let (order, _, tile) = key(item);
+            let bucket =
+                (order - first_order) as usize * tile_count + (tile - first_tile) as usize;
+            offsets[bucket] += 1;
+            bucket as u64
+        }));
+        let mut offset = 0;
+        for slot in offsets.iter_mut() {
+            offset += std::mem::replace(slot, offset);
+        }
+        self.permutation.resize(items.len(), 0);
+        for (index, &bucket) in self.keys.iter().enumerate() {
+            let slot = &mut offsets[bucket as usize];
+            self.permutation[*slot as usize] = index as u32;
+            *slot += 1;
+        }
+        true
+    }
+
     /// Leaves the indices of `items` in `permutation`, sorted as
     /// [`Self::sort_sprites`] sorts them.
     fn sort_sprite_indices<T>(&mut self, items: &[T], key: impl Fn(&T) -> (u32, u32, u32)) {
+        if items.len() >= 256 && self.sort_dense_page(items, &key) {
+            return;
+        }
         let (mut orders, mut textures, mut tiles) = (0, 0, 0);
         for item in items {
             let (order, texture, tile) = key(item);
@@ -3227,6 +3287,34 @@ mod tests {
                     .enumerate()
                     .all(|(index, &source)| source as usize == index)
             );
+        }
+    }
+
+    #[test]
+    fn dense_page_sort_keeps_equal_keys_stable_across_fallbacks() {
+        let mut scratch = DrawOrderScratch::default();
+        let key = |item: &(u32, u32, u32, usize)| (item.0, item.1, item.2);
+        let mut items = (0..1024)
+            .map(|index| (u32::MAX - (index % 3) as u32, 17, u32::MAX - (index % 31) as u32, index))
+            .collect::<Vec<_>>();
+        let last = items[1023];
+        for (tail, dense) in [
+            (last, true),
+            ((last.0, 18, last.2, last.3), false),
+            ((0, 17, last.2, last.3), false),
+            ((last.0, 17, 0, last.3), false),
+            (last, true),
+        ] {
+            items[1023] = tail;
+            assert_eq!(scratch.sort_dense_page(&items, &key), dense);
+            let mut expected = items.clone();
+            expected.sort_by_key(key);
+            let mut copied = Vec::new();
+            scratch.sort_sprites_into(&items, &mut copied, key);
+            assert_eq!(copied, expected);
+            let mut in_place = items.clone();
+            scratch.sort_sprites(&mut in_place, key);
+            assert_eq!(in_place, expected);
         }
     }
 
