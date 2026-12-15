@@ -5208,12 +5208,14 @@ impl Window {
                     AtlasKey::Svg(_) => true,
                     AtlasKey::Image(_) => false,
                 });
-                self.sprite_atlas.take_glyphs_invalidated();
-                self.glyph_cache.clear();
-                // The last frame's painted lines name glyph tiles just removed.
-                self.line_glyph_cache.forget_previous();
                 self.last_atlas_scale_factor = scale_factor;
-            } else if self.sprite_atlas.take_glyphs_invalidated() {
+                self.glyph_raster_cache.start_draw(None);
+                self.glyph_cache.clear();
+                self.line_glyph_cache.forget_previous();
+            }
+            let invalidated = self.sprite_atlas.take_glyphs_invalidated();
+            let changed = self.glyph_raster_cache.start_draw(self.sprite_atlas.glyph_generation());
+            if invalidated || changed {
                 self.glyph_cache.clear();
                 self.line_glyph_cache.forget_previous();
             }
@@ -5269,7 +5271,6 @@ impl Window {
         self.layout_engine.as_mut().unwrap().clear();
         self.layout_keys.end_frame();
         self.text_system().finish_frame();
-        self.glyph_raster_cache.finish_draw();
         self.line_glyph_cache.finish_draw();
         self.global_element_ids.finish_frame();
         self.next_frame.finish(&mut self.rendered_frame);
@@ -5552,6 +5553,9 @@ impl Window {
     #[cfg(test)]
     pub(crate) fn replace_sprite_atlas(&mut self, atlas: Arc<dyn PlatformAtlas>) {
         self.atlas_frame_at_last_present = atlas.frame_index();
+        self.glyph_raster_cache.start_draw(None);
+        self.glyph_cache.clear();
+        self.line_glyph_cache.forget_previous();
         self.sprite_atlas = atlas;
     }
 

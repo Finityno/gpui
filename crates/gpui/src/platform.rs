@@ -60,7 +60,7 @@ use std::{
     rc::Rc,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 
@@ -2157,6 +2157,14 @@ pub trait PlatformAtlas {
     /// since the last call.
     fn take_glyphs_invalidated(&self) -> bool;
 
+    /// An atlas-wide version that changes whenever any glyph tile is removed.
+    /// Unlike the invalidation flag, reading this must not consume a change
+    /// that another window sharing this atlas still needs to observe.
+    /// Return `None` to restrict raster tile reuse to a single draw.
+    fn glyph_generation(&self) -> Option<u64> {
+        None
+    }
+
     #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
     fn contains(&self, _key: &AtlasKey) -> bool {
         false
@@ -2180,15 +2188,26 @@ pub trait AtlasBackend {
 
 #[doc(hidden)]
 #[derive(Clone, Default)]
-pub struct AtlasInvalidationFlag(Arc<AtomicBool>);
+pub struct AtlasInvalidationFlag(Arc<AtlasInvalidation>);
+
+#[derive(Default)]
+struct AtlasInvalidation {
+    pending: AtomicBool,
+    generation: AtomicU64,
+}
 
 impl AtlasInvalidationFlag {
     pub fn mark(&self) {
-        self.0.store(true, Ordering::Release);
+        self.0.generation.fetch_add(1, Ordering::Release);
+        self.0.pending.store(true, Ordering::Release);
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.0.generation.load(Ordering::Acquire)
     }
 
     pub fn take(&self) -> bool {
-        self.0.load(Ordering::Acquire) && self.0.swap(false, Ordering::AcqRel)
+        self.0.pending.load(Ordering::Acquire) && self.0.pending.swap(false, Ordering::AcqRel)
     }
 }
 
@@ -2545,6 +2564,10 @@ impl PlatformAtlas for HeadlessAtlas {
 
     fn take_glyphs_invalidated(&self) -> bool {
         self.glyphs_invalidated.take()
+    }
+
+    fn glyph_generation(&self) -> Option<u64> {
+        Some(self.glyphs_invalidated.generation())
     }
 
     #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
@@ -5084,10 +5107,12 @@ mod atlas_tests {
         state.remove(&image);
         assert!(!invalidated.take());
 
+        assert_eq!(invalidated.generation(), 0);
         state.remove(&glyph);
         assert!(invalidated.take());
         assert!(!invalidated.take());
 
+        assert_eq!(invalidated.generation(), 1);
         state.get_or_insert_with(image.clone(), &mut build_tile)?;
         state.get_or_insert_with(glyph.clone(), &mut build_tile)?;
         state.remove_where(|key| matches!(key, AtlasKey::Image(_)));
@@ -5097,9 +5122,11 @@ mod atlas_tests {
         assert!(invalidated.take());
         assert!(!invalidated.take());
 
+        assert_eq!(invalidated.generation(), 2);
         state.clear(|_| {});
         assert!(invalidated.take());
         assert!(!invalidated.take());
+        assert_eq!(invalidated.generation(), 3);
         Ok(())
     }
 }

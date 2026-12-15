@@ -3,7 +3,7 @@
 //! opacity) is worked out once per line, and what is fixed for its run (the
 //! subpixel decision and the dilation of its colour) once per run. The window
 //! also keeps the raster bounds of recently painted glyphs, their atlas tiles
-//! for the draw they were looked up in, and the extents of recent fonts, so a
+//! until the atlas invalidates glyphs, and the extents of recent fonts, so a
 //! glyph does not lock and hash its way through the text system and the atlas.
 
 use super::Window;
@@ -123,17 +123,14 @@ const FONT_EXTENTS_KEPT: usize = 16;
 /// glyph has one slot, chosen by a hash of its parameters; a glyph needing a
 /// slot another holds takes it over.
 ///
-/// A slot also keeps the glyph's atlas tile, but only for the draw it was
-/// looked up in: the same glyph is painted hundreds of times a frame, and
-/// the atlas never drops a tile while a window paints, but it may retire idle
-/// tiles, or lose them all with its device, when a frame is presented.
+/// A tile remains valid until its atlas retires glyphs. A versioned atlas
+/// lets every window observe that retirement independently.
 #[derive(Default)]
 pub(crate) struct GlyphRasterCache {
     /// Empty until the window paints its first glyph.
     slots: Vec<Option<GlyphSlot>>,
-    /// Counts finished draws, telling a tile looked up in this draw from one
-    /// looked up in an earlier one.
-    draw: u64,
+    generation: Option<u64>,
+    tile_epoch: u64,
     font_extents: Vec<(FontId, Pixels, FontExtents)>,
     /// Counts glyphs whose raster bounds the text system did not remember,
     /// which are asked again every time they are painted.
@@ -144,7 +141,7 @@ pub(crate) struct GlyphRasterCache {
 struct GlyphSlot {
     params: RenderGlyphParams,
     raster_bounds: Bounds<DevicePixels>,
-    /// The glyph's tile, and the draw it was looked up in.
+    /// The glyph's tile and the local epoch it was looked up in.
     tile: Option<(u64, AtlasTile)>,
 }
 
@@ -208,7 +205,7 @@ impl GlyphRasterCache {
             Some(Some(slot)) if slot.params == *params => Some((
                 slot.raster_bounds,
                 slot.tile
-                    .and_then(|(draw, tile)| (draw == self.draw).then_some(tile)),
+                    .and_then(|(epoch, tile)| (epoch == self.tile_epoch).then_some(tile)),
             )),
             _ => None,
         }
@@ -234,13 +231,18 @@ impl GlyphRasterCache {
         if let Some(Some(slot)) = self.slots.get_mut(slot)
             && slot.params == *params
         {
-            slot.tile = Some((self.draw, tile));
+            slot.tile = Some((self.tile_epoch, tile));
         }
     }
 
-    /// Ends the draw the kept tiles were looked up in.
-    pub(crate) fn finish_draw(&mut self) {
-        self.draw += 1;
+    /// Return whether glyphs were evicted since this window last drew.
+    pub(crate) fn start_draw(&mut self, generation: Option<u64>) -> bool {
+        let changed = self.generation != generation;
+        if changed || generation.is_none() {
+            self.tile_epoch += 1;
+        }
+        self.generation = generation;
+        changed
     }
 }
 
@@ -689,7 +691,7 @@ mod tests {
     /// draw it was looked up in, and a glyph is told apart from one whose
     /// parameters differ only in how it is rendered.
     #[test]
-    fn raster_bounds_outlive_a_draw_and_tiles_do_not() {
+    fn unversioned_atlas_keeps_only_raster_bounds_across_draws() {
         let mut cache = GlyphRasterCache::default();
         let glyph = params(7);
         let slot = GlyphRasterCache::slot(&glyph);
@@ -705,7 +707,29 @@ mod tests {
         // Even in the slot the other glyph holds.
         assert!(cache.lookup(slot, &dilated).is_none());
 
-        cache.finish_draw();
+        cache.start_draw(None);
+        assert_eq!(cache.lookup(slot, &glyph), Some((bounds(5), None)));
+    }
+
+    #[test]
+    fn glyph_tiles_follow_evictions_even_if_another_window_took_the_flag() {
+        let flag = crate::AtlasInvalidationFlag::default();
+        let mut cache = GlyphRasterCache::default();
+        cache.start_draw(Some(flag.generation()));
+        let glyph = params(7);
+        let slot = GlyphRasterCache::slot(&glyph);
+        cache.insert(slot, &glyph, bounds(5));
+        cache.insert_tile(slot, &glyph, tile(3));
+        cache.start_draw(Some(flag.generation()));
+        assert_eq!(cache.lookup(slot, &glyph), Some((bounds(5), Some(tile(3)))));
+
+        flag.mark();
+        assert!(flag.take());
+        assert!(!flag.take());
+        assert!(cache.start_draw(Some(flag.generation())));
+        assert_eq!(cache.lookup(slot, &glyph), Some((bounds(5), None)));
+        cache.insert_tile(slot, &glyph, tile(4));
+        cache.start_draw(None);
         assert_eq!(cache.lookup(slot, &glyph), Some((bounds(5), None)));
     }
 
