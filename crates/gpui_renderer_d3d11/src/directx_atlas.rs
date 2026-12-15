@@ -145,6 +145,10 @@ impl PlatformAtlas for DirectXAtlas {
         self.glyphs_invalidated.take()
     }
 
+    fn glyph_generation(&self) -> Option<u64> {
+        Some(self.glyphs_invalidated.generation())
+    }
+
     fn note_frame_drawn(&self, scene: &Scene) {
         self.state.lock().note_frame_drawn(scene);
     }

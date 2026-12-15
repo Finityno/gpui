@@ -56,6 +56,8 @@ renames **Unreleased** to the version and date, and starts a new empty
 
 ### Added
 
+- gpui: The optional `PlatformAtlas::glyph_generation` lets windows reuse glyph tiles across draws until an eviction.
+
 - gpui: Add retained views and list rows, scene transitions, rounded clips, backdrop blur and presentation tracing.
 - gpui_platform: Add desktop PDF printing and platform window integration for overlays and drag operations.
 
