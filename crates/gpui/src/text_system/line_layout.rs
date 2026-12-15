@@ -1281,6 +1281,28 @@ mod tests {
     use crate::{GlyphId, NoopTextSystem, TextRun, TextSystem, WindowTextSystem, font};
 
     #[test]
+    fn shaping_consumes_run_bytes_across_empty_lines_and_utf8() -> anyhow::Result<()> {
+        let system =
+            WindowTextSystem::new(Arc::new(TextSystem::new(Arc::new(NoopTextSystem::new()))));
+        let runs = [
+            TextRun { len: 0, ..Default::default() },
+            TextRun { len: "α\n\nb".len(), ..Default::default() },
+            TextRun { len: 0, ..Default::default() },
+            TextRun { len: "cd\n".len(), underline: Some(Default::default()), ..Default::default() },
+            TextRun { len: "文\n".len(), ..Default::default() },
+        ];
+        let lines = system.shape_text("α\n\nbcd\n文\n".into(), px(14.), &runs, None, None)?;
+        let lengths = lines.iter().map(|line| {
+            line.decoration_runs.iter().map(|run| run.len).collect::<Vec<_>>()
+        }).collect::<Vec<_>>();
+        assert_eq!(lengths, [vec![2], vec![], vec![1, 2], vec![3], vec![]]);
+        assert!(lines[2].decoration_runs[0].underline.is_none());
+        assert!(lines[2].decoration_runs[1].underline.is_some());
+        assert!(lines[3].decoration_runs[0].underline.is_none());
+        Ok(())
+    }
+
+    #[test]
     fn shape_line_shares_its_text_with_the_layout_cache() {
         let text_system =
             WindowTextSystem::new(Arc::new(TextSystem::new(Arc::new(NoopTextSystem::new()))));

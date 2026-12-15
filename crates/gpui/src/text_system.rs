@@ -1079,27 +1079,33 @@ impl WindowTextSystem {
         wrap_width: Option<Pixels>,
         line_clamp: Option<usize>,
     ) -> Result<SmallVec<[WrappedLine; 1]>> {
-        let mut runs = runs.iter().filter(|run| run.len > 0).cloned().peekable();
+        let run_count = runs.len();
+        let mut runs = runs.iter().filter(|run| run.len > 0).map(|run| (run, run.len)).peekable();
         let mut font_runs = self.font_runs_buffer.take();
 
         let mut lines = SmallVec::new();
         let max_wrap_lines = line_clamp;
         let mut wrapped_lines = 0;
 
-        let mut process_line = |line_text: SharedString, line_start, line_end| {
+        let text_len = text.len();
+        let mut process_line = |line_text: SharedString| {
             font_runs.clear();
-
-            // Most lines carry one decoration run and highlighted ones a
-            // handful; reserving 32 allocated kilobytes on every line shaped.
-            let mut decoration_runs = <Vec<DecorationRun>>::with_capacity(4);
-            let mut run_start = line_start;
-            while run_start < line_end {
-                let Some(run) = runs.peek_mut() else {
+            // A single styled line often has one decoration per input run.
+            // A multiline block must not reserve its entire run list per line.
+            let mut remaining = line_text.len();
+            let capacity = if remaining == 0 { 0 } else if remaining == text_len {
+                run_count.min(32)
+            } else {
+                run_count.min(4)
+            };
+            let mut decoration_runs = Vec::<DecorationRun>::with_capacity(capacity);
+            while remaining > 0 {
+                let Some((run, run_bytes)) = runs.peek_mut() else {
                     log::warn!("`TextRun`s do not cover the entire to be shaped text");
                     break;
                 };
 
-                let run_len_within_line = cmp::min(line_end - run_start, run.len);
+                let run_len_within_line = cmp::min(remaining, *run_bytes);
 
                 let decoration_changed = if let Some(last_run) = decoration_runs.last_mut()
                     && last_run.color == run.color
@@ -1134,11 +1140,11 @@ impl WindowTextSystem {
                 }
 
                 // Preserve the remainder of the run for the next line
-                run.len -= run_len_within_line;
-                if run.len == 0 {
+                *run_bytes -= run_len_within_line;
+                if *run_bytes == 0 {
                     runs.next();
                 }
-                run_start += run_len_within_line;
+                remaining -= run_len_within_line;
             }
 
             // Read before shaping, so fonts added meanwhile leave the line
@@ -1161,43 +1167,20 @@ impl WindowTextSystem {
             });
 
             // Skip `\n` character.
-            if let Some(run) = runs.peek_mut() {
-                run.len -= 1;
-                if run.len == 0 {
+            if let Some((_, run_bytes)) = runs.peek_mut() {
+                *run_bytes -= 1;
+                if *run_bytes == 0 {
                     runs.next();
                 }
             }
         };
 
-        let mut split_lines = text.split('\n');
-
-        // Special case single lines to prevent allocating a sharedstring
-        if let Some(first_line) = split_lines.next()
-            && let Some(second_line) = split_lines.next()
-        {
-            let mut line_start = 0;
-            process_line(
-                SharedString::new(first_line),
-                line_start,
-                line_start + first_line.len(),
-            );
-            line_start += first_line.len() + '\n'.len_utf8();
-            process_line(
-                SharedString::new(second_line),
-                line_start,
-                line_start + second_line.len(),
-            );
-            for line_text in split_lines {
-                line_start += line_text.len() + '\n'.len_utf8();
-                process_line(
-                    SharedString::new(line_text),
-                    line_start,
-                    line_start + line_text.len(),
-                );
+        if text.contains('\n') {
+            for line in text.split('\n') {
+                process_line(SharedString::new(line));
             }
         } else {
-            let end = text.len();
-            process_line(text, 0, end);
+            process_line(text);
         }
 
         self.font_runs_buffer.set(font_runs);
