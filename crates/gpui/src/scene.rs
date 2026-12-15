@@ -197,7 +197,8 @@ pub struct Scene {
     /// When [`Self::advance_time_animations`] last ran on this content.
     last_advanced_at: Option<std::time::Instant>,
     /// One tracker per vector above, in the order `clear` destructures them.
-    shrink: [CapacityShrink; 19],
+    shrink: [CapacityShrink; 17],
+    glyph_shrink: [CapacityShrink; 2],
     /// Room `finish` sorts in, kept across frames.
     draw_order_scratch: DrawOrderScratch,
 }
@@ -217,8 +218,6 @@ impl Scene {
             shadows,
             quads,
             underlines,
-            monochrome_sprites,
-            subpixel_sprites,
             polychrome_sprites,
             surfaces,
             blended_quad_indices,
@@ -227,6 +226,7 @@ impl Scene {
             painted_subpixel_sprites,
             rounded_clips,
         ] = &mut self.shrink;
+        let [monochrome_sprites, subpixel_sprites] = &mut self.glyph_shrink;
         paint_operations.clear_vec(&mut self.paint_operations);
         painted_native_views.clear_vec(&mut self.painted_native_views);
         painted_blurs.clear_vec(&mut self.painted_blurs);
@@ -329,8 +329,6 @@ impl Scene {
             shadows,
             quads,
             underlines,
-            monochrome_sprites,
-            subpixel_sprites,
             polychrome_sprites,
             surfaces,
             blended_quad_indices,
@@ -339,6 +337,7 @@ impl Scene {
             painted_subpixel_sprites,
             rounded_clips,
         ] = &mut self.shrink;
+        let [monochrome_sprites, subpixel_sprites] = &mut self.glyph_shrink;
         paint_operations.shrink_vec_idle(&mut self.paint_operations, paint_operations_len);
         painted_native_views.shrink_vec_idle(&mut self.painted_native_views, painted_native_views_len);
         painted_blurs.shrink_vec_idle(&mut self.painted_blurs, painted_blurs_len);
@@ -1178,6 +1177,25 @@ impl Scene {
                     }
                 }
             }
+        }
+    }
+
+    /// Only call after replay: the outgoing frame is about to be cleared.
+    /// Paint-order storage is needed during replay, but draw-order glyphs
+    /// are only read again when comparing frames for partial presentation.
+    pub(crate) fn finish_frame(&mut self, previous: &mut Self, compare: bool) {
+        std::mem::swap(&mut self.draw_order_scratch, &mut previous.draw_order_scratch);
+        if !compare {
+            let [monochrome, subpixel] = &mut previous.glyph_shrink;
+            monochrome.clear_vec(&mut previous.monochrome_sprites);
+            subpixel.clear_vec(&mut previous.subpixel_sprites);
+            std::mem::swap(&mut self.glyph_shrink, &mut previous.glyph_shrink);
+            std::mem::swap(&mut self.monochrome_sprites, &mut previous.monochrome_sprites);
+            std::mem::swap(&mut self.subpixel_sprites, &mut previous.subpixel_sprites);
+        }
+        self.finish();
+        if compare {
+            self.compare_static_quads(previous);
         }
     }
 
@@ -2083,6 +2101,12 @@ impl DrawOrderScratch {
         key: impl Fn(&T) -> (u32, u32, u32),
     ) {
         sorted.clear();
+        // A line scrolling into view can push an entire window's worth of
+        // glyphs just past capacity. Leave slack for the next few lines
+        // without doubling a multi-megabyte buffer. Its old contents are dead.
+        if sorted.capacity() >= 1024 && items.len() > sorted.capacity() {
+            *sorted = Vec::with_capacity(items.len() + items.len() / 8);
+        }
         if items.is_sorted_by_key(&key) {
             sorted.extend_from_slice(items);
             return;
@@ -3010,6 +3034,52 @@ mod tests {
                 _ => panic!("only glyph sprites are replayed"),
             })
             .collect()
+    }
+
+    #[test]
+    fn growing_a_full_glyph_buffer_leaves_room_for_lines_without_doubling() {
+        let mut scratch = DrawOrderScratch::default();
+        let mut sorted = Vec::with_capacity(4096);
+        let items: Vec<u32> = (0..4097).rev().collect();
+        scratch.sort_sprites_into(&items, &mut sorted, |&tile| (0, 0, tile));
+        assert!(sorted.iter().copied().eq(0..4097));
+        assert!((4200..5000).contains(&sorted.capacity()));
+        let buffer = sorted.as_ptr();
+        scratch.sort_sprites_into(&items, &mut sorted, |&tile| (0, 0, tile));
+        assert_eq!(sorted.as_ptr(), buffer);
+    }
+
+    #[test]
+    fn outgoing_draw_buffers_follow_the_rendered_frame() {
+        let mut previous = Scene::default();
+        let mut next = Scene::default();
+        let mut glyph = shimmering_glyph(0);
+        glyph.effect = SpriteEffect::default();
+        previous.insert_monochrome_sprite(glyph);
+        previous.finish();
+        previous.subpixel_sprites.reserve(64);
+        previous.draw_order_scratch.keys.reserve(1024);
+        let buffer = previous.monochrome_sprites.as_ptr();
+        for tile in [4, 2, 3] {
+            glyph.tile.tile_id = crate::TileId(tile);
+            next.insert_monochrome_sprite(glyph);
+            next.finish_frame(&mut previous, false);
+            assert_eq!(next.monochrome_sprites.as_ptr(), buffer);
+            assert_eq!(next.monochrome_sprites.len(), 1);
+            assert_eq!(next.monochrome_sprites[0].tile.tile_id.0, tile);
+            assert!(next.subpixel_sprites.capacity() >= 64);
+            assert!(next.draw_order_scratch.keys.capacity() >= 1024);
+            assert_eq!(previous.monochrome_sprites.capacity(), 0);
+            assert_eq!(previous.subpixel_sprites.capacity(), 0);
+            assert_eq!(previous.painted_monochrome_sprites.len(), 1);
+            previous.clear();
+            std::mem::swap(&mut previous, &mut next);
+        }
+        previous.last_advanced_at = Some(std::time::Instant::now());
+        next.finish_frame(&mut previous, true);
+        assert_eq!(previous.monochrome_sprites.len(), 1);
+        assert!(next.monochrome_sprites.is_empty());
+        assert!(next.rebuilt_from.is_none());
     }
 
     /// Replaying a line copies its sprites a run of consecutive indices at a
