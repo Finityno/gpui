@@ -112,7 +112,13 @@ pub struct Scene {
     pub present_trace: Option<crate::PresentTrace>,
     rebuilt_from: Option<(u64, std::time::Instant)>,
     changed_quads: Vec<Bounds<ScaledPixels>>,
-    pub(crate) paint_operations: Vec<PaintOperation>,
+    // Ranges into this stream survive cached-view replay. Keep one small
+    // entry per operation, with the unsorted originals in append-only arrays.
+    paint_operations: Vec<PaintOperation>,
+    painted_primitives: Vec<Primitive>,
+    pub(crate) painted_layers: Vec<Layer>,
+    painted_blurs: Vec<BackdropBlur>,
+    painted_native_views: Vec<PaintNativeView>,
     primitive_bounds: BoundsTree<ScaledPixels>,
     layer_stack: Vec<DrawOrder>,
     pub shadows: Vec<Shadow>,
@@ -187,7 +193,7 @@ pub struct Scene {
     /// When [`Self::advance_time_animations`] last ran on this content.
     last_advanced_at: Option<std::time::Instant>,
     /// One tracker per vector above, in the order `clear` destructures them.
-    shrink: [CapacityShrink; 15],
+    shrink: [CapacityShrink; 19],
     /// Room `finish` sorts in, kept across frames.
     draw_order_scratch: DrawOrderScratch,
 }
@@ -198,6 +204,10 @@ impl Scene {
         self.present_trace = None;
         let [
             paint_operations,
+            painted_native_views,
+            painted_blurs,
+            painted_layers,
+            painted_primitives,
             layer_stack,
             paths,
             shadows,
@@ -214,6 +224,10 @@ impl Scene {
             rounded_clips,
         ] = &mut self.shrink;
         paint_operations.clear_vec(&mut self.paint_operations);
+        painted_native_views.clear_vec(&mut self.painted_native_views);
+        painted_blurs.clear_vec(&mut self.painted_blurs);
+        painted_layers.clear_vec(&mut self.painted_layers);
+        painted_primitives.clear_vec(&mut self.painted_primitives);
         self.primitive_bounds.clear();
         rounded_clips.clear_vec(&mut self.rounded_clips);
         self.current_rounded_clip = 0;
@@ -255,6 +269,10 @@ impl Scene {
         let fill = |scene: &Scene| {
             [
                 scene.paint_operations.len(),
+                scene.painted_native_views.len(),
+                scene.painted_blurs.len(),
+                scene.painted_layers.len(),
+                scene.painted_primitives.len(),
                 scene.layer_stack.len(),
                 scene.paths.len(),
                 scene.shadows.len(),
@@ -274,6 +292,10 @@ impl Scene {
         };
         let [
             paint_operations_len,
+            painted_native_views_len,
+            painted_blurs_len,
+            painted_layers_len,
+            painted_primitives_len,
             layer_stack_len,
             paths_len,
             shadows_len,
@@ -292,6 +314,10 @@ impl Scene {
         ] = fill(rendered.unwrap_or(&*self));
         let [
             paint_operations,
+            painted_native_views,
+            painted_blurs,
+            painted_layers,
+            painted_primitives,
             layer_stack,
             paths,
             shadows,
@@ -308,6 +334,10 @@ impl Scene {
             rounded_clips,
         ] = &mut self.shrink;
         paint_operations.shrink_vec_idle(&mut self.paint_operations, paint_operations_len);
+        painted_native_views.shrink_vec_idle(&mut self.painted_native_views, painted_native_views_len);
+        painted_blurs.shrink_vec_idle(&mut self.painted_blurs, painted_blurs_len);
+        painted_layers.shrink_vec_idle(&mut self.painted_layers, painted_layers_len);
+        painted_primitives.shrink_vec_idle(&mut self.painted_primitives, painted_primitives_len);
         self.primitive_bounds
             .shrink_idle(rendered.map(|rendered| &rendered.primitive_bounds));
         rounded_clips.shrink_vec_idle(&mut self.rounded_clips, rounded_clips_len);
@@ -380,11 +410,9 @@ impl Scene {
     ) {
         let order = self.primitive_bounds.insert(bounds);
         self.layer_stack.push(order);
-        self.paint_operations.push(PaintOperation::StartLayer(Layer {
-            bounds,
-            extent,
-            mask,
-        }));
+        let index = self.painted_layers.len() as u32;
+        self.painted_layers.push(Layer { bounds, extent, mask });
+        self.paint_operations.push(PaintOperation::StartLayer(index));
     }
 
     pub fn pop_layer(&mut self) {
@@ -559,8 +587,9 @@ impl Scene {
             .copied()
             .unwrap_or_else(|| self.primitive_bounds.insert(clipped_bounds));
         self.backdrop_blurs.push(blur);
-        self.paint_operations
-            .push(PaintOperation::BackdropBlur(blur));
+        let index = self.painted_blurs.len() as u32;
+        self.painted_blurs.push(blur);
+        self.paint_operations.push(PaintOperation::BackdropBlur(index));
     }
 
     /// Records where a platform view shows through the scene.
@@ -588,8 +617,8 @@ impl Scene {
                 match operation {
                     PaintOperation::EndLayer => closed += 1,
                     PaintOperation::StartLayer(_) if closed > 0 => closed -= 1,
-                    PaintOperation::StartLayer(layer) => {
-                        open_layers.push(layer.bounds);
+                    PaintOperation::StartLayer(index) => {
+                        open_layers.push(self.painted_layers[*index as usize].bounds);
                         if open_layers.len() == self.layer_stack.len() {
                             break;
                         }
@@ -603,8 +632,9 @@ impl Scene {
             }
         }
         self.native_views.push(native_view);
-        self.paint_operations
-            .push(PaintOperation::NativeView(native_view));
+        let index = self.painted_native_views.len() as u32;
+        self.painted_native_views.push(native_view);
+        self.paint_operations.push(PaintOperation::NativeView(index));
     }
 
     /// The draw order of the first primitive in `batch`.
@@ -729,8 +759,9 @@ impl Scene {
                 self.surfaces.push(surface.clone());
             }
         }
-        self.paint_operations
-            .push(PaintOperation::Primitive(primitive));
+        let index = self.painted_primitives.len() as u32;
+        self.painted_primitives.push(primitive);
+        self.paint_operations.push(PaintOperation::Primitive(index));
     }
 
     /// Registers an opacity cycle or an offset cycle for one quad, returning
@@ -904,12 +935,10 @@ impl Scene {
             clipped_only_inside(scaled_edges(extent), scaled_edges(&mask.bounds), outer)
         };
         self.paint_operations[range].iter().all(|operation| match operation {
-            PaintOperation::Primitive(Primitive::Quad(quad)) => {
-                clipped(&self.quad_extent(quad), &quad.content_mask)
-            }
-            PaintOperation::Primitive(primitive) => {
-                clipped(&primitive_extent(primitive), primitive.content_mask())
-            }
+            PaintOperation::Primitive(index) => match &self.painted_primitives[*index as usize] {
+                Primitive::Quad(quad) => clipped(&self.quad_extent(quad), &quad.content_mask),
+                primitive => clipped(&primitive_extent(primitive), primitive.content_mask()),
+            },
             PaintOperation::MonochromeSprite(index) => {
                 let sprite = &self.painted_monochrome_sprites[*index as usize];
                 clipped(&monochrome_sprite_extent(sprite), &sprite.content_mask)
@@ -918,8 +947,12 @@ impl Scene {
                 let sprite = &self.painted_subpixel_sprites[*index as usize];
                 clipped(&sprite.bounds, &sprite.content_mask)
             }
-            PaintOperation::BackdropBlur(blur) => clipped(&blur.bounds, &blur.content_mask),
-            PaintOperation::NativeView(native_view) => {
+            PaintOperation::BackdropBlur(index) => {
+                let blur = &self.painted_blurs[*index as usize];
+                clipped(&blur.bounds, &blur.content_mask)
+            }
+            PaintOperation::NativeView(index) => {
+                let native_view = &self.painted_native_views[*index as usize];
                 clipped(&native_view.bounds, &native_view.content_mask)
             }
             // A layer is clipped again where it is drawn moved (see
@@ -942,17 +975,19 @@ impl Scene {
                 && bottom <= bounds[3] + EPSILON
         };
         self.paint_operations[range].iter().all(|operation| match operation {
-            PaintOperation::Primitive(Primitive::Quad(quad)) => inside(&self.quad_extent(quad)),
-            PaintOperation::Primitive(primitive) => inside(&primitive_extent(primitive)),
+            PaintOperation::Primitive(index) => match &self.painted_primitives[*index as usize] {
+                Primitive::Quad(quad) => inside(&self.quad_extent(quad)),
+                primitive => inside(&primitive_extent(primitive)),
+            },
             PaintOperation::MonochromeSprite(index) => {
                 inside(&monochrome_sprite_extent(&self.painted_monochrome_sprites[*index as usize]))
             }
             PaintOperation::SubpixelSprite(index) => {
                 inside(&self.painted_subpixel_sprites[*index as usize].bounds)
             }
-            PaintOperation::BackdropBlur(blur) => inside(&blur.bounds),
-            PaintOperation::NativeView(native_view) => inside(&native_view.bounds),
-            PaintOperation::StartLayer(layer) => inside(&layer.extent),
+            PaintOperation::BackdropBlur(index) => inside(&self.painted_blurs[*index as usize].bounds),
+            PaintOperation::NativeView(index) => inside(&self.painted_native_views[*index as usize].bounds),
+            PaintOperation::StartLayer(index) => inside(&self.painted_layers[*index as usize].extent),
             PaintOperation::EndLayer => true,
         })
     }
@@ -988,7 +1023,33 @@ impl Scene {
         // Layers moved out from under the mask around them are left out, as
         // painting them there would have; so is the end of each.
         let mut layers_left_out: Vec<bool> = Vec::new();
-        for operation in &prev_scene.paint_operations[range] {
+        let mut remaining = range;
+        self.paint_operations.reserve(remaining.len());
+        while let Some(position) = remaining.next() {
+            let operation = &prev_scene.paint_operations[position];
+            // A stationary run was already clipped when it was recorded.
+            // Its layer supplies the new order. Stop before anything that
+            // needs an animation, clip chain or transition remapped.
+            if moved.is_none() && rebase.is_none() && !self.layer_stack.is_empty()
+                && matches!(operation, PaintOperation::MonochromeSprite(_) | PaintOperation::SubpixelSprite(_))
+            {
+                let count = prev_scene.paint_operations[position..remaining.end].iter()
+                    .take_while(|operation| match operation {
+                        PaintOperation::MonochromeSprite(index) => {
+                            let sprite = &prev_scene.painted_monochrome_sprites[*index as usize];
+                            sprite.effect.animation == 0 && sprite.pad == 0 && sprite.rounded_clip == 0
+                        }
+                        PaintOperation::SubpixelSprite(index) => {
+                            let sprite = &prev_scene.painted_subpixel_sprites[*index as usize];
+                            sprite.effect.animation == 0 && sprite.pad == 0 && sprite.rounded_clip == 0
+                        }
+                        _ => false,
+                    }).count();
+                if count > 0 && self.replay_glyph_sprites(prev_scene, position..position + count) {
+                    remaining.start = position + count;
+                    continue;
+                }
+            }
             match operation {
                 PaintOperation::Primitive(_)
                 | PaintOperation::MonochromeSprite(_)
@@ -1000,7 +1061,7 @@ impl Scene {
                         PaintOperation::SubpixelSprite(index) => Primitive::SubpixelSprite(
                             prev_scene.painted_subpixel_sprites[*index as usize],
                         ),
-                        PaintOperation::Primitive(primitive) => primitive.clone(),
+                        PaintOperation::Primitive(index) => prev_scene.painted_primitives[*index as usize].clone(),
                         PaintOperation::BackdropBlur(_)
                         | PaintOperation::NativeView(_)
                         | PaintOperation::StartLayer(_)
@@ -1058,50 +1119,53 @@ impl Scene {
                     }
                     self.insert_primitive(primitive)
                 }
-                PaintOperation::BackdropBlur(blur) => {
-                    let mut blur = *blur;
+                PaintOperation::BackdropBlur(index) => {
+                    let mut blur = prev_scene.painted_blurs[*index as usize];
                     if let Some(moved) = moved {
                         blur.bounds = moved.bounds(blur.bounds);
                         blur.content_mask = moved.mask(&blur.content_mask);
                     }
                     self.insert_backdrop_blur(blur);
                 }
-                PaintOperation::NativeView(native_view) => {
-                    let mut native_view = *native_view;
+                PaintOperation::NativeView(index) => {
+                    let mut native_view = prev_scene.painted_native_views[*index as usize];
                     if let Some(moved) = moved {
                         native_view.bounds = moved.bounds(native_view.bounds);
                         native_view.content_mask = moved.mask(&native_view.content_mask);
                     }
                     self.insert_native_view(native_view);
                 }
-                PaintOperation::StartLayer(layer) => match moved {
-                    Some(moved) => {
-                        // Clipped again by the mask it is in now, as painting
-                        // it there would.
-                        let extent = moved.bounds(layer.extent);
-                        let mask = moved.mask(&ContentMask { bounds: layer.mask }).bounds;
-                        let clipped = extent.intersect(&mask);
-                        let left_out = clipped.is_empty();
-                        if !left_out {
-                            let bounds = Bounds::from_corners(
-                                point(
-                                    ScaledPixels(clipped.origin.x.0.floor()),
-                                    ScaledPixels(clipped.origin.y.0.floor()),
-                                ),
-                                point(
-                                    ScaledPixels(clipped.bottom_right().x.0.ceil()),
-                                    ScaledPixels(clipped.bottom_right().y.0.ceil()),
-                                ),
-                            );
-                            self.push_clipped_layer(bounds, extent, mask);
+                PaintOperation::StartLayer(index) => {
+                    let layer = &prev_scene.painted_layers[*index as usize];
+                    match moved {
+                        Some(moved) => {
+                            // Clipped again by the mask it is in now, as painting
+                            // it there would.
+                            let extent = moved.bounds(layer.extent);
+                            let mask = moved.mask(&ContentMask { bounds: layer.mask }).bounds;
+                            let clipped = extent.intersect(&mask);
+                            let left_out = clipped.is_empty();
+                            if !left_out {
+                                let bounds = Bounds::from_corners(
+                                    point(
+                                        ScaledPixels(clipped.origin.x.0.floor()),
+                                        ScaledPixels(clipped.origin.y.0.floor()),
+                                    ),
+                                    point(
+                                        ScaledPixels(clipped.bottom_right().x.0.ceil()),
+                                        ScaledPixels(clipped.bottom_right().y.0.ceil()),
+                                    ),
+                                );
+                                self.push_clipped_layer(bounds, extent, mask);
+                            }
+                            layers_left_out.push(left_out);
                         }
-                        layers_left_out.push(left_out);
+                        None => {
+                            self.push_clipped_layer(layer.bounds, layer.extent, layer.mask);
+                            layers_left_out.push(false);
+                        }
                     }
-                    None => {
-                        self.push_clipped_layer(layer.bounds, layer.extent, layer.mask);
-                        layers_left_out.push(false);
-                    }
-                },
+                }
                 PaintOperation::EndLayer => {
                     if !layers_left_out.pop().unwrap_or(false) {
                         self.pop_layer();
@@ -1146,37 +1210,43 @@ impl Scene {
         self.partition_quads();
         self.animated_monochrome_sprites.clear();
         self.rotating_monochrome_sprites.clear();
-        for (index, sprite) in self.monochrome_sprites.iter().enumerate() {
-            if sprite.effect.animation & ROTATION_ANIMATION != 0 {
-                self.rotating_monochrome_sprites
-                    .push((index as u32, sprite.transformation, sprite.bounds.origin, sprite.color.a));
-            } else if sprite.effect.animation != 0 {
-                self.animated_monochrome_sprites.push(index as u32);
-            }
-        }
         self.animated_subpixel_sprites.clear();
-        self.animated_subpixel_sprites.extend(
-            (0..self.subpixel_sprites.len() as u32)
-                .filter(|&index| self.subpixel_sprites[index as usize].effect.animation != 0),
-        );
         self.animated_quads.clear();
         self.offset_quads.clear();
-        for (index, quad) in self.quads.iter().enumerate() {
-            let animation = quad.background.time_animation();
-            if animation == 0 {
-                continue;
+        // A nonzero animation id always names an entry in this scene.
+        // Static frames need no second walk over freshly sorted instances.
+        if !self.shimmer_animations.is_empty() || !self.rotation_animations.is_empty() {
+            for (index, sprite) in self.monochrome_sprites.iter().enumerate() {
+                if sprite.effect.animation & ROTATION_ANIMATION != 0 {
+                    self.rotating_monochrome_sprites
+                        .push((index as u32, sprite.transformation, sprite.bounds.origin, sprite.color.a));
+                } else if sprite.effect.animation != 0 {
+                    self.animated_monochrome_sprites.push(index as u32);
+                }
             }
-            self.animated_quads.push(index as u32);
-            if self
-                .quad_animations
-                .get(animation as usize - 1)
-                .is_some_and(|animation| animation.offset.is_some())
-            {
-                self.offset_quads.push(OffsetQuad {
-                    index: index as u32,
-                    painted_origin: quad.bounds.origin,
-                    rest_origin: quad.bounds.origin,
-                });
+            self.animated_subpixel_sprites.extend(
+                (0..self.subpixel_sprites.len() as u32)
+                    .filter(|&index| self.subpixel_sprites[index as usize].effect.animation != 0),
+            );
+        }
+        if !self.quad_animations.is_empty() {
+            for (index, quad) in self.quads.iter().enumerate() {
+                let animation = quad.background.time_animation();
+                if animation == 0 {
+                    continue;
+                }
+                self.animated_quads.push(index as u32);
+                if self
+                    .quad_animations
+                    .get(animation as usize - 1)
+                    .is_some_and(|animation| animation.offset.is_some())
+                {
+                    self.offset_quads.push(OffsetQuad {
+                        index: index as u32,
+                        painted_origin: quad.bounds.origin,
+                        rest_origin: quad.bounds.origin,
+                    });
+                }
             }
         }
         self.gather_transitioned();
@@ -1201,10 +1271,8 @@ impl Scene {
             return;
         }
         let mut first_painted: Vec<(NativeViewId, HitboxId)> = Vec::new();
-        for operation in &self.paint_operations {
-            if let PaintOperation::NativeView(native_view) = operation
-                && !first_painted.iter().any(|(id, _)| *id == native_view.id)
-            {
+        for native_view in &self.painted_native_views {
+            if !first_painted.iter().any(|(id, _)| *id == native_view.id) {
                 first_painted.push((native_view.id, native_view.hitbox_id));
             }
         }
@@ -2476,6 +2544,62 @@ mod tests {
     }
 
     #[test]
+    fn glyph_replay_entries_stay_compact() {
+        let mut scene = Scene::default();
+        for _ in 0..64 {
+            scene.push_layer(unit_bounds());
+            for _ in 0..80 {
+                scene.insert_monochrome_sprite(shimmering_glyph(0));
+            }
+            scene.pop_layer();
+        }
+        let bytes = std::mem::size_of_val(scene.paint_operations.as_slice());
+        println!("{} operations use {bytes} bytes", scene.len());
+        assert_eq!(scene.len(), 64 * 82);
+        assert!(bytes <= scene.len() * 8);
+        assert_eq!(scene.painted_layers.len(), 64);
+        assert!(scene.painted_primitives.is_empty());
+    }
+
+    #[test]
+    fn replay_stops_plain_runs_at_the_range_end_and_at_animated_glyphs() {
+        let mut scene = Scene::default();
+        let mut replayed = Scene::default();
+        for base in [0, 20] {
+            scene.clear();
+            replayed.clear();
+            let sweep = ShimmerAnimation {
+                band_start: -40., travel: 1000.,
+                period: std::time::Duration::from_secs(1), hold: 0.,
+            };
+            let animation = scene.push_shimmer_animation(sweep);
+            scene.push_layer(unit_bounds());
+            for index in 0..7 {
+                let mut glyph = shimmering_glyph(if index == 3 { animation } else { 0 });
+                glyph.tile.tile_id = crate::TileId(base + index);
+                scene.insert_monochrome_sprite(glyph);
+            }
+            scene.pop_layer();
+            scene.finish();
+            replayed.insert_primitive(opaque_quad());
+            replayed.push_shimmer_animation(sweep);
+            replayed.push_layer(unit_bounds());
+            replayed.replay(2..7, &scene);
+            replayed.pop_layer();
+            replayed.finish();
+            let glyphs: Vec<_> = replayed.monochrome_sprites.iter()
+                .map(|glyph| (glyph.tile.tile_id.0 - base, glyph.order, glyph.effect.animation))
+                .collect();
+            assert_eq!(glyphs, [(1, 2, 0), (2, 2, 0), (3, 2, 2), (4, 2, 0), (5, 2, 0)]);
+            assert!(replayed.has_looping_animations());
+        }
+        replayed.clear();
+        replayed.insert_monochrome_sprite(shimmering_glyph(0));
+        replayed.finish();
+        assert!(!replayed.has_looping_animations());
+    }
+
+    #[test]
     fn one_huge_frame_followed_by_small_ones_releases_its_capacity() {
         let mut scene = Scene::default();
         paint_frame(&mut scene, 10_000);
@@ -2494,6 +2618,7 @@ mod tests {
         scene.clear();
         assert!(scene.quads.capacity() <= MIN_RETAINED_CAPACITY);
         assert!(scene.paint_operations.capacity() <= MIN_RETAINED_CAPACITY);
+        assert!(scene.painted_primitives.capacity() <= MIN_RETAINED_CAPACITY);
         assert!(scene.opaque_quad_indices.capacity() <= MIN_RETAINED_CAPACITY);
     }
 
@@ -4555,17 +4680,13 @@ pub(crate) struct Layer {
     mask: Bounds<ScaledPixels>,
 }
 
-pub(crate) enum PaintOperation {
-    Primitive(Primitive),
-    /// Indices into [`Scene::painted_monochrome_sprites`] and
-    /// [`Scene::painted_subpixel_sprites`]: glyphs are most of a frame, and
-    /// copying each into a paint operation as well cost as much as the rest
-    /// of inserting it.
+enum PaintOperation {
+    Primitive(u32),
     MonochromeSprite(u32),
     SubpixelSprite(u32),
-    BackdropBlur(BackdropBlur),
-    NativeView(PaintNativeView),
-    StartLayer(Layer),
+    BackdropBlur(u32),
+    NativeView(u32),
+    StartLayer(u32),
     EndLayer,
 }
 
