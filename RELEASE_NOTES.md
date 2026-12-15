@@ -75,6 +75,7 @@ renames **Unreleased** to the version and date, and starts a new empty
 
 ### Changed
 
+- gpui_platform_apple: Upload fewer glyphs on repeated partial presents.
 - gpui: Reuse stable animation damage and avoid redundant presents during a shimmer pause.
 - gpui: Reduce the space used to record glyphs and replay stationary text in runs.
 - gpui_platform_apple: Batch disjoint animation updates and reduce the minimum Metal upload buffer size.
