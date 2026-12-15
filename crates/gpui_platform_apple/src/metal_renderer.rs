@@ -417,6 +417,8 @@ pub struct MetalRenderer {
     packed_glyph_pipeline: Option<MetalPipelineState>,
     compact_glyphs: bool,
     cull_damage: bool,
+    sparse_glyphs: bool,
+    glyph_coverage: GlyphCoverage,
     /// What the present being encoded redraws, reused across presents.
     damage_rects: Vec<Bounds<DevicePixels>>,
     /// Presents drawn whole and in part since the last `FINCODE_GPU_STATS`
@@ -987,6 +989,8 @@ impl MetalRenderer {
             reuse_glyph_layers,
             compact_glyphs,
             packed_glyph_pipeline,
+            sparse_glyphs: std::env::var("GPUI_SPARSE_GLYPHS").as_deref() != Ok("0"),
+            glyph_coverage: GlyphCoverage::default(),
             cull_damage: std::env::var("GPUI_DAMAGE_CULL").as_deref() == Ok("1"),
             damage_rects: Vec::new(),
             full_presents: 0,
@@ -1095,6 +1099,7 @@ impl MetalRenderer {
         // showed, so the next present must not copy from it.
         self.presented_frame = None;
         self.glyph_layer = None;
+        self.glyph_coverage = GlyphCoverage::default();
         self.intermediate_textures_released = true;
         self.depth_texture = None;
         self.backdrop_scratch = None;
@@ -2061,6 +2066,17 @@ impl MetalRenderer {
             }
             (buffer, None)
         } else {
+            let repeated = if previous_frame.is_some() && self.sparse_glyphs
+                && !self.cull_damage && !self.compact_glyphs && !self.attributing
+            {
+                self.glyph_coverage.repeated(scene, &self.damage_rects)
+            } else {
+                if previous_frame.is_none() && !self.attributing {
+                    self.glyph_coverage = GlyphCoverage::default();
+                }
+                false
+            };
+            let coverage = repeated.then(|| self.glyph_coverage.take_selection(scene));
             // Reserve the dominant contiguous uploads before renting the first
             // buffer. Paths, packed effects and culled sprites have variable
             // sizes and can still spill through the writer's normal grow path.
@@ -2073,7 +2089,9 @@ impl MetalRenderer {
                     + mem::size_of_val(scene.blended_quad_indices.as_slice())
                     + mem::size_of_val(scene.opaque_quad_indices.as_slice());
                 if !self.compact_glyphs {
-                    minimum += mem::size_of_val(scene.monochrome_sprites.as_slice());
+                    let glyphs = scene.monochrome_sprites.len();
+                    let visible = coverage.as_ref().map_or(glyphs, |selection| selection.range(0..glyphs).len());
+                    minimum += visible * mem::size_of::<gpui::MonochromeSprite>();
                 }
             }
             let mut writer = InstanceBufferWriter::new(
@@ -2088,7 +2106,7 @@ impl MetalRenderer {
             let instances = upload_frame_instances(
                 scene, &mut writer,
                 previous_frame.filter(|_| self.cull_damage).map(|_| self.damage_rects.as_slice()),
-                layer, self.compact_glyphs,
+                layer, self.compact_glyphs, coverage,
             ).with_context(|| {
                 format!(
                     "scene too large: {} paths, {} shadows, {} quads, {} underlines, {} mono, {} poly, {} surfaces",
@@ -2110,6 +2128,9 @@ impl MetalRenderer {
                 previous_frame,
                 &mut surface_textures,
             )?;
+            if repeated {
+                self.glyph_coverage.selection = Some(instances.glyph_selection);
+            }
             (command_buffer, Some(writer))
         };
         self.retire_idle_backdrop_scratch();
@@ -3918,6 +3939,57 @@ impl Selection {
     }
 }
 
+/// A single entry per renderer. Only build the prefix map after a second
+/// identical request, so a moving transition pays no per-glyph search.
+/// The map selects indices only. Colours, sweep positions and transforms
+/// always come from the current frame and the normal upload buffer.
+#[derive(Default)]
+struct GlyphCoverage {
+    content: u64,
+    glyph_count: usize,
+    damage: Vec<Bounds<DevicePixels>>,
+    selection: Option<Selection>,
+}
+
+impl GlyphCoverage {
+    fn repeated(&mut self, scene: &Scene, damage: &[Bounds<DevicePixels>]) -> bool {
+        let content = scene.content_id();
+        if content == 0 || scene.monochrome_sprites.is_empty() {
+            return false;
+        }
+        let glyph_count = scene.monochrome_sprites.len();
+        if self.content == content && self.glyph_count == glyph_count && self.damage == damage {
+            return true;
+        }
+        self.content = content;
+        self.glyph_count = glyph_count;
+        self.damage.clear();
+        self.damage.extend_from_slice(damage);
+        self.selection = None;
+        false
+    }
+
+    fn take_selection(&mut self, scene: &Scene) -> Selection {
+        self.selection.take().unwrap_or_else(|| {
+            let glyphs = &scene.monochrome_sprites;
+            let identity = gpui::TransformationMatrix::unit();
+            let selection = Selection::new(glyphs.len(), Some(&self.damage), |index| {
+                let glyph = &glyphs[index];
+                // A transition (pad) or time transform can move into a
+                // previously empty region without changing the content id.
+                (glyph.pad == 0 && glyph.effect.animation == 0 && glyph.transformation == identity)
+                    .then_some(glyph.bounds)
+            });
+            // Dense uploads are faster as one contiguous copy.
+            if selection.indices.len() * 2 > glyphs.len() {
+                Selection::default()
+            } else {
+                selection
+            }
+        })
+    }
+}
+
 /// One immutable upload for a plain text layer. Only a uniform integer
 /// displacement is legal. The current scene still supplies the clip chain,
 /// batch order, pointer targets and accessibility tree. Offsets are always
@@ -4027,12 +4099,15 @@ fn upload_frame_instances(
     damage: Option<&[Bounds<DevicePixels>]>,
     layer: Option<(BufferRegion, [f32; 2])>,
     compact: bool,
+    coverage: Option<Selection>,
 ) -> Result<FrameInstances> {
     let glyphs = &scene.monochrome_sprites;
     let identity = gpui::TransformationMatrix::unit();
-    let glyph_selection = Selection::new(glyphs.len(), damage, |index| {
-        let glyph = &glyphs[index];
-        (glyph.transformation == identity).then_some(glyph.bounds)
+    let glyph_selection = coverage.unwrap_or_else(|| {
+        Selection::new(glyphs.len(), damage, |index| {
+            let glyph = &glyphs[index];
+            (glyph.transformation == identity).then_some(glyph.bounds)
+        })
     });
     let images = &scene.polychrome_sprites;
     let image_selection = Selection::new(images.len(), damage, |index| Some(images[index].bounds));
@@ -4070,7 +4145,7 @@ fn upload_frame_instances(
     let (monochrome_sprites, glyph_offset) = match layer {
         Some(layer) => layer,
         None if compact => (writer.write_iter(packed)?, [0., 0.]),
-        None if damage.is_some() => (writer.write_iter(glyph_selection.indices.iter().map(|&index| glyphs[index]))?, [0., 0.]),
+        None if !glyph_selection.ends.is_empty() => (writer.write_iter(glyph_selection.indices.iter().map(|&index| glyphs[index]))?, [0., 0.]),
         None => (writer.write(glyphs)?, [0., 0.]),
     };
     // Slots zero are sentinels. Bind a valid dummy buffer for Metal's
@@ -6938,6 +7013,64 @@ mod partial_present_tests {
         }
         scene.finish();
         scene
+    }
+
+    #[test]
+    fn repeated_glyph_damage_reuses_indices_and_invalidates_on_change() -> anyhow::Result<()> {
+        let mut renderer = MetalRenderer::new_headless(Arc::new(Mutex::new(InstanceBufferPool::default())))?;
+        renderer.update_transparency(true);
+        renderer.update_intermediate_textures(SIZE)?;
+        renderer.cull_damage = false;
+        renderer.compact_glyphs = false;
+        renderer.sparse_glyphs = true;
+        let tile = glyph_tile(&renderer)?;
+        let first = glyph_scene(tile, 0., true);
+        let second = glyph_scene(tile, 3., true);
+        let previous = target(&renderer);
+        let next = target(&renderer);
+        for scene in [&first, &second] {
+            let reference = draw(&mut renderer, scene, &previous, None);
+            for x in [10, 70] {
+                renderer.damage_rects = vec![Bounds::new(
+                    gpui::point(DevicePixels(x), DevicePixels(12)),
+                    gpui::size(DevicePixels(24), DevicePixels(12)),
+                )];
+                for step in 0..3 {
+                    let actual = draw(&mut renderer, scene, &next, Some(&previous));
+                    assert_eq!(actual, reference);
+                    let selection = renderer.glyph_coverage.selection.as_ref();
+                    assert_eq!(selection.is_some(), step > 0);
+                    if let Some(selection) = selection {
+                        assert!(selection.indices.len() < scene.monochrome_sprites.len() / 2);
+                        assert!(selection.indices.contains(&10), "keep the transformed glyph");
+                    }
+                }
+            }
+        }
+        // Simulate a transition moving a glyph into a stationary damage
+        // rectangle after selection. The old position is outside the
+        // viewport, so the same rectangle covers both samples.
+        let mut moving = glyph_scene(tile, 0., false);
+        let glyph = &mut moving.monochrome_sprites[0];
+        glyph.pad = 1;
+        glyph.bounds = rect(-16., 15., 8., 8.);
+        glyph.color = gpui::white();
+        let before = draw(&mut renderer, &moving, &previous, None);
+        renderer.damage_rects = vec![Bounds::new(
+            gpui::point(DevicePixels(10), DevicePixels(12)),
+            gpui::size(DevicePixels(24), DevicePixels(12)),
+        )];
+        for _ in 0..2 {
+            assert_eq!(draw(&mut renderer, &moving, &next, Some(&previous)), before);
+        }
+        moving.monochrome_sprites[0].bounds = rect(13., 15., 8., 8.);
+        let moved = draw(&mut renderer, &moving, &next, Some(&previous));
+        assert_ne!(moved, before);
+        assert!(renderer.glyph_coverage.selection.is_some());
+        renderer.release_intermediate_textures();
+        assert!(renderer.glyph_coverage.selection.is_none());
+        assert_eq!(moved, draw(&mut renderer, &moving, &next, None));
+        Ok(())
     }
 
     #[test]
