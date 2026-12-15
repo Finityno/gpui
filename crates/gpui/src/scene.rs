@@ -476,14 +476,16 @@ impl Scene {
 
     /// Paints again the glyph sprites `operations` names in `prev_scene`, all
     /// of which [`Self::glyph_sprites_since`] found to be glyph sprites, into
-    /// the layer being painted, as painting the same glyphs at the same place
-    /// would: each takes the layer's draw order and the current transition.
+    /// the layer being painted. The caller proves a nonzero vertical shift
+    /// leaves rasterization and clipping unchanged. Each sprite takes the
+    /// layer's draw order and the current transition.
     /// Returns false, having painted nothing, outside a layer, where each
     /// sprite would take a draw order of its own.
     pub(crate) fn replay_glyph_sprites(
         &mut self,
         prev_scene: &Scene,
         operations: Range<usize>,
+        shift_y: f32,
     ) -> bool {
         let Some(&order) = self.layer_stack.last() else {
             return false;
@@ -530,6 +532,9 @@ impl Scene {
                     &mut self.painted_subpixel_sprites,
                     &prev_scene.painted_subpixel_sprites[sources],
                     |sprite| {
+                        if shift_y != 0. {
+                            sprite.bounds.origin.y.0 += shift_y;
+                        }
                         sprite.order = order;
                         sprite.pad = pad;
                         sprite.rounded_clip = self.current_rounded_clip;
@@ -542,6 +547,9 @@ impl Scene {
                     &mut self.painted_monochrome_sprites,
                     &prev_scene.painted_monochrome_sprites[sources],
                     |sprite| {
+                        if shift_y != 0. {
+                            sprite.bounds.origin.y.0 += shift_y;
+                        }
                         sprite.order = order;
                         sprite.pad = pad;
                         sprite.rounded_clip = self.current_rounded_clip;
@@ -1050,7 +1058,7 @@ impl Scene {
                         }
                         _ => false,
                     }).count();
-                if count > 0 && self.replay_glyph_sprites(prev_scene, position..position + count) {
+                if count > 0 && self.replay_glyph_sprites(prev_scene, position..position + count, 0.) {
                     remaining.start = position + count;
                     continue;
                 }
@@ -3149,7 +3157,7 @@ mod tests {
             replayed.push_layer(unit_bounds());
             let order = *replayed.layer_stack.last().unwrap_or(&0);
             let start = replayed.glyph_watermark();
-            assert!(replayed.replay_glyph_sprites(&source, operations.clone()));
+            assert!(replayed.replay_glyph_sprites(&source, operations.clone(), 0.));
             let Some(replayed_operations) = replayed.glyph_sprites_since(start) else {
                 panic!("replaying paints only glyph sprites");
             };
