@@ -1232,7 +1232,9 @@ impl PlatformWindow for WindowsWindow {
     }
 
     fn on_visibility_change(&self, callback: Box<dyn FnMut(WindowVisibility)>) {
-        self.0.state.last_visibility.set(Some(self.0.visibility()));
+        let visibility = self.0.visibility();
+        self.0.state.frame_request.set_visible(visibility.is_visible());
+        self.0.state.last_visibility.set(Some(visibility));
         self.0.state.callbacks.visibility_change.set(Some(callback));
     }
 
@@ -1353,7 +1355,7 @@ impl PlatformWindow for WindowsWindow {
         self.state.renderer.borrow_mut().create_native_surface()
     }
 
-    fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
+    fn sprite_atlas(&self) -> Rc<dyn PlatformAtlas> {
         self.state.renderer.borrow().sprite_atlas()
     }
 

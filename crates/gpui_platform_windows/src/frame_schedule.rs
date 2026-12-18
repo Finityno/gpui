@@ -21,7 +21,7 @@ use std::{
     collections::HashMap,
     sync::{
         Arc, LazyLock,
-        atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicIsize, AtomicU8, AtomicU32, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -372,6 +372,14 @@ impl WakeReason {
     }
 }
 
+#[repr(u8)]
+#[derive(Clone, Copy)]
+enum FrameSource {
+    Visible,
+    Hidden,
+    Closed,
+}
+
 /// One window's frame demand, shared between the window (UI thread) and the
 /// platform's window list, which the clocks read.
 ///
@@ -380,7 +388,7 @@ impl WakeReason {
 /// same handle value to a window created later.
 pub(crate) struct FrameRequest {
     demand: AtomicBool,
-    closed: AtomicBool,
+    source: AtomicU8,
     /// While set, the demand is not due before this time (see
     /// [`Self::request_at`]), in nanoseconds since [`EPOCH`] plus one, so
     /// that zero can mean no deadline.
@@ -418,7 +426,7 @@ impl FrameRequest {
     pub(crate) fn new(clocks: Arc<FrameClocks>) -> Arc<Self> {
         Arc::new(Self {
             demand: AtomicBool::new(false),
-            closed: AtomicBool::new(false),
+            source: AtomicU8::new(FrameSource::Visible as u8),
             not_before: AtomicU64::new(0),
             clock: AtomicIsize::new(COMPOSITOR_CLOCK),
             clocks,
@@ -454,6 +462,27 @@ impl FrameRequest {
         }
     }
 
+    fn is_visible(&self) -> bool {
+        self.source.load(Ordering::Acquire) == FrameSource::Visible as u8
+    }
+
+    /// The UI thread observes visibility so a clock need not call User32
+    /// while holding the window list. A restore repaints even if the window
+    /// was hidden with a pending request and its clock has since parked.
+    pub(crate) fn set_visible(&self, visible: bool) {
+        let (from, to) = if visible {
+            (FrameSource::Hidden, FrameSource::Visible)
+        } else {
+            (FrameSource::Visible, FrameSource::Hidden)
+        };
+        if self.source.compare_exchange(
+            from as u8, to as u8, Ordering::AcqRel, Ordering::Acquire,
+        ).is_ok() && visible {
+            self.not_before.store(0, Ordering::SeqCst);
+            self.request_and_wake();
+        }
+    }
+
     /// Asks for a frame at the next vsync.
     ///
     /// Only the transition to demanded wakes the worker: a demand already set
@@ -461,7 +490,7 @@ impl FrameRequest {
     /// A deadline set by [`Self::request_at`] is superseded, and the worker,
     /// which may be sleeping until it, is woken.
     pub(crate) fn request(&self) {
-        if self.closed.load(Ordering::Acquire) {
+        if !self.is_visible() {
             return;
         }
         let was_deferred = self.not_before.swap(0, Ordering::SeqCst) != 0;
@@ -477,7 +506,7 @@ impl FrameRequest {
     /// animation's next step). The worker sleeps until then instead of
     /// painting the window every vsync only for GPUI to decline.
     pub(crate) fn request_at(&self, at: Instant) {
-        if self.closed.load(Ordering::Acquire) {
+        if !self.is_visible() {
             return;
         }
         let deadline = to_deadline(at);
@@ -495,7 +524,8 @@ impl FrameRequest {
     /// which can lift the cap that deferred the frame, so the frame is asked
     /// for at the next vsync again, as it would be without one.
     pub(crate) fn expedite(&self) {
-        if self.not_before.swap(0, Ordering::SeqCst) != 0
+        if self.is_visible()
+            && self.not_before.swap(0, Ordering::SeqCst) != 0
             && self.demand.load(Ordering::SeqCst)
             && self.with_clock(FrameWake::wake_if_parked)
         {
@@ -510,7 +540,7 @@ impl FrameRequest {
     /// could not see the window yet, and later requests would not wake it
     /// again because the demand never cleared.
     pub(crate) fn request_and_wake(&self) {
-        if self.closed.load(Ordering::Acquire) {
+        if !self.is_visible() {
             return;
         }
         self.demand.store(true, Ordering::SeqCst);
@@ -525,7 +555,7 @@ impl FrameRequest {
 
     /// What [`Self::take`] would find at `now`, consuming nothing.
     pub(crate) fn peek(&self, now: Instant) -> FrameDemand {
-        if self.closed.load(Ordering::Acquire) || !self.demand.load(Ordering::SeqCst) {
+        if !self.is_visible() || !self.demand.load(Ordering::SeqCst) {
             return FrameDemand::None;
         }
         match self.not_before.load(Ordering::SeqCst) {
@@ -544,7 +574,7 @@ impl FrameRequest {
     /// Consumes demand that is due at `now`; the worker calls this once per
     /// vsync per window.
     pub(crate) fn take(&self, now: Instant) -> FrameDemand {
-        if self.closed.load(Ordering::Acquire) || !self.demand.load(Ordering::Acquire) {
+        if !self.is_visible() || !self.demand.load(Ordering::Acquire) {
             return FrameDemand::None;
         }
         let not_before = self.not_before.load(Ordering::Acquire);
@@ -566,13 +596,13 @@ impl FrameRequest {
     }
 
     pub(crate) fn close(&self) {
-        self.closed.store(true, Ordering::Release);
+        self.source.store(FrameSource::Closed as u8, Ordering::Release);
         self.demand.store(false, Ordering::Release);
         self.not_before.store(0, Ordering::Release);
     }
 
     pub(crate) fn is_closed(&self) -> bool {
-        self.closed.load(Ordering::Acquire)
+        self.source.load(Ordering::Acquire) == FrameSource::Closed as u8
     }
 }
 
@@ -746,6 +776,30 @@ mod tests {
     fn is_signalled(wake: &FrameWake) -> bool {
         // Consumes the signal, as the worker's wait would.
         unsafe { WaitForSingleObject(wake.event, 0) == WAIT_OBJECT_0 }
+    }
+
+    #[test]
+    fn hidden_requests_park_until_restore_and_never_reopen_closed_windows() -> anyhow::Result<()> {
+        let clocks = FrameClocks::new()?;
+        let wake = clocks.compositor().clone();
+        let window = FrameRequest::new(clocks);
+        let now = Instant::now();
+        window.request_at(now + Duration::from_secs(60));
+        window.set_visible(false);
+        wake.arm(None);
+        window.request();
+        assert_eq!(window.peek(now), FrameDemand::None);
+        assert_eq!(window.take(now), FrameDemand::None);
+        assert!(!is_signalled(&wake));
+        window.set_visible(true);
+        assert!(is_signalled(&wake));
+        assert_eq!(window.take(now), FrameDemand::Due);
+        window.set_visible(false);
+        window.close();
+        window.set_visible(true);
+        assert!(window.is_closed());
+        assert_eq!(window.take(now), FrameDemand::None);
+        Ok(())
     }
 
     #[test]

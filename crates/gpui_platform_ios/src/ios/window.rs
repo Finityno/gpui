@@ -52,7 +52,6 @@ use std::{
     ffi::c_void,
     ptr::NonNull,
     rc::{Rc, Weak},
-    sync::Arc,
 };
 
 const KEYBOARD_DISMISS_DISTANCE: Pixels = px(24.);
@@ -1008,7 +1007,7 @@ impl PlatformWindow for IosWindow {
         self.renderer.lock().draw(scene);
     }
 
-    fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
+    fn sprite_atlas(&self) -> Rc<dyn PlatformAtlas> {
         self.renderer.lock().sprite_atlas().clone()
     }
 

@@ -38,6 +38,7 @@ use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
 use parking_lot::Mutex;
 
 use std::{
+    rc::Rc,
     cell::Cell,
     mem,
     mem::MaybeUninit,
@@ -374,7 +375,7 @@ pub struct MetalRenderer {
     depth_write_state: MetalDepthStencilState,
     depth_test_state: MetalDepthStencilState,
     instance_buffer_pool: Arc<Mutex<InstanceBufferPool>>,
-    sprite_atlas: Arc<MetalAtlas>,
+    sprite_atlas: Rc<MetalAtlas>,
     core_video_texture_cache: CFRetained<CVMetalTextureCache>,
     depth_texture: Option<MetalTexture>,
     /// How many times `render_frame` found the intermediate textures sized
@@ -886,11 +887,7 @@ impl MetalRenderer {
 
         let command_queue = device.newCommandQueue().context("creating command queue")?;
         let supports_shared_storage = cfg!(target_os = "ios") || is_apple_gpu;
-        #[expect(
-            clippy::arc_with_non_send_sync,
-            reason = "PlatformWindow::sprite_atlas requires Arc, not Send or Sync"
-        )]
-        let sprite_atlas = Arc::new(MetalAtlas::new(device.clone(), supports_shared_storage));
+        let sprite_atlas = Rc::new(MetalAtlas::new(device.clone(), supports_shared_storage));
         let mut cache = ptr::null_mut();
         // SAFETY: The output pointer is writable and both optional attribute dictionaries are absent.
         let status = unsafe {
@@ -987,7 +984,7 @@ impl MetalRenderer {
             .unwrap_or(ptr::null_mut())
     }
 
-    pub fn sprite_atlas(&self) -> &Arc<MetalAtlas> {
+    pub fn sprite_atlas(&self) -> &Rc<MetalAtlas> {
         &self.sprite_atlas
     }
 
@@ -1765,6 +1762,20 @@ impl MetalRenderer {
                 }
                 acquired => return acquired,
             }
+        }
+    }
+
+    /// Overlap acquisition with the next display interval only while the
+    /// window has requested another frame. An idle window returns its slot.
+    pub fn prepare_next_frame(&mut self, requested: bool) {
+        if !requested {
+            if let Some(acquirer) = &self.drawable_acquirer {
+                acquirer.discard();
+            }
+        } else if !self.presents_with_transaction
+            && self.unfinished_submissions.load(Ordering::Relaxed) < MAX_UNFINISHED_SUBMISSIONS
+        {
+            self.request_drawable();
         }
     }
 
@@ -4452,7 +4463,7 @@ impl gpui::PlatformHeadlessRenderer for MetalHeadlessRenderer {
         Ok(())
     }
 
-    fn sprite_atlas(&self) -> Arc<dyn gpui::PlatformAtlas> {
+    fn sprite_atlas(&self) -> Rc<dyn gpui::PlatformAtlas> {
         self.renderer.sprite_atlas().clone()
     }
 
@@ -5525,6 +5536,27 @@ mod present_report_tests {
 
         assert_eq!(report.outcome, PresentOutcome::Presented, "the closed gate was never reached");
         gate(&renderer).open();
+    }
+
+    #[test]
+    fn prefetch_uses_one_slot_and_returns_it_on_idle() -> anyhow::Result<()> {
+        let mut renderer = MetalRenderer::new(
+            Arc::new(Mutex::new(InstanceBufferPool::default())), false, false,
+        )?;
+        renderer.update_drawable_size(gpui::size(DevicePixels(64), DevicePixels(64)));
+        renderer.prepare_next_frame(true);
+        assert_eq!(renderer.request_drawable(), Some(false));
+        assert!(renderer.wait_for_drawable(Some(true), Instant::now() + std::time::Duration::from_secs(2)));
+        renderer.prepare_next_frame(false);
+        let Some(acquirer) = renderer.drawable_acquirer.as_ref() else {
+            anyhow::bail!("missing layer acquirer");
+        };
+        assert!(acquirer.is_idle());
+        renderer.release_drawables();
+        renderer.prepare_next_frame(true);
+        assert_eq!(renderer.request_drawable(), None);
+        assert!(renderer.drawable_acquirer.as_ref().is_some_and(|acquirer| acquirer.is_idle()));
+        Ok(())
     }
 
     /// Hiding a window releases a drawable that came back for a deferred

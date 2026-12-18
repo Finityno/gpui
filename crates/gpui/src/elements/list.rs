@@ -2283,7 +2283,7 @@ impl StateInner {
             measured_items.clear();
         }
         self.measured_items_scratch = measured_items;
-        self.item_version.bump_if(items_changed);
+        self.item_version.bump_if(available_width.is_some() && items_changed);
 
         // If follow_tail mode is on but the user scrolled away
         // (is_following is false), check whether the current scroll
@@ -2645,11 +2645,14 @@ impl Element for List {
                         window.rem_size(),
                     );
 
-                    // Measuring items here changes what the state answers
-                    // before prepaint takes its snapshot to compare against.
-                    let observed_before = state.observed();
-                    // Rows laid out here are only measured; the prepaint lays
-                    // out and records the ones it shows.
+                    // Max-content measurement can wrap differently from the
+                    // viewport. Only prepaint may consume the pending scroll
+                    // or commit row measurements and tail following.
+                    let items = state.items.clone();
+                    let top = state.logical_scroll_top;
+                    let pending = state.pending_scroll.clone();
+                    let follow = state.follow_state;
+                    let measurements = state.height_hint_measurements;
                     let layout_response = state.layout_items(
                         None,
                         available_height,
@@ -2659,12 +2662,13 @@ impl Element for List {
                         window,
                         cx,
                     );
-                    state.version.bump_if(state.observed() != observed_before);
-                    state.note_at_end();
                     let max_element_width = layout_response.max_item_width;
-
-                    let summary = state.items.summary();
-                    let total_height = summary.height;
+                    let total_height = state.items.summary().height;
+                    state.items = items;
+                    state.pending_scroll = pending;
+                    state.logical_scroll_top = top;
+                    state.follow_state = follow;
+                    state.height_hint_measurements = measurements;
 
                     window.request_measured_layout(
                         style,
@@ -4735,6 +4739,40 @@ mod test {
         }
         // Each item is 60px wide, so 30px tall: 300px in total.
         assert_eq!(state.max_offset_for_scrollbar().y, px(200.));
+    }
+
+    #[gpui::test]
+    fn test_inferred_width_preserves_proportional_anchor(cx: &mut TestAppContext) {
+        struct WrappingList(ListState);
+        impl crate::Render for WrappingList {
+            fn render(&mut self, _: &mut Window, _: &mut crate::Context<Self>) -> impl IntoElement {
+                list(self.0.clone(), |_, _, _| {
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .child(div().size(px(100.)))
+                        .child(div().size(px(100.)))
+                        .into_any()
+                })
+                .with_sizing_behavior(ListSizingBehavior::Infer)
+                .size_full()
+            }
+        }
+
+        let cx = cx.add_empty_window();
+        let state = ListState::new(10, crate::ListAlignment::Top, px(100.));
+        let draw = |width, cx: &mut VisualTestContext| {
+            cx.draw(point(px(0.), px(0.)), size(px(width), px(200.)), |_, cx| {
+                cx.new(|_| WrappingList(state.clone())).into_any_element()
+            });
+        };
+        draw(200., cx);
+        assert_eq!(state.bounds_for_item(0).map(|bounds| bounds.size.height), Some(px(100.)));
+        state.scroll_to(list_offset(0, 50.));
+        state.remeasure();
+        draw(100., cx);
+        assert_eq!(state.bounds_for_item(0).map(|bounds| bounds.size.height), Some(px(200.)));
+        assert_eq!(state.logical_scroll_top(), list_offset(0, 100.));
     }
 
     #[gpui::test]

@@ -1,5 +1,5 @@
 use etagere::AtlasAllocator;
-use parking_lot::Mutex;
+use std::cell::RefCell;
 use windows::Win32::Graphics::{
     Direct3D11::{
         D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
@@ -35,7 +35,7 @@ fn is_dedicated_size(size: Size<DevicePixels>) -> bool {
 }
 
 pub struct DirectXAtlas {
-    state: Mutex<AtlasState<DirectXAtlasTextures>>,
+    state: RefCell<AtlasState<DirectXAtlasTextures>>,
     glyphs_invalidated: AtlasInvalidationFlag,
 }
 
@@ -74,7 +74,7 @@ impl DirectXAtlas {
         });
         let glyphs_invalidated = state.glyphs_invalidated_flag();
         DirectXAtlas {
-            state: Mutex::new(state),
+            state: RefCell::new(state),
             glyphs_invalidated,
         }
     }
@@ -84,7 +84,7 @@ impl DirectXAtlas {
     /// lets one page's idle tiles go. Marking comes first so a
     /// tile drawn this very frame can never be the one retired.
     pub(crate) fn on_frame_drawn(&self, scene: &Scene) {
-        let mut lock = self.state.lock();
+        let mut lock = self.state.borrow_mut();
         lock.note_frame_drawn(scene);
         lock.retire_unused(ATLAS_TILE_MAX_IDLE_FRAMES);
     }
@@ -97,8 +97,8 @@ impl DirectXAtlas {
         &self,
         id: AtlasTextureId,
     ) -> Option<[Option<ID3D11ShaderResourceView>; 1]> {
-        let lock = self.state.lock();
-        let texture = lock.backend.texture(id)?;
+        let state = self.state.borrow();
+        let texture = state.backend.texture(id)?;
         Some(texture.view.clone())
     }
 
@@ -107,7 +107,7 @@ impl DirectXAtlas {
         device: &ID3D11Device,
         device_context: &ID3D11DeviceContext,
     ) {
-        self.state.lock().clear(|textures| {
+        self.state.borrow_mut().clear(|textures| {
             textures.device = device.clone();
             textures.device_context = device_context.clone();
             textures.monochrome_textures = AtlasTextureList::default();
@@ -126,19 +126,19 @@ impl PlatformAtlas for DirectXAtlas {
             Option<(Size<DevicePixels>, std::borrow::Cow<'a, [u8]>)>,
         >,
     ) -> anyhow::Result<Option<AtlasTile>> {
-        self.state.lock().get_or_insert_with(key, build)
+        self.state.borrow_mut().get_or_insert_with(key, build)
     }
 
     fn remove(&self, key: &AtlasKey) {
-        self.state.lock().remove(key);
+        self.state.borrow_mut().remove(key);
     }
 
     fn remove_where(&self, predicate: &mut dyn FnMut(&AtlasKey) -> bool) {
-        self.state.lock().remove_where(predicate);
+        self.state.borrow_mut().remove_where(predicate);
     }
 
     fn texture_bytes(&self, texture_id: AtlasTextureId) -> usize {
-        self.state.lock().texture_bytes(texture_id)
+        self.state.borrow().texture_bytes(texture_id)
     }
 
     fn take_glyphs_invalidated(&self) -> bool {
@@ -150,19 +150,19 @@ impl PlatformAtlas for DirectXAtlas {
     }
 
     fn note_frame_drawn(&self, scene: &Scene) {
-        self.state.lock().note_frame_drawn(scene);
+        self.state.borrow_mut().note_frame_drawn(scene);
     }
 
     fn retire_unused(&self, max_idle_frames: u64) {
-        self.state.lock().retire_unused(max_idle_frames);
+        self.state.borrow_mut().retire_unused(max_idle_frames);
     }
 
     fn frame_index(&self) -> u64 {
-        self.state.lock().frame_index()
+        self.state.borrow().frame_index()
     }
 
     fn generation(&self) -> u64 {
-        self.state.lock().generation()
+        self.state.borrow().generation()
     }
 }
 
@@ -524,7 +524,7 @@ impl DirectXAtlas {
     /// gpui's `test-support` feature, which is not on for a plain `cargo test -p gpui_platform_windows`,
     /// so this is an inherent method instead.
     pub fn contains_key(&self, key: &AtlasKey) -> bool {
-        self.state.lock().contains(key)
+        self.state.borrow().contains(key)
     }
 
     /// Copies an atlas texture back to the CPU so tests can assert that what the GPU holds
@@ -535,7 +535,7 @@ impl DirectXAtlas {
             D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_USAGE_STAGING,
         };
 
-        let lock = self.state.lock();
+        let lock = self.state.borrow();
         let textures = &lock.backend;
         let texture = textures.texture(id)?;
 

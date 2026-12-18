@@ -2912,7 +2912,7 @@ impl PlatformWindow for MacWindow {
         report
     }
 
-    fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
+    fn sprite_atlas(&self) -> Rc<dyn PlatformAtlas> {
         self.0.lock().renderer.sprite_atlas().clone()
     }
 
@@ -4551,7 +4551,11 @@ fn display_link_frame(window_state: &Arc<Mutex<MacWindowState>>) {
         ..Default::default()
     });
     drop(frame_work);
-    window_state.lock().request_frame_callback = Some(callback);
+    {
+        let mut state = window_state.lock();
+        state.request_frame_callback = Some(callback);
+        state.renderer.prepare_next_frame(frames.has_pending_wake());
+    }
     frames.end_frame();
     native_views::check_pointer_after_frame(window_state);
 }

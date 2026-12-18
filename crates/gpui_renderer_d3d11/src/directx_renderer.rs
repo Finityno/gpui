@@ -6,7 +6,6 @@ use std::{
     ptr::NonNull,
     rc::{Rc, Weak},
     slice,
-    sync::Arc,
 };
 
 use anyhow::{Context, Result};
@@ -48,8 +47,7 @@ pub struct DirectXRenderer {
     rounded_clip_view: Option<ID3D11ShaderResourceView>,
     rounded_clip_capacity: usize,
     hwnd: HWND,
-    atlas: Arc<DirectXAtlas>,
-    devices: Option<DirectXRendererDevices>,
+    atlas: Rc<DirectXAtlas>,
     resources: Option<DirectXResources>,
     globals: DirectXGlobalElements,
     pipelines: DirectXRenderPipelines,
@@ -92,10 +90,11 @@ pub struct DirectXRenderer {
     /// The backdrop blur pipeline and scratch textures, created by the first
     /// frame that carries a blur.
     backdrop_blurs: BackdropBlurs,
+    // Drop last so the shared context flushes after our resources are released.
+    devices: Option<DirectXRendererDevices>,
 }
 
 /// Direct3D objects
-#[derive(Clone)]
 pub(crate) struct DirectXRendererDevices {
     pub(crate) adapter: IDXGIAdapter1,
     pub(crate) dxgi_factory: IDXGIFactory6,
@@ -160,6 +159,7 @@ struct FrameScratch {
 }
 
 struct DirectXGlobalElements {
+    rasterizer: ID3D11RasterizerState,
     global_params_buffer: Option<ID3D11Buffer>,
     batch_params_buffer: Option<ID3D11Buffer>,
     sampler: Option<ID3D11SamplerState>,
@@ -352,6 +352,16 @@ struct PortalAttachment {
     portal: Weak<DirectCompositionPortal>,
 }
 
+impl Drop for DirectXRendererDevices {
+    fn drop(&mut self) {
+        // SAFETY: the context is live and every renderer rebinds its pipeline before drawing.
+        unsafe {
+            self.device_context.ClearState();
+            self.device_context.Flush();
+        }
+    }
+}
+
 impl DirectXRendererDevices {
     pub(crate) fn new(
         directx_devices: &DirectXDevices,
@@ -396,7 +406,7 @@ impl DirectXRenderer {
 
         let devices = DirectXRendererDevices::new(directx_devices, disable_direct_composition)
             .context("Creating DirectX devices")?;
-        let atlas = Arc::new(DirectXAtlas::new(&devices.device, &devices.device_context));
+        let atlas = Rc::new(DirectXAtlas::new(&devices.device, &devices.device_context));
 
         let resources = DirectXResources::new(&devices, 1, 1, hwnd, disable_direct_composition, false)
             .context("Creating DirectX resources")?;
@@ -461,7 +471,7 @@ impl DirectXRenderer {
     fn new_windowless(directx_devices: &DirectXDevices, headless: bool) -> Result<Self> {
         let devices = DirectXRendererDevices::new(directx_devices, false)
             .context("Creating DirectX devices")?;
-        let atlas = Arc::new(DirectXAtlas::new(&devices.device, &devices.device_context));
+        let atlas = Rc::new(DirectXAtlas::new(&devices.device, &devices.device_context));
         let resources = DirectXResources::new(&devices, 1, 1, HWND::default(), false, headless)
             .context("Creating DirectX resources")?;
         let globals = DirectXGlobalElements::new(&devices.device)
@@ -585,7 +595,7 @@ impl DirectXRenderer {
             .context("Rendered pixels did not fit the image dimensions")
     }
 
-    pub fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
+    pub fn sprite_atlas(&self) -> Rc<dyn PlatformAtlas> {
         self.atlas.clone()
     }
 
@@ -635,6 +645,7 @@ impl DirectXRenderer {
                 Some(slice::from_ref(render_target_view)),
                 resources.depth_stencil_view.as_ref(),
             );
+            device_context.RSSetState(&self.globals.rasterizer);
             device_context.RSSetViewports(Some(slice::from_ref(&resources.viewport)));
             device_context
                 .VSSetConstantBuffers(0, Some(slice::from_ref(&self.globals.global_params_buffer)));
@@ -681,31 +692,27 @@ impl DirectXRenderer {
             .recovering_composition
             .get_or_insert(self.direct_composition.is_none());
 
-        unsafe {
-            #[cfg(debug_assertions)]
-            if let Some(devices) = &self.devices {
-                report_live_objects(&devices.device)
-                    .context("Failed to report live objects after device lost")
-                    .log_err();
-            }
+        #[cfg(debug_assertions)]
+        if let Some(devices) = &self.devices {
+            report_live_objects(&devices.device)
+                .context("Failed to report live objects after device lost")
+                .log_err();
+        }
 
-            self.resources.take();
-            self.backdrop_blurs = BackdropBlurs::default();
-            self.rounded_clip_buffer.take();
-            self.rounded_clip_view.take();
-            self.rounded_clip_capacity = 0;
-            if let Some(devices) = &self.devices {
-                devices.device_context.OMSetRenderTargets(None, None);
-                devices.device_context.ClearState();
-                devices.device_context.Flush();
-                #[cfg(debug_assertions)]
-                report_live_objects(&devices.device)
-                    .context("Failed to report live objects after device lost")
-                    .log_err();
-            }
-
-            self.direct_composition.take();
-            self.devices.take();
+        self.resources.take();
+        self.backdrop_blurs = BackdropBlurs::default();
+        self.rounded_clip_buffer.take();
+        self.rounded_clip_view.take();
+        self.rounded_clip_capacity = 0;
+        #[cfg(debug_assertions)]
+        let previous = self.devices.as_ref().map(|devices| devices.device.clone());
+        self.direct_composition.take();
+        self.devices.take();
+        #[cfg(debug_assertions)]
+        if let Some(device) = previous {
+            report_live_objects(&device)
+                .context("Failed to report live objects after device lost")
+                .log_err();
         }
 
         let devices = DirectXRendererDevices::new(directx_devices, disable_direct_composition)
@@ -1671,7 +1678,6 @@ impl DirectXResources {
 
         let (render_target, render_target_view, depth_stencil_texture, depth_stencil_view, viewport) =
             create_resources(devices, &swap_chain, width, height, headless)?;
-        set_rasterizer_state(&devices.device, &devices.device_context)?;
 
         Ok(Self {
             swap_chain,
@@ -2206,6 +2212,7 @@ impl DirectXGlobalElements {
         };
 
         Ok(Self {
+            rasterizer: create_rasterizer_state(device)?,
             global_params_buffer,
             batch_params_buffer,
             sampler,
@@ -2797,7 +2804,7 @@ fn private_commit_label() -> String {
 }
 
 #[inline]
-fn set_rasterizer_state(device: &ID3D11Device, device_context: &ID3D11DeviceContext) -> Result<()> {
+fn create_rasterizer_state(device: &ID3D11Device) -> Result<ID3D11RasterizerState> {
     let desc = D3D11_RASTERIZER_DESC {
         FillMode: D3D11_FILL_SOLID,
         CullMode: D3D11_CULL_NONE,
@@ -2810,13 +2817,10 @@ fn set_rasterizer_state(device: &ID3D11Device, device_context: &ID3D11DeviceCont
         MultisampleEnable: true.into(),
         AntialiasedLineEnable: false.into(),
     };
-    let rasterizer_state = unsafe {
-        let mut state = None;
-        device.CreateRasterizerState(&desc, Some(&mut state))?;
-        state.unwrap()
-    };
-    unsafe { device_context.RSSetState(&rasterizer_state) };
-    Ok(())
+    let mut state = None;
+    // SAFETY: the descriptor and output slot live through the call.
+    unsafe { device.CreateRasterizerState(&desc, Some(&mut state))? };
+    state.context("missing rasterizer state")
 }
 
 /// The ordinary "over" blend. The shaders emit straight (non-premultiplied)
@@ -3199,7 +3203,7 @@ impl gpui::PlatformHeadlessRenderer for DirectXHeadlessRenderer {
         self.renderer.draw(scene, [0.0, 0.0, 0.0, 1.0])
     }
 
-    fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
+    fn sprite_atlas(&self) -> Rc<dyn PlatformAtlas> {
         self.renderer.sprite_atlas()
     }
 }

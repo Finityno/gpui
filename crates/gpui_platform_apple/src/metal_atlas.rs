@@ -11,7 +11,7 @@ use objc2_metal::{
     MTLTexture, MTLTextureDescriptor, MTLTextureUsage,
 };
 use parking_lot::Mutex;
-use std::{borrow::Cow, ptr::NonNull, sync::Arc};
+use std::{borrow::Cow, cell::RefCell, ptr::NonNull, sync::Arc};
 
 const DEFAULT_ATLAS_SIZE: Size<DevicePixels> = Size {
     width: DevicePixels(1024),
@@ -32,19 +32,20 @@ fn is_dedicated_size(size: Size<DevicePixels>) -> bool {
     size.width.0 > DEDICATED_TEXTURE_THRESHOLD || size.height.0 > DEDICATED_TEXTURE_THRESHOLD
 }
 
+#[must_use]
 pub(crate) struct MetalAtlasFrameGuard {
-    atlas: Arc<MetalAtlas>,
+    in_flight_frames: Arc<Mutex<Vec<u64>>>,
     frame: u64,
 }
 
 impl Drop for MetalAtlasFrameGuard {
     fn drop(&mut self) {
-        self.atlas.finish_frame(self.frame);
+        self.in_flight_frames.lock().retain(|&id| id != self.frame);
     }
 }
 
 pub struct MetalAtlas {
-    state: Mutex<AtlasState<MetalAtlasTextures>>,
+    state: RefCell<AtlasState<MetalAtlasTextures>>,
     glyphs_invalidated: AtlasInvalidationFlag,
 }
 
@@ -61,13 +62,14 @@ impl MetalAtlas {
             next_texture_generation: 0,
             upload_generation: 0,
             next_frame_id: 0,
-            in_flight_frames: Vec::new(),
+            in_flight_frames: Arc::default(),
+            oldest_at_last_reclaim: None,
             pending_deallocations: Vec::new(),
             render_memory: RenderMemoryLedger::default(),
         });
         let glyphs_invalidated = state.glyphs_invalidated_flag();
         MetalAtlas {
-            state: Mutex::new(state),
+            state: RefCell::new(state),
             glyphs_invalidated,
         }
     }
@@ -75,25 +77,26 @@ impl MetalAtlas {
     // A rebuilt scene can name the same tile coordinates after an
     // eviction. Comparing instance records alone cannot detect new pixels.
     pub(crate) fn upload_generation(&self) -> u64 {
-        self.state.lock().backend.upload_generation
+        self.state.borrow().backend.upload_generation
     }
 
-    pub(crate) fn begin_frame(self: &Arc<Self>) -> MetalAtlasFrameGuard {
-        let frame = {
-            let mut lock = self.state.lock();
-            lock.backend.next_frame_id = lock.backend.next_frame_id.saturating_add(1);
-            let frame = lock.backend.next_frame_id;
-            lock.backend.in_flight_frames.push(frame);
-            frame
+    /// Metal drops the guard on completion or cancellation, possibly on another thread.
+    /// Only the renderer thread accesses the atlas and recycles the frame's tiles.
+    pub(crate) fn begin_frame(&self) -> MetalAtlasFrameGuard {
+        let backend = &mut self.state.borrow_mut().backend;
+        backend.next_frame_id = backend.next_frame_id.saturating_add(1);
+        let frame = backend.next_frame_id;
+        let oldest = {
+            let mut frames = backend.in_flight_frames.lock();
+            frames.push(frame);
+            frames[0]
         };
-        MetalAtlasFrameGuard {
-            atlas: Arc::clone(self),
+        let guard = MetalAtlasFrameGuard {
+            in_flight_frames: backend.in_flight_frames.clone(),
             frame,
-        }
-    }
-
-    pub(crate) fn finish_frame(&self, frame: u64) {
-        self.state.lock().backend.finish_frame(frame);
+        };
+        backend.reclaim_tiles(Some(oldest));
+        guard
     }
 
     /// Returns the GPU texture backing `id`, or `None` once every tile in it
@@ -104,14 +107,14 @@ impl MetalAtlas {
         &self,
         id: AtlasTextureId,
     ) -> Option<Retained<ProtocolObject<dyn MTLTexture>>> {
-        Some(self.state.lock().backend.texture(id)?.metal_texture.clone())
+        Some(self.state.borrow().backend.texture(id)?.metal_texture.clone())
     }
 
     /// The renderer's once-per-frame hook: marks every tile `scene` draws as used
     /// this frame, then lets one page's idle tiles go. Marking must
     /// come first so a tile drawn this very frame can never be the one retired.
     pub fn on_frame_drawn(&self, scene: &Scene) {
-        let mut lock = self.state.lock();
+        let mut lock = self.state.borrow_mut();
         lock.note_frame_drawn(scene);
         lock.retire_unused(ATLAS_TILE_MAX_IDLE_FRAMES);
     }
@@ -119,7 +122,7 @@ impl MetalAtlas {
     /// Device bytes the atlas's textures hold, as (monochrome, polychrome).
     /// Read by the renderer's GPU stats logging.
     pub(crate) fn allocated_bytes(&self) -> (u64, u64) {
-        self.state.lock().backend.allocated_bytes()
+        self.state.borrow().backend.allocated_bytes()
     }
 }
 
@@ -138,7 +141,8 @@ struct MetalAtlasTextures {
     next_texture_generation: u64,
     upload_generation: u64,
     next_frame_id: u64,
-    in_flight_frames: Vec<u64>,
+    in_flight_frames: Arc<Mutex<Vec<u64>>>,
+    oldest_at_last_reclaim: Option<u64>,
     pending_deallocations: Vec<PendingTileDeallocation>,
     /// What this atlas has reported into the process-wide render memory
     /// gauges; refreshed whenever a page is created or freed.
@@ -151,19 +155,19 @@ impl PlatformAtlas for MetalAtlas {
         key: AtlasKey,
         build: &mut dyn FnMut() -> Result<Option<(Size<DevicePixels>, Cow<'a, [u8]>)>>,
     ) -> Result<Option<AtlasTile>> {
-        self.state.lock().get_or_insert_with(key, build)
+        self.state.borrow_mut().get_or_insert_with(key, build)
     }
 
     fn remove(&self, key: &AtlasKey) {
-        self.state.lock().remove(key);
+        self.state.borrow_mut().remove(key);
     }
 
     fn remove_where(&self, predicate: &mut dyn FnMut(&AtlasKey) -> bool) {
-        self.state.lock().remove_where(predicate);
+        self.state.borrow_mut().remove_where(predicate);
     }
 
     fn texture_bytes(&self, texture_id: AtlasTextureId) -> usize {
-        self.state.lock().texture_bytes(texture_id)
+        self.state.borrow().texture_bytes(texture_id)
     }
 
     fn take_glyphs_invalidated(&self) -> bool {
@@ -175,20 +179,20 @@ impl PlatformAtlas for MetalAtlas {
     }
 
     fn note_frame_drawn(&self, scene: &Scene) {
-        self.state.lock().note_frame_drawn(scene);
+        self.state.borrow_mut().note_frame_drawn(scene);
     }
 
     fn retire_unused(&self, max_idle_frames: u64) {
-        self.state.lock().retire_unused(max_idle_frames);
+        self.state.borrow_mut().retire_unused(max_idle_frames);
     }
 
     fn frame_index(&self) -> u64 {
-        self.state.lock().frame_index()
+        self.state.borrow().frame_index()
     }
 
     #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
     fn contains(&self, key: &AtlasKey) -> bool {
-        self.state.lock().contains(key)
+        self.state.borrow().contains(key)
     }
 }
 
@@ -201,6 +205,10 @@ impl AtlasBackend for MetalAtlasTextures {
         bytes: &[u8],
     ) -> Result<AtlasTile> {
         let upload = AtlasUpload::new(kind, size, bytes)?;
+        if !self.pending_deallocations.is_empty() {
+            let oldest = self.in_flight_frames.lock().first().copied();
+            self.reclaim_tiles(oldest);
+        }
         let tile = self.allocate(size, kind, is_image)?;
         let texture = self
             .texture(tile.texture_id)
@@ -212,7 +220,7 @@ impl AtlasBackend for MetalAtlasTextures {
 
     fn remove(&mut self, tile: AtlasTile) {
         let id = tile.texture_id;
-        let required_frame = self.in_flight_frames.last().copied();
+        let required_frame = self.in_flight_frames.lock().last().copied();
 
         let Some(textures) = self.textures_mut(id.kind) else {
             return;
@@ -307,32 +315,18 @@ impl MetalAtlasTextures {
             .publish(RenderMemoryGauge::AtlasPolychrome, polychrome);
     }
 
-    fn finish_frame(&mut self, frame: u64) {
-        if let Some(position) = self
-            .in_flight_frames
-            .iter()
-            .position(|&active| active == frame)
-        {
-            self.in_flight_frames.remove(position);
+    fn reclaim_tiles(&mut self, oldest: Option<u64>) {
+        if self.oldest_at_last_reclaim == oldest {
+            return;
         }
-        let min_in_flight = self
-            .in_flight_frames
-            .iter()
-            .copied()
-            .min()
-            .unwrap_or(u64::MAX);
-        let mut ready = Vec::new();
-        let mut index = 0;
-        while index < self.pending_deallocations.len() {
-            if self.pending_deallocations[index].required_frame < min_in_flight {
-                ready.push(self.pending_deallocations.swap_remove(index));
-            } else {
-                index += 1;
-            }
-        }
-        for entry in ready {
-            let Some(textures) = self.textures_mut(entry.texture_id.kind) else {
-                continue;
+        self.oldest_at_last_reclaim = oldest;
+        for entry in self.pending_deallocations.extract_if(.., |entry| {
+            oldest.is_none_or(|frame| entry.required_frame < frame)
+        }) {
+            let textures = match entry.texture_id.kind {
+                AtlasTextureKind::Monochrome => &mut self.monochrome_textures,
+                AtlasTextureKind::Polychrome => &mut self.polychrome_textures,
+                AtlasTextureKind::Subpixel => continue,
             };
             if let Some(texture) = textures
                 .textures
@@ -691,7 +685,7 @@ mod tests {
     #[test]
     fn test_invalid_upload_does_not_allocate() {
         let Some(atlas) = create_atlas() else { return };
-        let mut state = atlas.state.lock();
+        let mut state = atlas.state.borrow_mut();
         for (kind, short_bytes, short_error) in [
             (
                 AtlasTextureKind::Monochrome,
@@ -738,7 +732,7 @@ mod tests {
     #[test]
     fn test_texture_upload_preserves_pixel_layout() -> Result<()> {
         let Some(atlas) = create_atlas() else { return Ok(()) };
-        let mut state = atlas.state.lock();
+        let mut state = atlas.state.borrow_mut();
         for (kind, bytes_per_pixel) in [
             (AtlasTextureKind::Monochrome, 1),
             (AtlasTextureKind::Polychrome, 4),
@@ -825,7 +819,7 @@ mod tests {
 
     #[test]
     fn test_in_flight_packed_tile_deallocation_waits_for_frame_completion() {
-        let Some(atlas) = create_shared_atlas() else { return };
+        let Some(atlas) = create_atlas() else { return };
 
         let small = size(DevicePixels(64), DevicePixels(64));
         let medium = size(DevicePixels(500), DevicePixels(500));
@@ -853,7 +847,7 @@ mod tests {
 
     #[test]
     fn test_cancelled_frame_does_not_retire_earlier_in_flight_frame() {
-        let Some(atlas) = create_shared_atlas() else { return };
+        let Some(atlas) = create_atlas() else { return };
 
         let small = size(DevicePixels(64), DevicePixels(64));
         let medium = size(DevicePixels(500), DevicePixels(500));
@@ -899,7 +893,7 @@ mod tests {
 
         let live_polychrome_textures = atlas
             .state
-            .lock()
+            .borrow()
             .backend
             .polychrome_textures
             .textures
@@ -914,7 +908,7 @@ mod tests {
         let Some(atlas) = create_atlas() else {
             return;
         };
-        let mut state = atlas.state.lock();
+        let mut state = atlas.state.borrow_mut();
         for (width, height) in [(16385, 1), (1, 16385)] {
             let bytes = vec![0u8; width * height];
             assert_eq!(
@@ -940,7 +934,7 @@ mod tests {
 
     impl MetalAtlas {
         fn published_bytes(&self) -> (u64, u64) {
-            let lock = self.state.lock();
+            let lock = self.state.borrow();
             (
                 lock.backend
                     .render_memory
@@ -952,11 +946,11 @@ mod tests {
         }
 
         fn contains_key(&self, key: &AtlasKey) -> bool {
-            self.state.lock().contains(key)
+            self.state.borrow().contains(key)
         }
 
         fn texture_is_live(&self, id: AtlasTextureId) -> bool {
-            self.state.lock().backend.texture(id).is_some()
+            self.state.borrow().backend.texture(id).is_some()
         }
     }
 
@@ -1124,15 +1118,6 @@ mod tests {
         let supports_shared_storage =
             cfg!(target_os = "ios") || device.supportsFamily(MTLGPUFamily::Apple1);
         Some(MetalAtlas::new(device, supports_shared_storage))
-    }
-
-    /// An atlas behind an `Arc`, as [`MetalAtlas::begin_frame`] requires.
-    #[expect(
-        clippy::arc_with_non_send_sync,
-        reason = "MetalAtlas::begin_frame requires Arc, not Send or Sync"
-    )]
-    fn create_shared_atlas() -> Option<Arc<MetalAtlas>> {
-        create_atlas().map(Arc::new)
     }
 
     fn make_image_key(image_id: usize, frame_index: usize) -> AtlasKey {

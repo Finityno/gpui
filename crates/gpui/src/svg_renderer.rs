@@ -93,6 +93,14 @@ pub struct SvgRenderer {
 /// scales should retain this value to avoid re-paying the parse cost.
 pub struct ParsedSvg(usvg::Tree);
 
+impl ParsedSvg {
+    /// The document dimensions in SVG user units, before scaling.
+    pub fn intrinsic_size(&self) -> Size<f32> {
+        let dimensions = self.0.size();
+        Size::new(dimensions.width(), dimensions.height())
+    }
+}
+
 /// The font of an SVG `<text>` element, as the values of its presentation attributes.
 #[derive(Clone, Copy, Debug)]
 pub struct SvgTextFont<'a> {
@@ -335,8 +343,12 @@ fn rasterize_tree(tree: &usvg::Tree, size: SvgSize) -> Result<Pixmap, usvg::Erro
         log::warn!("Attempted to render pixmap where height ({height}) > MAX_SIZE ({MAX_SIZE})");
     }
     let scale = (MAX_SIZE / width).min(MAX_SIZE / height).min(1.0);
-    width *= scale;
-    height *= scale;
+    if scale < 1.0 && width > 0.0 && height > 0.0 {
+        // Use the same integer dimensions for the transform and the pixmap,
+        // including for thin strokes reduced to a single row or column.
+        width = (width * scale).floor().max(1.0);
+        height = (height * scale).floor().max(1.0);
+    }
 
     // Render the SVG to a pixmap with the specified width and height.
     let mut pixmap = resvg::tiny_skia::Pixmap::new(width as u32, height as u32)
@@ -548,10 +560,54 @@ mod tests {
         let svg = renderer.parse_svg(
             br#"<svg xmlns="http://www.w3.org/2000/svg" width="24pt" height="12pt"></svg>"#,
         )?;
+        assert_eq!(svg.intrinsic_size(), Size::new(32., 16.));
         let requested_size = Size::new(DevicePixels(24), DevicePixels(12));
         let image = renderer.render_parsed(&svg, SvgSize::ExactSize(requested_size))?;
 
         assert_eq!(image.size(0), requested_size);
+        Ok(())
+    }
+
+    #[test]
+    fn capping_large_svg_rasters_preserves_the_thin_side() -> Result<()> {
+        let renderer = SvgRenderer::new(Arc::new(()));
+        let svg = renderer
+            .parse_svg(br#"<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>"#)?;
+        let invalid = Size::new(DevicePixels(0), DevicePixels(10_000));
+        assert!(matches!(
+            renderer.render_parsed(&svg, SvgSize::ExactSize(invalid)),
+            Err(usvg::Error::InvalidSize)
+        ));
+        for ((width, height), (expected_width, expected_height)) in
+            [((1, 10_000), (1, 8192)), ((10_000, 1), (8192, 1))]
+        {
+            let size = Size::new(DevicePixels(width), DevicePixels(height));
+            let image = renderer.render_parsed(&svg, SvgSize::ExactSize(size))?;
+            assert_eq!(
+                image.size(0),
+                Size::new(DevicePixels(expected_width), DevicePixels(expected_height))
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn capped_svg_raster_keeps_the_far_edge() -> Result<()> {
+        let renderer = SvgRenderer::new(Arc::new(()));
+        let svg = renderer.parse_svg(
+            br#"<svg xmlns="http://www.w3.org/2000/svg" width="2" height="10000">
+                <rect x="1.3" width="0.7" height="10000"/>
+            </svg>"#,
+        )?;
+        let size = Size::new(DevicePixels(2), DevicePixels(10_000));
+        let image = renderer.render_parsed(&svg, SvgSize::ExactSize(size))?;
+
+        assert_eq!(
+            image.size(0),
+            Size::new(DevicePixels(1), DevicePixels(8192))
+        );
+        let alpha = image.as_bytes(0).and_then(|bytes| bytes.get(3)).copied().unwrap_or_default();
+        assert!(alpha > 0, "the only column should include the right edge");
         Ok(())
     }
 

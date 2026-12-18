@@ -1231,6 +1231,7 @@ pub(crate) struct DeferredDraw {
 }
 
 pub(crate) struct Frame {
+    pub(crate) generation: u64,
     pub(crate) focus: Option<FocusId>,
     pub(crate) window_active: bool,
     pub(crate) element_states: FxHashMap<(GlobalElementId, TypeId), ElementStateBox>,
@@ -1334,6 +1335,7 @@ impl Frame {
 
     pub(crate) fn new(dispatch_tree: DispatchTree) -> Self {
         Frame {
+            generation: 0,
             focus: None,
             window_active: false,
             element_states: FxHashMap::default(),
@@ -1549,7 +1551,8 @@ struct ResidentImageTile {
     texture_id: AtlasTextureId,
     bytes: usize,
     last_used_frame: u64,
-    evict_when_inactive: bool,
+    drop_requested: bool,
+    animation_over_budget: bool,
 }
 
 #[derive(Default)]
@@ -1592,17 +1595,19 @@ impl WindowImageAtlasCache {
             .entry(data.id)
             .or_insert_with(|| Arc::downgrade(data));
         let frame_count = data.frame_count();
-        let evict_when_inactive =
-            frame_count > 1 && bytes.saturating_mul(frame_count) > self.max_inactive_bytes;
-        self.resident_tiles.insert(
-            params,
-            ResidentImageTile {
-                texture_id,
-                bytes,
-                last_used_frame: self.frame_counter,
-                evict_when_inactive,
-            },
-        );
+        let entry = self.resident_tiles.entry(params);
+        let drop_requested = match &entry {
+            std::collections::hash_map::Entry::Occupied(tile) => tile.get().drop_requested,
+            std::collections::hash_map::Entry::Vacant(_) => false,
+        };
+        entry.insert_entry(ResidentImageTile {
+            texture_id,
+            bytes,
+            last_used_frame: self.frame_counter,
+            drop_requested,
+            animation_over_budget: frame_count > 1
+                && bytes.saturating_mul(frame_count) > self.max_inactive_bytes,
+        });
     }
 
     fn request_drop(
@@ -1619,7 +1624,7 @@ impl WindowImageAtlasCache {
             };
             if rendered_painted.contains(&params) || next_painted.contains(&params) {
                 if let Some(tile) = self.resident_tiles.get_mut(&params) {
-                    tile.evict_when_inactive = true;
+                    tile.drop_requested = true;
                 }
             } else {
                 self.resident_tiles.remove(&params);
@@ -1655,7 +1660,7 @@ impl WindowImageAtlasCache {
             let image_dropped = live_images
                 .get(&params.image_id)
                 .is_some_and(|weak| weak.strong_count() == 0);
-            if tile.evict_when_inactive || image_dropped {
+            if tile.drop_requested || tile.animation_over_budget || image_dropped {
                 sprite_atlas.remove(&AtlasKey::from(*params));
                 return false;
             }
@@ -1804,7 +1809,7 @@ impl WindowGlyphCache {
         &mut self,
         params: RenderGlyphParams,
         text_system: &WindowTextSystem,
-        sprite_atlas: &Arc<dyn PlatformAtlas>,
+        sprite_atlas: &dyn PlatformAtlas,
     ) -> Result<(Bounds<DevicePixels>, Option<AtlasTile>)> {
         if let Some(&entry) = self.entries.get(&params) {
             return Ok((entry.raster_bounds, entry.tile));
@@ -1849,7 +1854,7 @@ pub struct Window {
     pub(crate) display_observers: SingleSubscriberSet<AnyObserver>,
     is_resizable: bool,
     is_minimizable: bool,
-    pub(crate) sprite_atlas: Arc<dyn PlatformAtlas>,
+    pub(crate) sprite_atlas: Rc<dyn PlatformAtlas>,
     /// The sprite atlas's frame counter when this window last presented. The
     /// retained scene's tiles were all marked used at that frame, so while it is
     /// recent they cannot have been retired; see `rendered_scene_may_reference_retired_tiles`.
@@ -5178,6 +5183,7 @@ impl Window {
             self.refresh();
             self.line_glyph_cache.forget_previous();
         }
+        self.next_frame.generation = self.rendered_frame.generation.wrapping_add(1);
         self.line_glyph_cache.start_draw(self.sprite_atlas.generation());
         self.invalidator.set_dirty(false, #[cfg(feature = "profiler")] || self.window_profiler.now());
         self.requested_autoscroll = None;
@@ -5551,7 +5557,7 @@ impl Window {
     /// Has the window draw with `atlas` from now on, as if it last presented
     /// at the atlas's current frame.
     #[cfg(test)]
-    pub(crate) fn replace_sprite_atlas(&mut self, atlas: Arc<dyn PlatformAtlas>) {
+    pub(crate) fn replace_sprite_atlas(&mut self, atlas: Rc<dyn PlatformAtlas>) {
         self.atlas_frame_at_last_present = atlas.frame_index();
         self.glyph_raster_cache.start_draw(None);
         self.glyph_cache.clear();
@@ -7328,7 +7334,7 @@ impl Window {
 
         let (raster_bounds, tile) =
             self.glyph_cache
-                .resolve_glyph(params, &self.text_system, &self.sprite_atlas)?;
+                .resolve_glyph(params, &self.text_system, self.sprite_atlas.as_ref())?;
         if let Some(tile) = tile {
             let bounds = Bounds {
                 origin: integer_origin + raster_bounds.origin.map(Into::into),
@@ -7482,6 +7488,15 @@ impl Window {
             return Ok(());
         }
 
+        let visible_bounds_snapped = self.snap_bounds(visible_bounds);
+        let content_mask = self.snapped_content_mask();
+        if visible_bounds_snapped
+            .intersect(&content_mask.bounds)
+            .is_empty()
+        {
+            return Ok(());
+        }
+
         let params = RenderImageParams {
             image_id: data.id,
             frame_index,
@@ -7491,18 +7506,13 @@ impl Window {
             .saturating_mul(frame_size.height.0.max(0) as usize)
             .saturating_mul(4);
 
-        let tile = self
-            .sprite_atlas
-            .get_or_insert_with(AtlasKey::from(params), &mut || {
-                Ok(Some((
-                    frame_size,
-                    Cow::Borrowed(
-                        data.as_bytes(frame_index)
-                            .expect("It's the caller's job to pass a valid frame index"),
-                    ),
-                )))
-            })?
-            .expect("Callback above only returns Some");
+        let tile = self.sprite_atlas.get_or_insert_with(AtlasKey::from(params), &mut || {
+            let bytes = data.as_bytes(frame_index).context("invalid image frame index")?;
+            Ok(Some((frame_size, Cow::Borrowed(bytes))))
+        })?;
+        let Some(tile) = tile else {
+            return Ok(());
+        };
 
         let frame_bytes = if frame_size.width.0 > 512 || frame_size.height.0 > 512 {
             self.sprite_atlas
@@ -7515,8 +7525,6 @@ impl Window {
         self.next_frame.painted_images.push(params);
         self.image_atlas_cache
             .record_painted(&data, frame_index, tile.texture_id, frame_bytes);
-
-        let visible_bounds_snapped = self.snap_bounds(visible_bounds);
 
         let sub_tile = if visible_bounds == image_bounds {
             tile
@@ -7558,7 +7566,6 @@ impl Window {
             }
         };
 
-        let content_mask = self.snapped_content_mask();
         let corner_radii = corner_radii
             .scale(self.scale_factor())
             .clamp_radii_for_quad_size(visible_bounds_snapped.size);
@@ -11876,15 +11883,13 @@ mod tests {
         };
         use std::{
             borrow::Cow,
-            sync::{
-                Arc,
-                atomic::{AtomicUsize, Ordering},
-            },
+            cell::Cell,
+            sync::{Arc, atomic::Ordering},
         };
 
         struct CountingAtlas {
             inner: HeadlessAtlas,
-            lookup_calls: AtomicUsize,
+            lookup_calls: Cell<usize>,
         }
 
         impl CountingAtlas {
@@ -11899,7 +11904,7 @@ mod tests {
                 key: AtlasKey,
                 build: &mut dyn FnMut() -> Result<Option<(Size<DevicePixels>, Cow<'a, [u8]>)>>,
             ) -> Result<Option<AtlasTile>> {
-                self.lookup_calls.fetch_add(1, Ordering::SeqCst);
+                self.lookup_calls.set(self.lookup_calls.get() + 1);
                 self.inner.get_or_insert_with(key, build)
             }
 
@@ -11922,11 +11927,10 @@ mod tests {
 
         let platform = Arc::new(CountingTextSystem::new(1));
         let text_system = WindowTextSystem::new(Arc::new(TextSystem::new(platform.clone())));
-        let counting_atlas = Arc::new(CountingAtlas {
+        let atlas = CountingAtlas {
             inner: HeadlessAtlas::default(),
-            lookup_calls: AtomicUsize::new(0),
-        });
-        let atlas: Arc<dyn PlatformAtlas> = counting_atlas.clone();
+            lookup_calls: Cell::new(0),
+        };
         let mut cache = super::WindowGlyphCache::new();
 
         let visible_glyph = RenderGlyphParams {
@@ -11958,7 +11962,7 @@ mod tests {
         }
         assert_eq!(platform.raster_bounds_calls.load(Ordering::SeqCst), 1);
         assert_eq!(platform.rasterize_calls.load(Ordering::SeqCst), 1);
-        assert_eq!(counting_atlas.lookup_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(atlas.lookup_calls.get(), 1);
         assert!(!atlas.take_glyphs_invalidated());
 
         for _ in 0..3 {
@@ -11969,9 +11973,9 @@ mod tests {
             assert!(empty_tile.is_none());
         }
         assert_eq!(platform.raster_bounds_calls.load(Ordering::SeqCst), 2);
-        assert_eq!(counting_atlas.lookup_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(atlas.lookup_calls.get(), 1);
 
-        counting_atlas.clear();
+        atlas.clear();
         assert!(atlas.take_glyphs_invalidated());
         assert!(!atlas.take_glyphs_invalidated());
         cache.clear();
@@ -11982,7 +11986,7 @@ mod tests {
         assert!(rechecked_tile.is_some());
         assert_eq!(platform.raster_bounds_calls.load(Ordering::SeqCst), 2);
         assert_eq!(platform.rasterize_calls.load(Ordering::SeqCst), 2);
-        assert_eq!(counting_atlas.lookup_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(atlas.lookup_calls.get(), 2);
 
         for glyph_index in 1..=(super::MAX_GLYPH_CACHE_ENTRIES as u32 + 16) {
             let params = RenderGlyphParams {
@@ -13218,7 +13222,7 @@ mod tests {
         window
             .update(cx, |_, window, _| {
                 window.sprite_atlas =
-                    std::sync::Arc::new(AgedAtlas(crate::HeadlessAtlas::default()));
+                    Rc::new(AgedAtlas(crate::HeadlessAtlas::default()));
                 assert!(window.rendered_scene_may_reference_retired_tiles());
             })
             .unwrap();
@@ -15235,6 +15239,48 @@ mod tests {
     }
 
     #[gpui::test]
+    fn test_fully_clipped_images_skip_atlas_and_paint_recording(cx: &mut TestAppContext) {
+        let (_, cx) = cx.add_window_view(|_, _| {
+            PaintTestView(Rc::new(|window| {
+                let mask = ContentMask {
+                    bounds: Bounds::new(point(px(0.), px(0.)), size(px(16.), px(16.))),
+                };
+                window.with_content_mask(Some(mask), |window| {
+                    for (left, visible) in [(12., true), (16., false), (20., false)] {
+                        let image = make_test_render_image(1, 8, 8);
+                        let image_id = image.id;
+                        let bounds = Bounds::new(point(px(left), px(0.)), size(px(8.), px(8.)));
+                        let painted_images = window.next_frame.painted_images.len();
+                        let sprites = window.next_frame.scene.polychrome_sprites.len();
+
+                        assert!(window
+                            .paint_image(bounds, bounds, Corners::default(), image, 0, false)
+                            .is_ok());
+
+                        assert_eq!(
+                            window.has_image_frame_atlas_entry(image_id, 0),
+                            visible,
+                            "atlas entry at x={left}"
+                        );
+                        assert_eq!(
+                            window.next_frame.painted_images.len() - painted_images,
+                            usize::from(visible),
+                            "paint record at x={left}"
+                        );
+                        assert_eq!(
+                            window.next_frame.scene.polychrome_sprites.len() - sprites,
+                            usize::from(visible),
+                            "sprite at x={left}"
+                        );
+                    }
+                });
+            }))
+        });
+
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+    }
+
+    #[gpui::test]
     fn test_dropping_last_render_image_arc_reaps_atlas_entry(cx: &mut TestAppContext) {
         let image = make_test_render_image(1, 8, 8);
         let image_id = image.id;
@@ -15259,6 +15305,35 @@ mod tests {
         drop(image);
         cx.update(|_, _| {});
         assert!(!cx.update(|window, _| window.has_image_frame_atlas_entry(image_id, 0)));
+    }
+
+    #[gpui::test]
+    fn test_drop_image_survives_repaint_until_inactive(cx: &mut TestAppContext) {
+        let image = make_test_render_image(1, 8, 8);
+        let (view, cx) = cx.add_window_view(|_, _| AtlasTestView {
+            image: Some(image.clone()),
+            frame_index: Default::default(),
+            cached_child: None,
+        });
+
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            assert!(window.drop_image(image.clone()).is_ok());
+            assert!(window.has_image_atlas_entry(&image));
+
+            window.refresh();
+            window.draw(cx).clear(cx);
+            assert!(window.has_image_atlas_entry(&image));
+        });
+
+        view.update(cx, |view, cx| {
+            view.image = None;
+            cx.notify();
+        });
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            assert!(!window.has_image_atlas_entry(&image));
+        });
     }
 
     #[gpui::test]
@@ -15365,6 +15440,170 @@ mod tests {
         assert!(!cx.update(|window, _| window.has_atlas_key(&stale_glyph)));
         assert!(!cx.update(|window, _| window.has_atlas_key(&stale_svg)));
         assert!(cx.update(|window, _| window.has_image_frame_atlas_entry(image_id, 0)));
+    }
+
+    struct CachedControl;
+
+    impl Render for CachedControl {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .bg(crate::black())
+                .window_control_area(crate::WindowControlArea::Close)
+        }
+    }
+
+    struct ControlRoot {
+        hidden: bool,
+        child: Entity<CachedControl>,
+    }
+
+    impl Render for ControlRoot {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().when(self.hidden, |div| div.invisible()).child(
+                self.child
+                    .clone()
+                    .cached(crate::StyleRefinement::default().size(px(100.))),
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn cached_view_replay_after_hidden_ancestor(cx: &mut TestAppContext) {
+        let window = cx.add_window(|_, cx| ControlRoot {
+            hidden: false,
+            child: cx.new(|_| CachedControl),
+        });
+        for hidden in [false, true, false] {
+            assert!(window.update(cx, |root, _, cx| {
+                    root.hidden = hidden;
+                    cx.notify();
+                }).is_ok());
+            assert!(cx.update_window(window.into(), |_, window, cx| {
+                window.draw(cx).clear(cx);
+                assert_eq!(
+                    window.rendered_frame.scene.quads.len(),
+                    usize::from(!hidden)
+                );
+            }).is_ok());
+        }
+    }
+
+    #[gpui::test]
+    fn cached_view_replay_after_ancestor_stops_caching(cx: &mut TestAppContext) {
+        struct Root {
+            background: bool,
+            cached: bool,
+            parent: Entity<ControlRoot>,
+        }
+
+        impl Render for Root {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let root = div()
+                    .size_full()
+                    .when(self.background, |div| div.bg(crate::black()));
+                if self.cached {
+                    root.child(
+                        self.parent
+                            .clone()
+                            .cached(crate::StyleRefinement::default().size_full()),
+                    )
+                } else {
+                    root.child(self.parent.clone())
+                }
+            }
+        }
+
+        let window = cx.add_window(|_, cx| Root {
+            background: true,
+            cached: true,
+            parent: cx.new(|cx| ControlRoot {
+                hidden: false,
+                child: cx.new(|_| CachedControl),
+            }),
+        });
+        for (background, cached) in [(true, true), (false, true), (false, false)] {
+            assert!(window.update(cx, |root, _, cx| {
+                    root.background = background;
+                    root.cached = cached;
+                    cx.notify();
+                }).is_ok());
+            assert!(cx.update_window(window.into(), |_, window, cx| {
+                window.draw(cx).clear(cx);
+                assert_eq!(
+                    window.rendered_frame.scene.quads.len(),
+                    1 + usize::from(background)
+                );
+            }).is_ok());
+        }
+    }
+
+    #[gpui::test]
+    fn cached_view_replay_after_prepaint_retry(cx: &mut TestAppContext) {
+        struct RetryRoot(Entity<CachedControl>);
+
+        impl Render for RetryRoot {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let child = self.0.clone();
+                canvas(
+                    move |bounds, window, cx| {
+                        let mut prepaint = |window: &mut Window| {
+                            let mut element = child
+                                .clone()
+                                .cached(crate::StyleRefinement::default().size(px(100.)))
+                                .into_any_element();
+                            element.prepaint_as_root(bounds.origin, bounds.size.into(), window, cx);
+                            element
+                        };
+                        let result = window.transact(|window| {
+                            prepaint(window);
+                            Err::<(), _>(())
+                        });
+                        assert!(result.is_err());
+                        prepaint(window)
+                    },
+                    |_, mut element, window, cx| element.paint(window, cx),
+                )
+                .size_full()
+            }
+        }
+
+        let window = cx.add_window(|_, cx| RetryRoot(cx.new(|_| CachedControl)));
+        assert!(cx.update_window(window.into(), |_, window, cx| {
+            for _ in 0..2 {
+                window.draw(cx).clear(cx);
+                assert_eq!(window.rendered_frame.scene.quads.len(), 1);
+                assert_eq!(window.rendered_frame.window_control_hitboxes.len(), 1);
+            }
+        }).is_ok());
+    }
+
+
+    #[gpui::test]
+    fn test_paint_image_skips_missing_atlas_tile(cx: &mut TestAppContext) {
+        let image = make_test_render_image(1, 8, 8);
+        let params = crate::RenderImageParams {
+            image_id: image.id,
+            frame_index: 0,
+        };
+        let atlas = Rc::new(FixedTextureBytesAtlas::new(0));
+        let window = cx.add_empty_window();
+        window.update(|window, cx| {
+            window.sprite_atlas = atlas.clone();
+            window.replace_root(cx, |_, _| AtlasTestView {
+                image: Some(image),
+                frame_index: Rc::new(Cell::new(0)),
+                cached_child: None,
+            });
+
+            window.draw(cx).clear(cx);
+            assert!(window.rendered_frame.scene.polychrome_sprites.is_empty());
+            assert!(window.rendered_frame.painted_images.is_empty());
+
+            assert!(atlas.insert_image_on_texture(params, 0).is_some());
+            window.draw(cx).clear(cx);
+            assert_eq!(window.rendered_frame.scene.polychrome_sprites.len(), 1);
+        });
     }
 
     #[test]
