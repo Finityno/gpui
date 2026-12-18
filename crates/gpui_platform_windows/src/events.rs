@@ -1574,6 +1574,7 @@ impl WindowsWindowInner {
                 if this.state.last_visibility.get() == Some(visibility) {
                     return;
                 }
+                this.state.frame_request.set_visible(visibility.is_visible());
                 this.state.last_visibility.set(Some(visibility));
                 if let Some(mut callback) = this.state.callbacks.visibility_change.take() {
                     callback(visibility);

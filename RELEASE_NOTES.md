@@ -39,6 +39,7 @@ renames **Unreleased** to the version and date, and starts a new empty
 
 ### Breaking changes
 
+- gpui: Platform windows and headless renderers now return `Rc<dyn PlatformAtlas>` from `sprite_atlas`. Keep atlas access on the renderer thread.
 - gpui: The fork extends scene records and platform traits. Build core, platform and renderer crates from the same revision.
 
 - gpui: Remove `BackgroundExecutor::scoped`, `BackgroundExecutor::scoped_priority` and `Scope`. Forgetting the scope future could let tasks outlive borrowed data. Move owned inputs into `spawn` or `spawn_with_priority` and await the task handles with `futures::future::join_all`. Dropping those handles requests cancellation but does not wait for the tasks to stop. ([#482](https://github.com/zed-industries/gpui/pull/482))
@@ -56,6 +57,7 @@ renames **Unreleased** to the version and date, and starts a new empty
 
 ### Added
 
+- gpui: `ParsedSvg::intrinsic_size` reports the document size before rasterization.
 - gpui: The optional `PlatformAtlas::glyph_generation` lets windows reuse glyph tiles across draws until an eviction.
 
 - gpui: Add retained views and list rows, scene transitions, rounded clips, backdrop blur and presentation tracing.
@@ -77,6 +79,7 @@ renames **Unreleased** to the version and date, and starts a new empty
 
 ### Changed
 
+- gpui_platform_macos: Prefetch a Metal drawable when the display link has another frame pending and return it when demand stops.
 - gpui_platform_apple: Generate four vertices per rectangular instance and remove the shared corner buffer.
 - gpui_platform_apple: Upload fewer glyphs on repeated partial presents.
 - gpui: Reuse stable animation damage and avoid redundant presents during a shimmer pause.
@@ -105,6 +108,10 @@ renames **Unreleased** to the version and date, and starts a new empty
 
 ### Fixed
 
+- gpui: Replay cached views only after a completed paint. Preserve list scroll targets across intrinsic measurement.
+- gpui: Skip clipped and unavailable image tiles. Keep repainted tiles alive until inactive and preserve the far edge of thin, capped SVGs.
+- gpui_platform_linux, gpui_platform_windows: Suspend frame requests for minimized windows and resume drawing when restored.
+- gpui_renderer_d3d11: Flush references to a closed window's resources even when no other window draws.
 - gpui: A uniform list's underlying `ScrollHandle` now reports the row count, row bounds and visible indices, and can scroll to rows outside the viewport without laying them all out. ([#478](https://github.com/zed-industries/gpui/pull/478))
 - gpui: `UniformListScrollHandle::scroll_to_bottom` now scrolls vertically flipped lists to the bottom without overflowing the item index. ([#478](https://github.com/zed-industries/gpui/pull/478))
 - gpui: Uniform lists now reserve the requested number of rows below the target when scrolling with `ScrollStrategy::Bottom` and an offset, including when the target is already visible in that margin. ([#478](https://github.com/zed-industries/gpui/pull/478))

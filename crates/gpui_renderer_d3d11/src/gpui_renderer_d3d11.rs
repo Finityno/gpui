@@ -5,7 +5,7 @@ mod directx_devices;
 mod directx_renderer;
 #[cfg(any(test, feature = "headless-renderer"))]
 mod headless;
-#[cfg(feature = "headless-renderer")]
+#[cfg(any(test, feature = "headless-renderer"))]
 pub use headless::D3D11HeadlessRenderer;
 
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -20,7 +20,7 @@ pub use directx_devices::{
     DEVICE_REBUILD_FAILED, DirectXDevices, FAST_RECOVERY_ATTEMPTS, FailedRecovery,
     RecoveryAttempts, SLOW_RECOVERY_INTERVAL, try_to_recover_from_device_lost,
 };
-#[cfg(any(feature = "bench-support", feature = "test-support"))]
+#[cfg(any(test, feature = "bench-support", feature = "test-support"))]
 pub use directx_renderer::DirectXHeadlessRenderer;
 pub use directx_renderer::{DISABLE_DIRECT_COMPOSITION, DirectXRenderer};
 

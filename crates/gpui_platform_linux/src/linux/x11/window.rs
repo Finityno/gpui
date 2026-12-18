@@ -28,9 +28,7 @@ use x11rb::{
     xcb_ffi::XCBConnection,
 };
 
-use std::{
-    cell::RefCell, ffi::c_void, fmt::Display, num::NonZeroU32, ptr::NonNull, rc::Rc, sync::Arc,
-};
+use std::{cell::RefCell, ffi::c_void, fmt::Display, num::NonZeroU32, ptr::NonNull, rc::Rc};
 
 use super::{X11Display, XINPUT_ALL_DEVICE_GROUPS, XINPUT_ALL_DEVICES};
 
@@ -1284,6 +1282,13 @@ impl X11WindowStatePtr {
     }
 
     pub(crate) fn refresh(&self, mut request_frame_options: RequestFrameOptions) {
+        // An Expose can precede the WM clearing its hidden state.
+        if !self.state.borrow().visibility.is_visible() {
+            if let Some(demand) = self.state.borrow().frame_demand.as_ref() {
+                demand.request();
+            }
+            return;
+        }
         let callback = self.callbacks.borrow_mut().request_frame.take();
         if let Some(mut fun) = callback {
             // Expose events can present a frame before the refresh timer runs,
@@ -1475,6 +1480,10 @@ impl X11WindowStatePtr {
             fun(focus);
             self.callbacks.borrow_mut().hovered_status_change = Some(fun);
         }
+    }
+
+    pub(super) fn is_hidden_by_wm(&self) -> bool {
+        self.state.borrow().hidden
     }
 
     pub(crate) fn set_visibility(&self, visibility: WindowVisibility) {
@@ -1941,7 +1950,7 @@ impl PlatformWindow for X11Window {
         }
     }
 
-    fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
+    fn sprite_atlas(&self) -> Rc<dyn PlatformAtlas> {
         self.0
             .state
             .borrow()

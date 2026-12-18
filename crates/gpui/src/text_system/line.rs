@@ -2698,7 +2698,7 @@ mod pre_cull_regression_tests {
             color: Rc::new(Cell::new(black())),
             line: Rc::default(),
         });
-        let atlas = Arc::new(RetiringAtlas::default());
+        let atlas = std::rc::Rc::new(RetiringAtlas::default());
         cx.update_window(window.into(), |_, window, _| {
             window.replace_sprite_atlas(atlas.clone())
         })

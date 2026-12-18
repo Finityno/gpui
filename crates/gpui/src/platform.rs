@@ -52,16 +52,14 @@ use std::io::Cursor;
 use std::ops;
 use std::time::Duration;
 use std::{
-    ffi::OsString,
     any::Any,
+    cell::{Cell, RefCell},
+    ffi::OsString,
     fmt::{self, Debug},
     ops::Range,
     path::{Path, PathBuf},
     rc::Rc,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
-    },
+    sync::Arc,
 };
 
 /// A slot for native content beneath a window's rendered scene, made by the
@@ -106,9 +104,9 @@ pub use keystroke::*;
 ///   not reported either.
 /// * Wayland: the `xdg_toplevel` `suspended` state (xdg-shell v6). Compositors
 ///   that don't support it never report `Hidden`.
-/// * X11: mapped state plus `VisibilityNotify`. Compositing window managers
-///   generally never report a window as fully obscured, so covering is only
-///   detected without compositing.
+/// * X11: mapped state, `_NET_WM_STATE_HIDDEN` and `VisibilityNotify`.
+///   Compositing window managers generally never report a window as fully
+///   obscured, so covering is only detected without compositing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WindowVisibility {
     /// At least part of the window is being presented; frames drawn for it
@@ -1544,7 +1542,7 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
         anyhow::bail!("native surface portals are not supported on this platform")
     }
     fn completed_frame(&self) {}
-    fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas>;
+    fn sprite_atlas(&self) -> Rc<dyn PlatformAtlas>;
     fn is_subpixel_rendering_supported(&self) -> bool;
 
     // macOS specific methods
@@ -1721,7 +1719,7 @@ pub trait PlatformHeadlessRenderer {
     fn render_scene(&mut self, scene: &Scene, size: Size<DevicePixels>) -> Result<()>;
 
     /// Returns the sprite atlas used by this renderer.
-    fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas>;
+    fn sprite_atlas(&self) -> Rc<dyn PlatformAtlas>;
 
     /// Waits for frames submitted by [`Self::render_scene`] since the last call to
     /// finish, then returns their GPU statistics. Fails with [`GpuStatsUnsupported`]
@@ -2111,7 +2109,7 @@ pub const ATLAS_TILE_MAX_IDLE_FRAMES: u64 = 600;
 
 #[expect(missing_docs)]
 pub trait PlatformAtlas {
-    /// The builder runs with the atlas locked and must not re-enter the same atlas.
+    /// The builder runs with the atlas mutably borrowed and must not re-enter the same atlas.
     fn get_or_insert_with<'a>(
         &self,
         key: AtlasKey,
@@ -2188,26 +2186,26 @@ pub trait AtlasBackend {
 
 #[doc(hidden)]
 #[derive(Clone, Default)]
-pub struct AtlasInvalidationFlag(Arc<AtlasInvalidation>);
+pub struct AtlasInvalidationFlag(Rc<AtlasInvalidation>);
 
 #[derive(Default)]
 struct AtlasInvalidation {
-    pending: AtomicBool,
-    generation: AtomicU64,
+    pending: Cell<bool>,
+    generation: Cell<u64>,
 }
 
 impl AtlasInvalidationFlag {
     pub fn mark(&self) {
-        self.0.generation.fetch_add(1, Ordering::Release);
-        self.0.pending.store(true, Ordering::Release);
+        self.0.generation.set(self.generation().wrapping_add(1));
+        self.0.pending.set(true);
     }
 
     pub fn generation(&self) -> u64 {
-        self.0.generation.load(Ordering::Acquire)
+        self.0.generation.get()
     }
 
     pub fn take(&self) -> bool {
-        self.0.pending.load(Ordering::Acquire) && self.0.pending.swap(false, Ordering::AcqRel)
+        self.0.pending.take()
     }
 }
 
@@ -2495,7 +2493,7 @@ impl<Backend: AtlasBackend> AtlasState<Backend> {
 /// tiles without uploading any pixels, so glyph, SVG, and image painting can
 /// run to completion in tests and headless platforms.
 pub struct HeadlessAtlas {
-    state: parking_lot::Mutex<AtlasState<HeadlessAtlasBackend>>,
+    state: RefCell<AtlasState<HeadlessAtlasBackend>>,
     glyphs_invalidated: AtlasInvalidationFlag,
 }
 
@@ -2504,7 +2502,7 @@ impl Default for HeadlessAtlas {
         let state = AtlasState::default();
         let glyphs_invalidated = state.glyphs_invalidated_flag();
         Self {
-            state: parking_lot::Mutex::new(state),
+            state: RefCell::new(state),
             glyphs_invalidated,
         }
     }
@@ -2566,19 +2564,19 @@ impl PlatformAtlas for HeadlessAtlas {
         key: AtlasKey,
         build: &mut dyn FnMut() -> Result<Option<(Size<DevicePixels>, Cow<'a, [u8]>)>>,
     ) -> Result<Option<AtlasTile>> {
-        self.state.lock().get_or_insert_with(key, build)
+        self.state.borrow_mut().get_or_insert_with(key, build)
     }
 
     fn remove(&self, key: &AtlasKey) {
-        self.state.lock().remove(key);
+        self.state.borrow_mut().remove(key);
     }
 
     fn remove_where(&self, predicate: &mut dyn FnMut(&AtlasKey) -> bool) {
-        self.state.lock().remove_where(predicate);
+        self.state.borrow_mut().remove_where(predicate);
     }
 
     fn texture_bytes(&self, texture_id: AtlasTextureId) -> usize {
-        self.state.lock().texture_bytes(texture_id)
+        self.state.borrow().texture_bytes(texture_id)
     }
 
     fn take_glyphs_invalidated(&self) -> bool {
@@ -2591,7 +2589,7 @@ impl PlatformAtlas for HeadlessAtlas {
 
     #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
     fn contains(&self, key: &AtlasKey) -> bool {
-        self.state.lock().contains(key)
+        self.state.borrow().contains(key)
     }
 }
 
