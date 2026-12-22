@@ -91,7 +91,9 @@ enum MainThreadChange {
     Pending,
     /// The front surface was put on the layer in the same transaction. Core
     /// Animation raises its use count when it commits that, not before. So
-    /// does the GPU while it draws it, with this command buffer.
+    /// does the GPU while it draws it, with this command buffer. The GPU's
+    /// count can outlast the buffer's completion, but by less than a
+    /// microsecond, and this is asked when the next frame is presented.
     Committing(Option<CommandBuffer>),
 }
 

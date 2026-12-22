@@ -19,8 +19,9 @@
 //!   `MainThreadChange`). The frame's own transaction is explicit, as this
 //!   thread has no run loop to commit an implicit one.
 //! - The main thread may wait for this one at any time, as nothing here
-//!   waits for the main thread: Core Animation does not hold its lock while
-//!   it calls a view back to lay out or display.
+//!   waits for the main thread. Core Animation does not hold its lock while
+//!   it calls a view back to lay out or display: a program that waited for
+//!   such commits from inside `layout` and `displayLayer:` never got stuck.
 //! - Dropping the presenter waits as well, so no frame lands on the layer of
 //!   a window that is gone, and the main thread releases the layers last.
 
