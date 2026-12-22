@@ -1521,13 +1521,16 @@ pub trait StatefulInteractiveElement: InteractiveElement {
         self
     }
 
-    /// Set the position in set of this element.
+    /// Set the 1-based position in set of this element (WAI-ARIA `aria-posinset`:
+    /// `1` is the first item; `0` is ignored), converted to AccessKit's 0-based
+    /// `position_in_set`.
     fn aria_position_in_set(mut self, position: usize) -> Self {
         self.interactivity().aria.position_in_set = Some(position);
         self
     }
 
-    /// Set the size of set for this element.
+    /// Set the total number of items in the set held by this container element
+    /// (maps to AccessKit's container-scoped `size_of_set`).
     fn aria_size_of_set(mut self, size: usize) -> Self {
         self.interactivity().aria.size_of_set = Some(size);
         self
@@ -2742,6 +2745,8 @@ impl Interactivity {
             || self.tracked_focus_handle.is_some()
             || self.hover_style.is_some()
             || self.group_hover_style.is_some()
+            || self.active_style.is_some()
+            || self.group_active_style.is_some()
             || self.hover_listener.is_some()
             || !self.mouse_up_listeners.is_empty()
             || !self.mouse_pressure_listeners.is_empty()
@@ -3998,7 +4003,7 @@ impl Interactivity {
         if let Some(level) = self.aria.level {
             node.set_level(level);
         }
-        if let Some(position) = self.aria.position_in_set {
+        if let Some(position) = self.aria.position_in_set.and_then(|p| p.checked_sub(1)) {
             node.set_position_in_set(position);
         }
         if let Some(size) = self.aria.size_of_set {
@@ -6308,6 +6313,41 @@ mod tests {
         assert_eq!(node.numeric_value_step(), Some(1.0));
     }
 
+    #[test]
+    fn test_write_a11y_info_position_and_size_of_set() {
+        let first_item = div()
+            .id("item-1")
+            .role(accesskit::Role::ListItem)
+            .aria_position_in_set(1);
+        let mut first_node = accesskit::Node::new(accesskit::Role::ListItem);
+        first_item.write_a11y_info(&mut first_node);
+        assert_eq!(first_node.position_in_set(), Some(0));
+
+        let third_item = div()
+            .id("item-3")
+            .role(accesskit::Role::ListItem)
+            .aria_position_in_set(3);
+        let mut third_node = accesskit::Node::new(accesskit::Role::ListItem);
+        third_item.write_a11y_info(&mut third_node);
+        assert_eq!(third_node.position_in_set(), Some(2));
+
+        let zero_item = div()
+            .id("item-0")
+            .role(accesskit::Role::ListItem)
+            .aria_position_in_set(0);
+        let mut zero_node = accesskit::Node::new(accesskit::Role::ListItem);
+        zero_item.write_a11y_info(&mut zero_node);
+        assert_eq!(zero_node.position_in_set(), None);
+
+        let list = div()
+            .id("task-list")
+            .role(accesskit::Role::List)
+            .aria_size_of_set(3);
+        let mut list_node = accesskit::Node::new(accesskit::Role::List);
+        list.write_a11y_info(&mut list_node);
+        assert_eq!(list_node.size_of_set(), Some(3));
+    }
+
     /// Two focusable, clickable elements ("a" and "b") used to exercise the
     /// Enter/Space -> synthesized click press/release pairing.
     struct KeyboardActivationTest {
@@ -7148,6 +7188,112 @@ mod tests {
         let (moved_version, moved_placement) = draw();
         assert_eq!(moved_version, resized_version);
         assert_ne!(moved_placement, resized_placement);
+    }
+
+    #[gpui::test]
+    fn active_styles_apply_to_elements_without_other_mouse_interactivity(cx: &mut TestAppContext) {
+        struct View {
+            element_width: Rc<Cell<Pixels>>,
+            group_width: Rc<Cell<Pixels>>,
+        }
+
+        impl Render for View {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let element_width = self.element_width.clone();
+                let group_width = self.group_width.clone();
+                div()
+                    .size_full()
+                    .child(
+                        div()
+                            .id("active-target")
+                            .size(px(10.))
+                            .active(|style| style.size(px(20.)))
+                            .child(canvas(
+                                move |bounds, _, _| element_width.set(bounds.size.width),
+                                |_, _, _, _| {},
+                            )),
+                    )
+                    .child(
+                        div()
+                            .id("button")
+                            .group("button")
+                            .size(px(50.))
+                            .on_click(|_, _, _| {})
+                            .child(
+                                div()
+                                    .id("icon")
+                                    .size(px(10.))
+                                    .group_active("button", |style| style.size(px(30.)))
+                                    .child(canvas(
+                                        move |bounds, _, _| group_width.set(bounds.size.width),
+                                        |_, _, _, _| {},
+                                    )),
+                            ),
+                    )
+            }
+        }
+
+        let element_width = Rc::new(Cell::new(px(0.)));
+        let group_width = Rc::new(Cell::new(px(0.)));
+        let window = AnyWindowHandle::from(cx.add_window({
+            let element_width = element_width.clone();
+            let group_width = group_width.clone();
+            move |_, _| View {
+                element_width,
+                group_width,
+            }
+        }));
+        cx.update_window(window, |_, window, cx| window.draw(cx).clear(cx))
+            .unwrap();
+
+        let press = |cx: &mut TestAppContext, position: Point<Pixels>| {
+            cx.update_window(window, |_, window, cx| {
+                window.dispatch_event(
+                    MouseDownEvent {
+                        position,
+                        button: MouseButton::Left,
+                        modifiers: Modifiers::default(),
+                        click_count: 1,
+                        first_mouse: false,
+                    }
+                    .to_platform_input(),
+                    cx,
+                );
+                window.draw(cx).clear(cx);
+            })
+            .unwrap();
+        };
+        let release = |cx: &mut TestAppContext, position: Point<Pixels>| {
+            cx.update_window(window, |_, window, cx| {
+                window.dispatch_event(
+                    MouseUpEvent {
+                        position,
+                        button: MouseButton::Left,
+                        modifiers: Modifiers::default(),
+                        click_count: 1,
+                    }
+                    .to_platform_input(),
+                    cx,
+                );
+                window.draw(cx).clear(cx);
+            })
+            .unwrap();
+        };
+
+        // Inside the button, outside both 10px targets.
+        press(cx, point(px(30.), px(30.)));
+        assert_eq!(
+            group_width.get(),
+            px(30.),
+            "group active style while pressed"
+        );
+        release(cx, point(px(30.), px(30.)));
+        assert_eq!(group_width.get(), px(10.));
+
+        press(cx, point(px(5.), px(5.)));
+        assert_eq!(element_width.get(), px(20.), "active style while pressed");
+        release(cx, point(px(5.), px(5.)));
+        assert_eq!(element_width.get(), px(10.));
     }
 
     struct ContentSizedGrid;
