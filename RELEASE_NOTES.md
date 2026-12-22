@@ -39,6 +39,7 @@ renames **Unreleased** to the version and date, and starts a new empty
 
 ### Breaking changes
 
+- `gpui`: `aria_position_in_set` takes the 1-based position ARIA uses and converts it to AccessKit's 0-based index. Pass 1 for the first item; 0 is ignored.
 - gpui: Platform windows and headless renderers now return `Rc<dyn PlatformAtlas>` from `sprite_atlas`. Keep atlas access on the renderer thread.
 - gpui: The fork extends scene records and platform traits. Build core, platform and renderer crates from the same revision.
 
@@ -108,6 +109,12 @@ renames **Unreleased** to the version and date, and starts a new empty
 
 ### Fixed
 
+- `gpui`: Lists apply every scroll event in order between two paints, so a zero-distance event or a reversal no longer drops the movement before it.
+- `gpui`: Standalone modifier taps are cancelled by pointer input, caps lock and window activation.
+- `gpui`: `active` styles apply to elements with no other mouse interactivity, an explicit image aspect ratio sizes the automatic axis, and an animation with no duration renders once.
+- `gpui`: Accessibility bounds round to whole device pixels.
+- `gpui_platform_macos`: Menu shortcuts work for Enter and Tab, disabled menu items stay disabled, the traffic lights' hover area follows them, and windows open with the requested bounds as their frame.
+- `gpui_platform_windows`: Text stays on one line across mandatory breaks, jump list descriptions no longer need ICU, and a missing refresh rate no longer divides by zero.
 - gpui: Replay cached views only after a completed paint. Preserve list scroll targets across intrinsic measurement.
 - gpui: Skip clipped and unavailable image tiles. Keep repainted tiles alive until inactive and preserve the far edge of thin, capped SVGs.
 - gpui_platform_linux, gpui_platform_windows: Suspend frame requests for minimized windows and resume drawing when restored.
