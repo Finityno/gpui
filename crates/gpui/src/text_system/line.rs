@@ -552,7 +552,8 @@ fn paint_line(
         align_width,
         wrap_boundaries,
     );
-    window.paint_layer(line_bounds, |window| {
+    let start = window.glyph_watermark();
+    let painted = window.paint_layer(line_bounds, |window| {
         let glyphs_key = glyphs_layout.and_then(|layout| {
             window.line_glyphs_key(
                 layout,
@@ -913,7 +914,9 @@ fn paint_line(
             window.finish_line_glyphs(recording, single_baseline.then_some(&glyph_painter), all_runs);
         }
         Ok(())
-    })
+    });
+    window.end_glyph_line(start);
+    painted
 }
 
 fn paint_line_background(

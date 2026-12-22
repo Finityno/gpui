@@ -534,6 +534,16 @@ impl Window {
         true
     }
 
+    /// Taken before a line of text is painted, for [`Self::end_glyph_line`].
+    pub(crate) fn glyph_watermark(&self) -> GlyphWatermark {
+        self.next_frame.scene.glyph_watermark()
+    }
+
+    /// See [`crate::Scene::end_glyph_line`].
+    pub(crate) fn end_glyph_line(&mut self, start: GlyphWatermark) {
+        self.next_frame.scene.end_glyph_line(start);
+    }
+
     /// Starts painting the glyphs of the line `key` describes glyph by glyph.
     pub(crate) fn record_line_glyphs(&self, key: LineGlyphsKey) -> LineGlyphsRecording {
         LineGlyphsRecording {

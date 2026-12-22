@@ -166,6 +166,9 @@ pub struct Scene {
     /// The monochrome and the subpixel glyphs painted by copying them from
     /// the scene before, in the order they were painted in this one.
     copied_glyphs: [Vec<CopiedGlyphs>; 2],
+    /// Which monochrome and subpixel glyphs lines of text painted, each entry
+    /// all under one mask. Those in none were painted some other way.
+    glyph_lines: [Vec<Range<usize>>; 2],
     // Ranges into this stream survive cached-view replay. Keep one small
     // entry per operation, with the unsorted originals in append-only arrays.
     paint_operations: Vec<PaintOperation>,
@@ -331,6 +334,7 @@ impl Scene {
         self.fruitless_comparisons = 0;
         self.over_time = None;
         self.copied_glyphs.iter_mut().for_each(Vec::clear);
+        self.glyph_lines.iter_mut().for_each(Vec::clear);
         self.loop_damage.take();
     }
 
@@ -529,15 +533,25 @@ impl Scene {
     pub(crate) fn glyph_watermark(&self) -> GlyphWatermark {
         GlyphWatermark {
             operations: self.paint_operations.len(),
-            sprites: self.painted_monochrome_sprites.len() + self.painted_subpixel_sprites.len(),
+            sprites: [self.painted_monochrome_sprites.len(), self.painted_subpixel_sprites.len()],
         }
+    }
+
+    /// Notes that all glyphs painted since `start` are of one line of text,
+    /// and so under one mask.
+    pub(crate) fn end_glyph_line(&mut self, start: GlyphWatermark) {
+        let [monochrome, subpixel] = start.sprites;
+        let [monochrome_lines, subpixel_lines] = &mut self.glyph_lines;
+        extend_glyph_lines(monochrome_lines, &self.painted_monochrome_sprites, monochrome, |sprite| &sprite.content_mask);
+        extend_glyph_lines(subpixel_lines, &self.painted_subpixel_sprites, subpixel, |sprite| &sprite.content_mask);
     }
 
     /// The paint operations since `start`, if every one of them is a glyph
     /// sprite.
     pub(crate) fn glyph_sprites_since(&self, start: GlyphWatermark) -> Option<Range<usize>> {
         let end = self.glyph_watermark();
-        (end.operations - start.operations == end.sprites - start.sprites)
+        let sprites = |at: &GlyphWatermark| at.sprites.iter().sum::<usize>();
+        (end.operations - start.operations == sprites(&end) - sprites(&start))
             .then_some(start.operations..end.operations)
     }
 
@@ -2143,8 +2157,7 @@ impl Scene {
     }
 
     /// Where a primitive of this scene differs from `old`'s, both where it
-    /// was drawn and where it is. `None` if that cannot be bounded, or so
-    /// many glyphs moved that the frame is better drawn whole.
+    /// was drawn and where it is. `None` if that cannot be bounded.
     fn changed_since(&self, old: &Self) -> Option<Vec<DamageRect>> {
         let clips = self.clips_changed_since(old);
         let clipped = |clip: u32| clips.get(clip as usize).copied().unwrap_or(false);
@@ -2183,19 +2196,21 @@ impl Scene {
             |path| Some((path.paint.bounds, &path.paint.content_mask)),
         )?;
         changed.compare_glyphs(
-            &old.painted_monochrome_sprites,
-            &self.painted_monochrome_sprites,
+            [&old.painted_monochrome_sprites, &self.painted_monochrome_sprites],
+            [&old.glyph_lines[0], &self.glyph_lines[0]],
             &self.copied_glyphs[0],
             |sprite| clipped(sprite.rounded_clip),
             |sprite| sprite.effect.animation != 0 || sprite.pad != 0,
+            |sprite| &sprite.content_mask,
             |sprite| sprite.transformation.is_unit().then_some((sprite.bounds, &sprite.content_mask)),
         )?;
         changed.compare_glyphs(
-            &old.painted_subpixel_sprites,
-            &self.painted_subpixel_sprites,
+            [&old.painted_subpixel_sprites, &self.painted_subpixel_sprites],
+            [&old.glyph_lines[1], &self.glyph_lines[1]],
             &self.copied_glyphs[1],
             |sprite| clipped(sprite.rounded_clip),
             |sprite| sprite.effect.animation != 0 || sprite.pad != 0,
+            |sprite| &sprite.content_mask,
             |sprite| sprite.transformation.is_unit().then_some((sprite.bounds, &sprite.content_mask)),
         )?;
         changed.compare(
@@ -3020,9 +3035,9 @@ const MAX_REBUILDS: usize = 12;
 /// it that one content mask holds, such as the text that scrolls in a view.
 const MAX_LISTED_CHANGES: usize = if cfg!(test) { 16 } else { 256 };
 /// Past this many glyphs that have to be looked at one by one, in either
-/// scene, telling what changed costs more than it saves: most of them moved,
-/// and the frame is drawn whole. An edit moves the rest of its line at most.
-const MAX_CHANGED_GLYPHS: usize = 1024;
+/// scene, telling which changed costs more than it saves: most of them moved,
+/// and all of them are redrawn. An edit moves the rest of its line at most.
+const MAX_CHANGED_GLYPHS: usize = if cfg!(test) { 48 } else { 1024 };
 
 /// Whether to compare the next scene after `fruitless` comparisons in a row.
 ///
@@ -3084,6 +3099,31 @@ impl ChangedBounds {
         if area(&united) > area(&self.covered) {
             self.covered = united;
         }
+    }
+
+    /// Adds what masks the `lines` in `range` of `glyphs`, and where each
+    /// glyph is that is in none.
+    fn add_all<T>(
+        &mut self,
+        glyphs: &[T],
+        lines: &[Range<usize>],
+        range: Range<usize>,
+        mask: &impl Fn(&T) -> &ContentMask<ScaledPixels>,
+        extent: &impl Fn(&T) -> Option<(Bounds<ScaledPixels>, &ContentMask<ScaledPixels>)>,
+    ) -> Option<()> {
+        let mut next = range.start;
+        let first = lines.partition_point(|line| line.end <= range.start);
+        for line in lines[first..].iter().take_while(|line| line.start < range.end).chain([&(range.end..range.end)]) {
+            for glyph in &glyphs[next..line.start.max(next)] {
+                let (bounds, mask) = extent(glyph)?;
+                self.add(&bounds, mask);
+            }
+            if let Some(glyph) = glyphs[..range.end].get(line.start) {
+                self.add(&mask(glyph).bounds, mask(glyph));
+            }
+            next = line.end.min(range.end);
+        }
+        Some(())
     }
 
     fn covers(&self, bounds: &Bounds<ScaledPixels>) -> bool {
@@ -3168,11 +3208,12 @@ impl ChangedBounds {
     /// One of `old` that was left out would count as shown already.
     fn compare_glyphs<T: WithoutPadding + PartialEq>(
         &mut self,
-        old: &[T],
-        new: &[T],
+        [old, new]: [&[T]; 2],
+        lines: [&[Range<usize>]; 2],
         copied: &[CopiedGlyphs],
         clipped: impl Fn(&T) -> bool,
         loops: impl Fn(&T) -> bool,
+        mask: impl Fn(&T) -> &ContentMask<ScaledPixels>,
         extent: impl Fn(&T) -> Option<(Bounds<ScaledPixels>, &ContentMask<ScaledPixels>)>,
     ) -> Option<()> {
         let (mut old_done, mut new_done) = (0, 0);
@@ -3183,7 +3224,8 @@ impl ChangedBounds {
                 continue;
             }
             let glyphs = &new[run.to..run.to + run.count];
-            self.compare_between(&old[old_done..run.from], &new[new_done..run.to], &clipped, &loops, &extent)?;
+            let between = [old_done..run.from, new_done..run.to];
+            self.compare_between([old, new], lines, between, &clipped, &loops, &mask, &extent)?;
             if run.shifted {
                 // A line of text, all of it under one mask. What scrolls
                 // fills that mask as a rule, and one rectangle is cheaper to
@@ -3198,28 +3240,36 @@ impl ChangedBounds {
             }
             (old_done, new_done) = (run.from + run.count, run.to + run.count);
         }
-        self.compare_between(&old[old_done..], &new[new_done..], &clipped, &loops, &extent)
+        let between = [old_done..old.len(), new_done..new.len()];
+        self.compare_between([old, new], lines, between, &clipped, &loops, &mask, &extent)
     }
 
-    /// Adds where glyphs differ that nothing is known about: all between a
+    /// Adds where the glyphs `between` differ, of which nothing is known: all between a
     /// common start and a common end, except that of as many in both those
-    /// that match one by one stay out.
+    /// that match one by one stay out. Past [`MAX_CHANGED_GLYPHS`] of them in
+    /// all, all of them are added, and `lines` by what masks them.
     fn compare_between<T: WithoutPadding + PartialEq>(
         &mut self,
-        old: &[T],
-        new: &[T],
+        [old, new]: [&[T]; 2],
+        [old_lines, new_lines]: [&[Range<usize>]; 2],
+        [old_range, new_range]: [Range<usize>; 2],
         clipped: &impl Fn(&T) -> bool,
         loops: &impl Fn(&T) -> bool,
+        mask: &impl Fn(&T) -> &ContentMask<ScaledPixels>,
         extent: &impl Fn(&T) -> Option<(Bounds<ScaledPixels>, &ContentMask<ScaledPixels>)>,
     ) -> Option<()> {
-        if old.is_empty() && new.is_empty() {
+        if old_range.is_empty() && new_range.is_empty() {
             return Some(());
         }
-        let (old, new) = without_common_bits(old, new, clipped, loops);
-        self.glyphs += old.len() + new.len();
+        let (start, end) = common_bits(&old[old_range.clone()], &new[new_range.clone()], clipped, loops);
+        let old_range = old_range.start + start..old_range.end - end;
+        let new_range = new_range.start + start..new_range.end - end;
+        self.glyphs += old_range.len() + new_range.len();
         if self.glyphs > MAX_CHANGED_GLYPHS {
-            return None;
+            self.add_all(old, old_lines, old_range, mask, extent)?;
+            return self.add_all(new, new_lines, new_range, mask, extent);
         }
+        let (old, new) = (&old[old_range], &new[new_range]);
         let one_by_one = old.len() == new.len();
         for (index, glyph) in old.iter().chain(new).enumerate() {
             if loops(glyph) {
@@ -3332,15 +3382,16 @@ fn same_bits<T: WithoutPadding>(old: &[T], new: &[T]) -> bool {
     words.fold(0, |differing, (old, new)| differing | (old ^ new)) == 0
 }
 
-/// `old` and `new` without the items both start with, and both end with, bit
-/// for bit and not `clipped` differently, or because both of a pair `loops`. Items that are equal and yet not the
-/// same bits stay.
-fn without_common_bits<'a, T: WithoutPadding>(
-    old: &'a [T],
-    new: &'a [T],
+/// How many items `old` and `new` both start with, and how many of the rest
+/// both end with, bit for bit and not `clipped` differently, or because both
+/// of a pair `loops`. Items that are equal and yet not the same bits do not
+/// count.
+fn common_bits<T: WithoutPadding>(
+    old: &[T],
+    new: &[T],
     clipped: impl Fn(&T) -> bool,
     loops: impl Fn(&T) -> bool,
-) -> (&'a [T], &'a [T]) {
+) -> (usize, usize) {
     // How many of `count` items are the same before the first that is not,
     // where `at` gives those of both sides from one to another.
     fn common<'a, T: WithoutPadding + 'a>(
@@ -3370,11 +3421,26 @@ fn without_common_bits<'a, T: WithoutPadding>(
     }
     let start = common(old.len().min(new.len()), &clipped, &loops, |range| (&old[range.clone()], &new[range]));
     let (old, new) = (&old[start..], &new[start..]);
-    let from_end = |items: &'a [T], range: &std::ops::Range<usize>| {
-        &items[items.len() - range.end..items.len() - range.start]
-    };
-    let end = common(old.len().min(new.len()), &clipped, &loops, |range| (from_end(old, &range), from_end(new, &range)));
-    (&old[..old.len() - end], &new[..new.len() - end])
+    let end = common(old.len().min(new.len()), &clipped, &loops, |range| {
+        (&old[old.len() - range.end..old.len() - range.start], &new[new.len() - range.end..new.len() - range.start])
+    });
+    (start, end)
+}
+
+/// Adds what `glyphs` has from `start` on to `lines`, as part of the last one
+/// if it goes on there under the same mask.
+fn extend_glyph_lines<T>(
+    lines: &mut Vec<Range<usize>>,
+    glyphs: &[T],
+    start: usize,
+    mask: impl Fn(&T) -> &ContentMask<ScaledPixels>,
+) {
+    let Some(first) = glyphs.get(start) else { return };
+    debug_assert!(glyphs[start..].iter().all(|glyph| mask(glyph) == mask(first)), "a line is under one mask");
+    match lines.last_mut() {
+        Some(last) if last.end == start && mask(&glyphs[last.start]) == mask(first) => last.end = glyphs.len(),
+        _ => lines.push(start..glyphs.len()),
+    }
 }
 
 struct LoopDamage {
@@ -4319,6 +4385,41 @@ mod tests {
         }
     }
 
+    /// Lines too many to look at glyph by glyph are redrawn by their masks,
+    /// where they were and where they are, each under its own.
+    #[test]
+    fn many_lines_that_came_or_went_are_redrawn_by_their_masks() {
+        let viewport = device_viewport(800, 600);
+        let columns = [scaled_bounds(10., 10., 200., 100.), scaled_bounds(400., 300., 200., 100.)];
+        let page = |shown: bool| {
+            let mut scene = Scene::default();
+            for column in columns.into_iter().filter(|_| shown) {
+                let start = scene.glyph_watermark();
+                for index in 0..MAX_CHANGED_GLYPHS {
+                    let mut glyph = shimmering_glyph(0);
+                    glyph.effect = SpriteEffect::default();
+                    glyph.bounds = Bounds { size: crate::size(ScaledPixels(4.), ScaledPixels(8.)), ..column };
+                    glyph.bounds.origin.x.0 += index as f32;
+                    glyph.content_mask = ContentMask { bounds: column };
+                    scene.insert_monochrome_sprite(glyph);
+                }
+                scene.end_glyph_line(start);
+            }
+            scene.finish();
+            scene.advance_time_animations();
+            scene
+        };
+        for (before, after) in [(true, false), (false, true)] {
+            let (old, mut new) = (page(before), page(after));
+            new.compare_static_quads(&old, viewport);
+            let mut damage = Vec::new();
+            assert!(new.rebuilt_damage(old.content_id(), old.last_advanced_at(), viewport, &mut damage));
+            damage.sort_by_key(|rect| rect.origin.x);
+            let redrawn = columns.map(|column| DamageRect::from_scaled(&column).to_bounds());
+            assert_eq!(damage, redrawn, "{before} to {after}");
+        }
+    }
+
     #[test]
     fn comparisons_put_off_for_ever_still_come_due() {
         let mut previous = Scene::default();
@@ -4775,6 +4876,7 @@ mod tests {
                         assert!(scene.replay_glyph_sprites(before, operations, y - old_y));
                         painted.push((Shown::Line { x: *x, y: *y, glyphs: glyphs.clone(), hue: *hue, underlined: false, shimmers: false, fading: 0 },
                             scene.glyph_sprites_since(start).expect("only glyphs")));
+                        scene.end_glyph_line(start);
                         scene.pop_layer();
                         continue;
                     }
@@ -4807,6 +4909,10 @@ mod tests {
                         } else {
                             scene.insert_monochrome_sprite(glyph);
                         }
+                    }
+                    // Not every glyph comes from a line that says so.
+                    if glyphs.len() % 4 != 0 {
+                        scene.end_glyph_line(start);
                     }
                     if plain {
                         painted.push((one.clone(), scene.glyph_sprites_since(start).expect("only glyphs")));
@@ -5215,7 +5321,8 @@ mod tests {
             }
             let loops = |glyph: &MonochromeSprite| glyph.effect.animation != 0;
             let same = |old: &MonochromeSprite, new: &MonochromeSprite| old == new || loops(old) && loops(new);
-            let left = without_common_bits(&old, &new, |_| false, loops);
+            let (start, end) = common_bits(&old, &new, |_| false, loops);
+            let left = (&old[start..old.len() - end], &new[start..new.len() - end]);
             assert_eq!(left, without_common_ends(&old, &new, same), "seed {seed}");
         }
         // Equal, and yet not the same bits: kept, for the comparison to find.
@@ -5224,8 +5331,7 @@ mod tests {
         let mut positive = negative;
         positive.bounds.origin.x = ScaledPixels(0.);
         assert_eq!(negative, positive);
-        let (old, new) = without_common_bits(std::slice::from_ref(&negative), std::slice::from_ref(&positive), |_| false, |_| false);
-        assert_eq!((old.len(), new.len()), (1, 1));
+        assert_eq!(common_bits(slice::from_ref(&negative), slice::from_ref(&positive), |_| false, |_| false), (0, 0));
     }
 
     /// Sorting keys and permuting in place gives what a stable sort by the
@@ -7190,7 +7296,8 @@ pub(crate) fn swept_by_turning(
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct GlyphWatermark {
     operations: usize,
-    sprites: usize,
+    /// Monochrome and subpixel ones.
+    sprites: [usize; 2],
 }
 
 /// A layer a paint operation starts: the bounds it orders what is in it by,
