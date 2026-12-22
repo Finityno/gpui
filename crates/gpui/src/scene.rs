@@ -2094,14 +2094,12 @@ impl Scene {
         if old.content_id == 0 || !self.is_comparable_with(old) {
             return;
         }
-        let Some(changed) = self.changed_since(old) else {
-            return;
-        };
-        let changed = DamageRect::merge(changed);
-        if !self.finish_damage(changed.clone(), viewport, &mut Vec::new()) {
+        let changed = self.changed_since(old).map(DamageRect::merge)
+            .filter(|changed| self.finish_damage(changed.clone(), viewport, &mut Vec::new()));
+        let Some(changed) = changed else {
             self.fruitless_comparisons = old.fruitless_comparisons.wrapping_add(1);
             return;
-        }
+        };
         let kept = old.rebuilds.len().saturating_sub(MAX_REBUILDS - 1);
         self.rebuilds.extend(old.rebuilds[kept..].iter().cloned());
         self.rebuilds.push(Rebuild {
@@ -2144,7 +2142,8 @@ impl Scene {
     }
 
     /// Where a primitive of this scene differs from `old`'s, both where it
-    /// was drawn and where it is. `None` if that cannot be bounded.
+    /// was drawn and where it is. `None` if that cannot be bounded, or so
+    /// many glyphs moved that the frame is better drawn whole.
     fn changed_since(&self, old: &Self) -> Option<Vec<DamageRect>> {
         let clips = self.clips_changed_since(old);
         let clipped = |clip: u32| clips.get(clip as usize).copied().unwrap_or(false);
@@ -3018,6 +3017,10 @@ const MAX_REBUILDS: usize = 3;
 /// Past this many primitives that changed, the rest counts together: all of
 /// it that one content mask holds, such as the text that scrolls in a view.
 const MAX_LISTED_CHANGES: usize = if cfg!(test) { 16 } else { 256 };
+/// Past this many glyphs that have to be looked at one by one, in either
+/// scene, telling what changed costs more than it saves: most of them moved,
+/// and the frame is drawn whole. An edit moves the rest of its line at most.
+const MAX_CHANGED_GLYPHS: usize = 1024;
 
 /// Whether to compare the next scene after `fruitless` comparisons in a row.
 ///
@@ -3046,6 +3049,8 @@ struct ChangedBounds {
     /// The largest rectangle in `by_mask`. Changed or not, what draws inside
     /// it is redrawn, so it needs no comparing: most of a column that scrolls.
     covered: Bounds<ScaledPixels>,
+    /// How many glyphs were looked at one by one.
+    glyphs: usize,
 }
 
 impl ChangedBounds {
@@ -3206,6 +3211,10 @@ impl ChangedBounds {
             return Some(());
         }
         let (old, new) = without_common_bits(old, new, clipped, loops);
+        self.glyphs += old.len() + new.len();
+        if self.glyphs > MAX_CHANGED_GLYPHS {
+            return None;
+        }
         let one_by_one = old.len() == new.len();
         for (index, glyph) in old.iter().chain(new).enumerate() {
             if loops(glyph) {
@@ -4145,7 +4154,7 @@ mod tests {
                 (glyph.bounds, glyph.content_mask) = (bounds, content_mask);
                 scene.insert_monochrome_sprite(glyph);
             };
-            for index in 0..3000 {
+            for index in 0..500 {
                 let (x, y) = ((index % 30) as f32 * 10., (index / 30) as f32 * 20.);
                 insert(index % 7, scaled_bounds(200. + x, y - scrolled, 8., 12.), ContentMask { bounds: column });
             }

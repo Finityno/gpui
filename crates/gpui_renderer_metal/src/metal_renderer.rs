@@ -4399,8 +4399,9 @@ impl Selection {
     }
 }
 
-/// A single entry per renderer. Only build the prefix map after a second
-/// identical request, so a moving transition pays no per-glyph search.
+/// A single entry per renderer. Only build the prefix map once the damage
+/// repeats often enough for [`Self::BUILT_AFTER`], so a moving transition pays
+/// no per-glyph search.
 /// The map selects indices only. Colours, sweep positions and transforms
 /// always come from the current frame and the normal upload buffer.
 #[derive(Default)]
@@ -4408,10 +4409,17 @@ struct GlyphCoverage {
     content: u64,
     glyph_count: usize,
     damage: Vec<Bounds<DevicePixels>>,
+    /// How many frames in a row redrew just this.
+    requests: u32,
     selection: Option<Selection>,
 }
 
 impl GlyphCoverage {
+    /// A search costs more than uploading every glyph once. After a change,
+    /// each of the other surfaces a window alternates between redraws the
+    /// same once to catch up, and then never again.
+    const BUILT_AFTER: u32 = 3;
+
     fn repeated(&mut self, scene: &Scene, damage: &[Bounds<DevicePixels>]) -> bool {
         let content = scene.content_id();
         if content == 0 || scene.monochrome_sprites.is_empty() {
@@ -4419,8 +4427,10 @@ impl GlyphCoverage {
         }
         let glyph_count = scene.monochrome_sprites.len();
         if self.content == content && self.glyph_count == glyph_count && self.damage == damage {
-            return true;
+            self.requests = self.requests.saturating_add(1);
+            return self.requests >= Self::BUILT_AFTER;
         }
+        self.requests = 1;
         self.content = content;
         self.glyph_count = glyph_count;
         self.damage.clear();
@@ -4432,12 +4442,11 @@ impl GlyphCoverage {
     fn take_selection(&mut self, scene: &Scene) -> Selection {
         self.selection.take().unwrap_or_else(|| {
             let glyphs = &scene.monochrome_sprites;
-            let identity = gpui::TransformationMatrix::unit();
             let selection = Selection::new(glyphs.len(), Some(&self.damage), |index| {
                 let glyph = &glyphs[index];
                 // A transition (pad) or time transform can move into a
                 // previously empty region without changing the content id.
-                (glyph.pad == 0 && glyph.effect.animation == 0 && glyph.transformation == identity)
+                (glyph.pad == 0 && glyph.effect.animation == 0 && glyph.transformation.is_unit())
                     .then_some(glyph.bounds)
             });
             // Dense uploads are faster as one contiguous copy.
@@ -7647,11 +7656,11 @@ mod partial_present_tests {
                     gpui::point(DevicePixels(x), DevicePixels(12)),
                     gpui::size(DevicePixels(24), DevicePixels(12)),
                 )];
-                for step in 0..3 {
+                for step in 1..=4 {
                     let actual = draw(&mut renderer, scene, &next, Some(&previous));
                     assert_eq!(actual, reference);
                     let selection = renderer.glyph_coverage.selection.as_ref();
-                    assert_eq!(selection.is_some(), step > 0);
+                    assert_eq!(selection.is_some(), step >= super::GlyphCoverage::BUILT_AFTER);
                     if let Some(selection) = selection {
                         assert!(selection.indices.len() < scene.monochrome_sprites.len() / 2);
                         assert!(selection.indices.contains(&10), "keep the transformed glyph");
@@ -7672,7 +7681,7 @@ mod partial_present_tests {
             gpui::point(DevicePixels(10), DevicePixels(12)),
             gpui::size(DevicePixels(24), DevicePixels(12)),
         )];
-        for _ in 0..2 {
+        for _ in 0..super::GlyphCoverage::BUILT_AFTER {
             assert_eq!(draw(&mut renderer, &moving, &next, Some(&previous)), before);
         }
         moving.monochrome_sprites[0].bounds = rect(13., 15., 8., 8.);

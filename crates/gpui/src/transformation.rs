@@ -43,7 +43,7 @@ impl TransformationMatrix {
 
     /// Whether this is [`Self::unit`], for asking of every glyph of a window.
     #[inline]
-    pub(crate) fn is_unit(&self) -> bool {
+    pub fn is_unit(&self) -> bool {
         let Self { rotation_scale: [[a, b], [c, d]], translation: [x, y] } = *self;
         (a == 1.0) & (b == 0.0) & (c == 0.0) & (d == 1.0) & (x == 0.0) & (y == 0.0)
     }
