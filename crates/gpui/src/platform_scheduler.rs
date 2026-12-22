@@ -120,27 +120,24 @@ impl Scheduler for PlatformScheduler {
 
     #[track_caller]
     fn timer(&self, duration: Duration) -> Timer {
-        let (tx, rx) = oneshot::channel();
-        let dispatcher = self.dispatcher.clone();
-
-        // Create a runnable that will send the completion signal
+        let (sender, receiver) = oneshot::channel();
         let location = std::panic::Location::caller();
-        let (runnable, _task) = async_task::Builder::new()
-            .metadata(RunnableMeta {
+        if duration <= FIRST_LONG_TIMER_WAIT {
+            dispatch_timer(self.dispatcher.clone(), duration, location, move || {
+                sender.send(()).ok();
+            });
+        } else {
+            LongTimer {
+                dispatcher: self.dispatcher.clone(),
+                started_at: self.dispatcher.now(),
+                duration,
                 location,
-                spawned: gpui_scheduler::SpawnTime(Instant::now()),
-            })
-            .spawn(
-                move |_| async move {
-                    let _ = tx.send(());
-                },
-                move |runnable| {
-                    dispatcher.dispatch_after(duration, runnable);
-                },
-            );
-        runnable.schedule();
+                sender,
+            }
+            .wait(duration, FIRST_LONG_TIMER_WAIT);
+        }
 
-        Timer::new(rx)
+        Timer::new(receiver)
     }
 
     fn clock(&self) -> Arc<dyn Clock> {
@@ -179,6 +176,73 @@ impl Scheduler for PlatformScheduler {
 
     fn as_test(&self) -> Option<&TestScheduler> {
         None
+    }
+}
+
+/// The longest wait a timer hands to the platform in one piece, and the
+/// first wait of a longer one.
+const FIRST_LONG_TIMER_WAIT: Duration = Duration::from_secs(60);
+
+/// Runs `fire` on the platform's timer after `wait`. The platform keeps the
+/// allocation until then, whatever happens to the timer meanwhile.
+fn dispatch_timer(
+    dispatcher: Arc<dyn PlatformDispatcher>,
+    wait: Duration,
+    location: &'static std::panic::Location<'static>,
+    fire: impl FnOnce() + Send + 'static,
+) {
+    let (runnable, task) = async_task::Builder::new()
+        .metadata(RunnableMeta {
+            location,
+            spawned: gpui_scheduler::SpawnTime(Instant::now()),
+        })
+        .spawn(
+            move |_| async move { fire() },
+            move |runnable| dispatcher.dispatch_after(wait, runnable),
+        );
+    task.detach();
+    runnable.schedule();
+}
+
+/// A timer longer than [`FIRST_LONG_TIMER_WAIT`], waited out in steps.
+///
+/// A platform timer cannot be cancelled, so a dropped [`Timer`] stays
+/// allocated until it would have fired. A window that asks on every frame for
+/// a wakeup a day ahead, dropping the one before, kept every one of them for
+/// a day. Each step here ends by checking whether anyone still waits. Steps
+/// double, so a dropped timer is freed within a minute, or within about the
+/// time it had already waited if that is longer, and one that is kept wakes
+/// about eleven times in a day.
+struct LongTimer {
+    dispatcher: Arc<dyn PlatformDispatcher>,
+    started_at: Instant,
+    duration: Duration,
+    location: &'static std::panic::Location<'static>,
+    sender: oneshot::Sender<()>,
+}
+
+impl LongTimer {
+    fn wait(self, remaining: Duration, step: Duration) {
+        dispatch_timer(
+            self.dispatcher.clone(),
+            remaining.min(step),
+            self.location,
+            move || {
+                if self.sender.is_canceled() {
+                    return;
+                }
+                let waited = self
+                    .dispatcher
+                    .now()
+                    .saturating_duration_since(self.started_at);
+                let remaining = self.duration.saturating_sub(waited);
+                if remaining.is_zero() {
+                    self.sender.send(()).ok();
+                } else {
+                    self.wait(remaining, step.saturating_mul(2));
+                }
+            },
+        );
     }
 }
 
@@ -222,6 +286,103 @@ mod tests {
         }
         fn spawn_realtime(&self, _f: Box<dyn FnOnce() + Send>) {
             panic!("SmokeDispatcher does not implement realtime");
+        }
+    }
+
+    /// Keeps what a platform's timer queue would, on a clock the test moves.
+    struct TimerQueue {
+        start: Instant,
+        elapsed: parking_lot::Mutex<Duration>,
+        pending: parking_lot::Mutex<Vec<(Duration, RunnableVariant)>>,
+    }
+
+    impl TimerQueue {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                start: Instant::now(),
+                elapsed: Default::default(),
+                pending: Default::default(),
+            })
+        }
+
+        /// Moves the clock to the next wakeup and runs it.
+        fn run_next(&self) -> bool {
+            let runnable = {
+                let mut pending = self.pending.lock();
+                let Some(next) = (0..pending.len()).min_by_key(|index| pending[*index].0) else {
+                    return false;
+                };
+                let (due, runnable) = pending.swap_remove(next);
+                *self.elapsed.lock() = due;
+                runnable
+            };
+            runnable.run();
+            true
+        }
+    }
+
+    impl PlatformDispatcher for TimerQueue {
+        fn is_main_thread(&self) -> bool {
+            false
+        }
+        fn dispatch(&self, _runnable: RunnableVariant, _priority: Priority) {
+            panic!("a timer should not dispatch a task");
+        }
+        fn dispatch_on_main_thread(&self, _runnable: RunnableVariant, _priority: Priority) {
+            panic!("a timer should not dispatch a task");
+        }
+        fn dispatch_after(&self, duration: Duration, runnable: RunnableVariant) {
+            let due = *self.elapsed.lock() + duration;
+            self.pending.lock().push((due, runnable));
+        }
+        fn spawn_realtime(&self, _f: Box<dyn FnOnce() + Send>) {
+            panic!("a timer should not start a thread");
+        }
+        fn now(&self) -> Instant {
+            self.start + *self.elapsed.lock()
+        }
+    }
+
+    #[test]
+    fn dropped_long_timers_leave_the_platform_queue_within_a_minute() {
+        let day = Duration::from_secs(24 * 60 * 60);
+        let queue = TimerQueue::new();
+        let scheduler = PlatformScheduler::new(queue.clone());
+        // A window asking on each frame for a wakeup a day ahead.
+        let mut wake = scheduler.timer(day);
+        for _ in 0..100 {
+            wake = scheduler.timer(day);
+        }
+        assert_eq!(queue.pending.lock().len(), 101);
+
+        while queue.pending.lock().len() > 1 {
+            assert!(queue.run_next());
+        }
+        assert_eq!(*queue.elapsed.lock(), FIRST_LONG_TIMER_WAIT);
+        assert!(futures::FutureExt::now_or_never(&mut wake).is_none());
+
+        drop(wake);
+        while queue.run_next() {}
+        assert!(*queue.elapsed.lock() <= FIRST_LONG_TIMER_WAIT * 3);
+    }
+
+    #[test]
+    fn timers_fire_once_their_whole_duration_has_passed() {
+        for (seconds, most_wakeups) in [(1, 1), (60, 1), (61, 2), (600, 4), (24 * 60 * 60, 11)] {
+            let duration = Duration::from_secs(seconds);
+            let queue = TimerQueue::new();
+            let mut timer = PlatformScheduler::new(queue.clone()).timer(duration);
+            let mut wakeups = 0;
+            while futures::FutureExt::now_or_never(&mut timer).is_none() {
+                assert!(queue.run_next(), "a {seconds} s timer was lost");
+                wakeups += 1;
+            }
+            assert_eq!(*queue.elapsed.lock(), duration);
+            assert!(
+                wakeups <= most_wakeups,
+                "{wakeups} wakeups for a {seconds} s timer"
+            );
+            assert!(queue.pending.lock().is_empty());
         }
     }
 
