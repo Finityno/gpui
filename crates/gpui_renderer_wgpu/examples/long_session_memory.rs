@@ -15,12 +15,12 @@
 
 use anyhow::Context as _;
 use gpui::{
-    AppContext as _, Context, HeadlessAppContext, IntoElement, ListAlignment, ListState,
+    AppContext as _, Context, HeadlessAppContext, ImageFrame, IntoElement, ListAlignment, ListState,
     ParentElement as _, Render, RenderImage, SharedString, Styled as _, Window, WindowHandle, div,
     hsla, img, list, prelude::FluentBuilder as _, px, size,
 };
 use gpui_renderer_wgpu::{CosmicTextSystem, WgpuHeadlessRenderer};
-use std::{borrow::Cow, sync::Arc};
+use std::{borrow::Cow, sync::Arc, time::Duration};
 
 const LILEX: &[u8] = include_bytes!("../../../assets/fonts/lilex/Lilex-Regular.ttf");
 const IBM_PLEX: &[u8] =
@@ -62,9 +62,9 @@ struct Stream {
 }
 
 fn image(seed: usize) -> Arc<RenderImage> {
-    let pixel = image::Rgba([(seed * 37) as u8, (seed * 91) as u8, 128, 255]);
-    let frame = image::Frame::new(image::RgbaImage::from_pixel(512, 512, pixel));
-    Arc::new(RenderImage::new(vec![frame]))
+    let pixels = [(seed * 37) as u8, (seed * 91) as u8, 128, 255].repeat(512 * 512);
+    let frame = ImageFrame::from_bgra(512, 512, pixels, Duration::ZERO).expect("the buffer fits the frame");
+    Arc::new(RenderImage::from_frames([frame]))
 }
 
 impl Stream {

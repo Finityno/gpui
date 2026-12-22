@@ -3206,6 +3206,13 @@ impl gpui::PlatformHeadlessRenderer for DirectXHeadlessRenderer {
 /// The DXGI contract behind every resize: `ResizeBuffers` refuses while any
 /// reference to a back buffer is outstanding, a render target view included.
 #[cfg(test)]
+fn rgba_pixel(image: &gpui::BgraImage, x: u32, y: u32) -> [u8; 4] {
+    let width = u32::from(image.size().width);
+    let [blue, green, red, alpha] = image.pixels()[(y * width + x) as usize];
+    [red, green, blue, alpha]
+}
+
+#[cfg(test)]
 mod swap_chain_tests {
     use super::DirectXRenderer;
     use crate::DirectXDevices;
@@ -3320,7 +3327,7 @@ mod swap_chain_tests {
 /// opaque quad the depth prepass drew before the rect was erased.
 #[cfg(test)]
 mod native_view_tests {
-    use super::{DirectXRenderer, PortalPlacement};
+    use super::{DirectXRenderer, PortalPlacement, rgba_pixel};
     use crate::DirectXDevices;
     use gpui::{
         Background, Bounds, ContentMask, Corners, DevicePixels, Edges, HitboxId, Hsla,
@@ -3397,17 +3404,17 @@ mod native_view_tests {
         let image = renderer
             .render_to_image(&scene, [0.0, 0.0, 0.0, 1.0])
             .expect("headless render succeeds");
-        let beside = image.get_pixel(48, 32);
-        let opening = image.get_pixel(16, 52);
-        let opaque_cover = image.get_pixel(16, 8);
-        let translucent_cover = image.get_pixel(16, 32);
+        let beside = rgba_pixel(&image, 48, 32);
+        let opening = rgba_pixel(&image, 16, 52);
+        let opaque_cover = rgba_pixel(&image, 16, 8);
+        let translucent_cover = rgba_pixel(&image, 16, 32);
 
         assert!(
             beside[0] > 200 && beside[2] < 60 && beside[3] == 255,
             "beside the view the quad painted before it is intact, got {beside:?}"
         );
         assert_eq!(
-            opening.0,
+            opening,
             [0, 0, 0, 0],
             "the view's rect is erased to a transparent pixel"
         );
