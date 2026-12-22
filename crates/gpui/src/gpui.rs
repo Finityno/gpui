@@ -133,6 +133,8 @@ pub use executor::*;
 pub(crate) use file_system::{FileSystem, LocalFileSystem, ReadLimit};
 pub use focus::*;
 pub use geometry::*;
+#[expect(deprecated)]
+pub use geometry::legacy_angles::{Percentage, percentage};
 pub use gestures::*;
 pub use global::*;
 pub use gpui_macros::{
