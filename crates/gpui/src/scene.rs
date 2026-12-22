@@ -2190,7 +2190,7 @@ impl Scene {
         let loops = |quad: &Quad| {
             quad.background.time_animation() != 0 || quad.background.time_transition() != 0
         };
-        changed.compare(&old.quads, &self.quads, |quad| quad.order, PartialEq::eq, |quad| clipped(quad.rounded_clip), loops, |quad| {
+        changed.compare(&old.quads, &self.quads, |quad| quad.order, same_item, |quad| clipped(quad.rounded_clip), loops, |quad| {
             Some((quad.bounds, &quad.content_mask))
         })?;
         let fades = |shadow: &Shadow| shadow.pad != 0;
@@ -3153,9 +3153,12 @@ impl ChangedBounds {
         let mut next = range.start;
         let first = lines.partition_point(|line| line.end <= range.start);
         for line in lines[first..].iter().take_while(|line| line.start < range.end).chain([&(range.end..range.end)]) {
-            for under_one in glyphs[next..line.start.max(next)].chunk_by(|one, other| mask(one) == mask(other)) {
+            let mut strays = &glyphs[next..line.start.max(next)];
+            while let Some(first) = strays.first() {
+                let under_one;
+                (under_one, strays) = strays.split_at(under_one_mask(strays, mask));
                 if under_one.len() > MAX_STRAYS_IN_A_ROW {
-                    self.add_masked(mask(&under_one[0]));
+                    self.add_masked(mask(first));
                     continue;
                 }
                 for glyph in under_one {
@@ -3348,7 +3351,7 @@ impl ChangedBounds {
             }
             if one_by_one {
                 let index = index % old.len();
-                if same_sprite(&old[index], &new[index]) && !clipped(&new[index]) {
+                if same_item(&old[index], &new[index]) && !clipped(&new[index]) {
                     continue;
                 }
             }
@@ -3403,9 +3406,26 @@ fn without_common_ends<'a, T>(
     (&old[..old.len() - end], &new[..new.len() - end])
 }
 
-/// Glyph sprites, of which a frame has thousands, almost all of them where
-/// they were: comparing those a field at a time costs more than anything else
-/// in telling two scenes apart.
+/// How many of `glyphs`, from the first on, are under the mask of the first.
+fn under_one_mask<T>(glyphs: &[T], mask: &impl Fn(&T) -> &ContentMask<ScaledPixels>) -> usize {
+    let bits = |glyph: &T| {
+        let bounds = &mask(glyph).bounds;
+        [bounds.origin.x, bounds.origin.y, bounds.size.width, bounds.size.height].map(|edge| edge.0.to_bits())
+    };
+    let Some(first) = glyphs.first().map(bits) else { return 0 };
+    let differing = |glyph: &T| {
+        let bits = bits(glyph);
+        (0..4).fold(0, |differing, edge| differing | (bits[edge] ^ first[edge]))
+    };
+    // Many at once, without stopping at the first that differs.
+    let together = glyphs.chunks(32).take_while(|some| some.iter().fold(0, |all, glyph| all | differing(glyph)) == 0);
+    let same = together.map(<[T]>::len).sum::<usize>();
+    same + glyphs[same..].iter().take_while(|glyph| differing(glyph) == 0).count()
+}
+
+/// Glyph sprites, of which a frame has thousands, and quads, almost all of
+/// them where they were: comparing those a field at a time costs more than
+/// anything else in telling two scenes apart.
 ///
 /// # Safety
 ///
@@ -3419,6 +3439,8 @@ const _: () = {
     assert!(size_of::<SpriteEffect>() == 64);
     assert!(size_of::<MonochromeSprite>() == 184 && align_of::<MonochromeSprite>() == 4);
     assert!(size_of::<SubpixelSprite>() == 184 && align_of::<SubpixelSprite>() == 4);
+    assert!(size_of::<Background>() == 72);
+    assert!(size_of::<Quad>() == 168 && align_of::<Quad>() == 4);
 };
 
 // SAFETY: its fields take 8 (order, pad), 32 (tile), 16 (bounds), 16 (mask),
@@ -3427,8 +3449,13 @@ const _: () = {
 unsafe impl WithoutPadding for MonochromeSprite {}
 // SAFETY: as for `MonochromeSprite`, whose fields it has.
 unsafe impl WithoutPadding for SubpixelSprite {}
+// SAFETY: its fields take 8 (order, border style), 16 (bounds), 16 (mask), 72
+// (background: 8 of tags, 16 and 4 of color and angle, two stops of 20, and a
+// `pad` of 4), 16 (border color), 16 (radii), 16 (widths) and 8 (clip and its
+// padding) bytes, which are the 168 it has.
+unsafe impl WithoutPadding for Quad {}
 
-fn same_sprite<T: WithoutPadding + PartialEq>(old: &T, new: &T) -> bool {
+fn same_item<T: WithoutPadding + PartialEq>(old: &T, new: &T) -> bool {
     same_bits(std::slice::from_ref(old), std::slice::from_ref(new)) || old == new
 }
 
