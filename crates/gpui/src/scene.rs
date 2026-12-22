@@ -110,8 +110,9 @@ impl From<bool> for PaddedBool32 {
 pub struct Scene {
     /// The window request whose presentation the renderer is encoding.
     pub present_trace: Option<crate::PresentTrace>,
-    rebuilt_from: Option<(u64, gpui_scheduler::Instant)>,
-    changed_quads: Vec<Bounds<ScaledPixels>>,
+    /// What each of the last scenes changed, oldest first, up to this one:
+    /// a surface can still hold a frame several presents old.
+    rebuilds: smallvec::SmallVec<[Rebuild; MAX_REBUILDS]>,
     // Ranges into this stream survive cached-view replay. Keep one small
     // entry per operation, with the unsorted originals in append-only arrays.
     paint_operations: Vec<PaintOperation>,
@@ -1208,8 +1209,7 @@ impl Scene {
     }
 
     pub fn finish(&mut self) {
-        self.rebuilt_from = None;
-        self.changed_quads.clear();
+        self.rebuilds.clear();
         let scratch = &mut self.draw_order_scratch;
         scratch.sort(&mut self.shadows, |shadow| shadow.order);
         scratch.sort(&mut self.quads, |quad| quad.order);
@@ -1685,53 +1685,106 @@ impl Scene {
         partial
     }
 
-    /// Prove that two independently built static scenes differ only at
-    /// known quad extents. Compare the final draw streams before recycling
-    /// the old frame. No hashes, atlas ownership or borrowed scene data
-    /// survive the comparison.
+    /// Works out where this scene draws something else than `old`, the one
+    /// finished before it, for [`Self::rebuilt_damage`]: quads, text, images,
+    /// shadows, underlines and paths of static scenes. Compares the final
+    /// draw streams before the old frame is recycled: no hashes, atlas
+    /// ownership or borrowed scene data survive the comparison.
     pub fn compare_static_quads(&mut self, old: &Self) {
-        self.rebuilt_from = None;
-        self.changed_quads.clear();
-        let Some(advanced) = old.last_advanced_at else { return };
-        let eligible = |scene: &Self| {
-            scene.paths.is_empty() && scene.surfaces.is_empty() && scene.native_views.is_empty()
-                && scene.subpixel_sprites.is_empty() && scene.transitions.is_empty()
-                && !scene.has_time_animations()
-        };
-        if !eligible(self) || !eligible(old)
-            || self.rounded_clips != old.rounded_clips
-            || self.backdrop_blurs != old.backdrop_blurs
-            || self.shadows != old.shadows
-            || self.underlines != old.underlines
-            || self.polychrome_sprites != old.polychrome_sprites
-            || self.monochrome_sprites != old.monochrome_sprites
-        {
+        self.rebuilds.clear();
+        // Zero is the id of a scene that was never finished.
+        let Some(changed) = (old.content_id != 0).then(|| self.changed_since(old)).flatten() else {
             return;
-        }
-        for index in 0..self.quads.len().max(old.quads.len()) {
-            let before = old.quads.get(index);
-            let after = self.quads.get(index);
-            if before != after {
-                if self.changed_quads.len() >= 32 {
-                    return;
-                }
-                for quad in before.into_iter().chain(after) {
-                    self.changed_quads.push(quad.bounds);
-                }
-            }
-        }
-        self.rebuilt_from = Some((old.content_id, advanced));
+        };
+        let kept = old.rebuilds.len().saturating_sub(MAX_REBUILDS - 1);
+        self.rebuilds.extend(old.rebuilds[kept..].iter().cloned());
+        self.rebuilds.push(Rebuild {
+            content_id: old.content_id,
+            changed: changed.into(),
+        });
     }
 
-    /// Reject a skipped draw, a deferred frame or an intervening present
-    /// even if the previous scene's contents happened to be equal.
+    /// Where a primitive of this scene differs from `old`'s, both where it
+    /// was drawn and where it is. `None` if that cannot be bounded, or is so
+    /// much that the frame is better drawn whole.
+    fn changed_since(&self, old: &Self) -> Option<Vec<Bounds<ScaledPixels>>> {
+        let bounded = |scene: &Self| {
+            scene.surfaces.is_empty()
+                && scene.native_views.is_empty()
+                && scene.transitions.is_empty()
+                && !scene.has_time_animations()
+        };
+        if !bounded(self)
+            || !bounded(old)
+            || self.rounded_clips != old.rounded_clips
+            || self.backdrop_blurs != old.backdrop_blurs
+        {
+            return None;
+        }
+        let mut changed = ChangedBounds::default();
+        changed.compare(&old.quads, &self.quads, |quad| quad.order, PartialEq::eq, |quad| {
+            Some((quad.bounds, &quad.content_mask))
+        })?;
+        changed.compare(&old.shadows, &self.shadows, |shadow| shadow.order, PartialEq::eq, |shadow| {
+            Some((shadow.drawn_extent(), &shadow.content_mask))
+        })?;
+        changed.compare(
+            &old.underlines,
+            &self.underlines,
+            |underline| underline.order,
+            PartialEq::eq,
+            |underline| Some((underline.drawn_extent(), &underline.content_mask)),
+        )?;
+        changed.compare(
+            &old.paths,
+            &self.paths,
+            |path| path.order,
+            PaintedPath::draws_the_same,
+            |path| Some((path.paint.bounds, &path.paint.content_mask)),
+        )?;
+        changed.compare(
+            &old.monochrome_sprites,
+            &self.monochrome_sprites,
+            |sprite| (sprite.order, sprite.tile.texture_id.index, sprite.tile.tile_id.0),
+            PartialEq::eq,
+            |sprite| {
+                (sprite.transformation == TransformationMatrix::unit())
+                    .then_some((sprite.bounds, &sprite.content_mask))
+            },
+        )?;
+        changed.compare(
+            &old.subpixel_sprites,
+            &self.subpixel_sprites,
+            |sprite| (sprite.order, sprite.tile.texture_id.index, sprite.tile.tile_id.0),
+            PartialEq::eq,
+            |sprite| {
+                (sprite.transformation == TransformationMatrix::unit())
+                    .then_some((sprite.bounds, &sprite.content_mask))
+            },
+        )?;
+        changed.compare(
+            &old.polychrome_sprites,
+            &self.polychrome_sprites,
+            |sprite| (sprite.order, sprite.tile.texture_id.index, sprite.tile.tile_id.0),
+            PartialEq::eq,
+            |sprite| Some((sprite.bounds, &sprite.content_mask)),
+        )?;
+        Some(changed.0)
+    }
+
+    /// Where this scene draws something else than the one whose
+    /// [`Self::content_id`] is `content`, which may be a few scenes back.
+    /// `false`, with nothing in `damage`, when that is not known: `at` is
+    /// when that scene was last advanced, and one that never was is not on
+    /// any surface.
     pub fn rebuilt_damage(&self, content: u64, at: Option<gpui_scheduler::Instant>,
         viewport: Size<DevicePixels>, damage: &mut Vec<Bounds<DevicePixels>>) -> bool {
         damage.clear();
-        if self.rebuilt_from.is_none() || self.rebuilt_from != at.map(|time| (content, time)) {
+        let since = self.rebuilds.iter().position(|rebuild| rebuild.content_id == content);
+        let (Some(since), Some(_)) = (since, at) else {
             return false;
-        }
-        let rects = self.changed_quads.iter().filter_map(|bounds| {
+        };
+        let rects = self.rebuilds[since..].iter().flat_map(|rebuild| rebuild.changed.iter()).filter_map(|bounds| {
             DamageRect::covering(bounds, &ContentMask { bounds: *bounds }, viewport)
         }).collect();
         self.finish_damage(rects, viewport, damage)
@@ -1848,19 +1901,11 @@ impl Scene {
                 }
                 TransitionTarget::Underline { index, .. } => {
                     let underline = &self.underlines[index as usize];
-                    (underline.bounds.dilate(underline.thickness), &underline.content_mask)
+                    (underline.drawn_extent(), &underline.content_mask)
                 }
-                // A drop shadow is blurred out to three radii past its
-                // bounds by the shader; an inset one, whose bounds are the
-                // hole it leaves, draws across the element.
                 TransitionTarget::Shadow { index, .. } => {
                     let shadow = &self.shadows[index as usize];
-                    let extent = if shadow.inset != 0 {
-                        shadow.element_bounds
-                    } else {
-                        shadow.bounds.dilate(shadow.blur_radius * 3.)
-                    };
-                    (extent, &shadow.content_mask)
+                    (shadow.drawn_extent(), &shadow.content_mask)
                 }
                 // A bouncing quad sweeps its whole cycle from where the
                 // transition rests it, at either time; its bounds hold
@@ -2472,6 +2517,80 @@ pub fn quad_depth(quad_id: u32) -> f32 {
 }
 
 static NEXT_SCENE_CONTENT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// As many surfaces as a renderer alternates between: the one it draws into
+/// next can hold a frame that many presents old.
+const MAX_REBUILDS: usize = 3;
+/// Past this many primitives, what a rebuilt scene changed is not worked out.
+/// Laying out a page of text again is drawn whole.
+const MAX_CHANGED_PRIMITIVES: usize = 2048;
+
+/// Where a scene drew something else than the one finished before it.
+#[derive(Clone)]
+struct Rebuild {
+    /// The [`Scene::content_id`] of the one before.
+    content_id: u64,
+    changed: Rc<[Bounds<ScaledPixels>]>,
+}
+
+/// What [`Scene::changed_since`] found to differ, in either scene.
+#[derive(Default)]
+struct ChangedBounds(Vec<Bounds<ScaledPixels>>);
+
+impl ChangedBounds {
+    /// Adds where `old` and `new`, each sorted by `key`, differ. `extent`
+    /// says where one can draw and what masks it, or `None` when that is not
+    /// known, which ends the comparison with `None`.
+    ///
+    /// A primitive that only one of them has shifts all after it, so they are
+    /// matched by key rather than by position. Of those with one key, what
+    /// lies between a common start and a common end counts as changed: that
+    /// covers any that changed places. Two that did not change are drawn in
+    /// the order they were, since their keys say which comes first.
+    fn compare<'a, T, K: Ord>(
+        &mut self,
+        mut old: &'a [T],
+        mut new: &'a [T],
+        key: impl Fn(&T) -> K,
+        same: impl Fn(&T, &T) -> bool,
+        extent: impl Fn(&T) -> Option<(Bounds<ScaledPixels>, &ContentMask<ScaledPixels>)>,
+    ) -> Option<()> {
+        (old, new) = without_common_ends(old, new, &same);
+        while let Some(least) = match (old.first(), new.first()) {
+            (Some(old), Some(new)) => Some(key(old).min(key(new))),
+            (first, second) => first.or(second).map(&key),
+        } {
+            let run = |items: &[T]| items.iter().take_while(|item| key(item) == least).count();
+            let (old_run, old_rest) = old.split_at(run(old));
+            let (new_run, new_rest) = new.split_at(run(new));
+            (old, new) = (old_rest, new_rest);
+            let (gone, added) = without_common_ends(old_run, new_run, &same);
+            if self.0.len() + gone.len() + added.len() > MAX_CHANGED_PRIMITIVES {
+                return None;
+            }
+            for primitive in gone.iter().chain(added) {
+                let (bounds, mask) = extent(primitive)?;
+                let drawn = bounds.intersect(&mask.bounds);
+                if !drawn.is_empty() {
+                    self.0.push(drawn);
+                }
+            }
+        }
+        Some(())
+    }
+}
+
+/// `old` and `new` without the items both start with, and both end with.
+fn without_common_ends<'a, T>(
+    old: &'a [T],
+    new: &'a [T],
+    same: impl Fn(&T, &T) -> bool,
+) -> (&'a [T], &'a [T]) {
+    let start = old.iter().zip(new).take_while(|(old, new)| same(old, new)).count();
+    let (old, new) = (&old[start..], &new[start..]);
+    let end = old.iter().rev().zip(new.iter().rev()).take_while(|(old, new)| same(old, new)).count();
+    (&old[..old.len() - end], &new[..new.len() - end])
+}
 
 struct LoopDamage {
     viewport: Size<DevicePixels>,
@@ -3157,7 +3276,9 @@ mod tests {
         next.finish_frame(&mut previous, true);
         assert_eq!(previous.monochrome_sprites.len(), 1);
         assert!(next.monochrome_sprites.is_empty());
-        assert!(next.rebuilt_from.is_none());
+        // One glyph went, and nothing took its place.
+        assert_eq!(next.rebuilds.len(), 1);
+        assert_eq!(next.rebuilds[0].changed.len(), 1);
     }
 
     /// Replaying a line copies its sprites a run of consecutive indices at a
@@ -3269,6 +3390,364 @@ mod tests {
             },
             transformation: TransformationMatrix::unit(),
         }
+    }
+
+    const REBUILT_WIDTH: usize = 160;
+    const REBUILT_HEIGHT: usize = 96;
+
+    fn rebuilt_rect(x: f32, y: f32, width: f32, height: f32) -> Bounds<ScaledPixels> {
+        Bounds::new(
+            point(ScaledPixels(x), ScaledPixels(y)),
+            Size { width: ScaledPixels(width), height: ScaledPixels(height) },
+        )
+    }
+
+    /// Something a window shows, which a random change edits.
+    #[derive(Clone, Debug)]
+    enum Shown {
+        /// A line of text, one layer, some of its glyphs subpixel ones.
+        Line { x: f32, y: f32, glyphs: Vec<u32>, hue: f32, underlined: bool },
+        Card { bounds: Bounds<ScaledPixels>, hue: f32, shadow: Option<bool> },
+        Image { bounds: Bounds<ScaledPixels>, tile: u32 },
+        Shape(PaintedPath),
+        Frost(Bounds<ScaledPixels>),
+        /// What the damage of a rebuild is not worked out for.
+        Unbounded,
+    }
+
+    fn random_shown(rng: &mut impl rand::Rng) -> Shown {
+        let x = rng.random_range(0..500) as f32 / 4.;
+        let y = rng.random_range(0..320) as f32 / 4.;
+        let size = |rng: &mut dyn rand::RngCore, most: u32| {
+            use rand::Rng;
+            rng.random_range(3..most) as f32
+        };
+        match rng.random_range(0..12) {
+            0..=5 => Shown::Line {
+                x,
+                y,
+                glyphs: (0..rng.random_range(1..14)).map(|_| rng.random_range(0..5)).collect(),
+                hue: 0.2,
+                underlined: rng.random_bool(0.3),
+            },
+            6..=8 => Shown::Card {
+                bounds: rebuilt_rect(x, y, size(rng, 60), size(rng, 30)),
+                hue: 0.4,
+                shadow: rng.random_bool(0.4).then(|| rng.random_bool(0.5)),
+            },
+            9 => Shown::Image {
+                bounds: rebuilt_rect(x, y, size(rng, 20), size(rng, 20)),
+                tile: rng.random_range(0..3),
+            },
+            10 => {
+                let mut path = crate::PathBuilder::fill();
+                path.move_to(point(px(x), px(y)));
+                path.line_to(point(px(x + 12.), px(y + 3.)));
+                path.line_to(point(px(x + 4.), px(y + 11.)));
+                path.close();
+                let mask = Bounds::new(point(px(0.), px(0.)), crate::size(px(160.), px(96.)));
+                Shown::Shape(PaintedPath::new(
+                    path.build().expect("a triangle"),
+                    1.,
+                    ContentMask { bounds: mask },
+                    crate::blue().into(),
+                ))
+            }
+            _ => Shown::Frost(rebuilt_rect(x, y, size(rng, 24), size(rng, 16))),
+        }
+    }
+
+    fn change_shown(shown: &mut Vec<Shown>, rng: &mut impl rand::Rng) {
+        let index = rng.random_range(0..shown.len());
+        match rng.random_range(0..20) {
+            0 => {
+                shown.remove(index);
+                shown.push(random_shown(rng));
+            }
+            1 => {
+                let one = random_shown(rng);
+                shown.insert(index, one);
+            }
+            2 => {
+                let other = rng.random_range(0..shown.len());
+                shown.swap(index, other);
+            }
+            3 if rng.random_bool(0.3) => shown.push(Shown::Unbounded),
+            _ => match &mut shown[index] {
+                Shown::Line { x, glyphs, hue, underlined, .. } => match rng.random_range(0..8) {
+                    // Typed, erased, or streamed onto the end.
+                    0..=3 => {
+                        let at = rng.random_range(0..=glyphs.len());
+                        glyphs.insert(at, rng.random_range(0..5));
+                    }
+                    4 if glyphs.len() > 1 => {
+                        glyphs.remove(rng.random_range(0..glyphs.len()));
+                    }
+                    5 => *hue = rng.random_range(0..4) as f32 / 4.,
+                    6 => *underlined = !*underlined,
+                    _ => *x += 0.25,
+                },
+                Shown::Card { bounds, hue, shadow } => match rng.random_range(0..3) {
+                    0 => *hue = rng.random_range(0..4) as f32 / 4.,
+                    1 => bounds.origin.y.0 += rng.random_range(-6..6) as f32 / 2.,
+                    _ => *shadow = rng.random_bool(0.5).then(|| rng.random_bool(0.5)),
+                },
+                Shown::Image { tile, .. } => *tile = (*tile + 1) % 3,
+                Shown::Shape(_) | Shown::Frost(_) => {}
+                Shown::Unbounded => {
+                    shown.remove(index);
+                }
+            },
+        }
+        if shown.is_empty() {
+            shown.push(random_shown(rng));
+        }
+    }
+
+    fn scene_of(shown: &[Shown]) -> Scene {
+        let mut scene = Scene::default();
+        // What is clipped draws nothing past here.
+        let mask = ContentMask { bounds: rebuilt_rect(4., 4., 150., 88.) };
+        let color = |hue| crate::hsla(hue, 1., 0.5, 0.8);
+        for one in shown {
+            match one {
+                Shown::Line { x, y, glyphs, hue, underlined } => {
+                    let width = glyphs.len() as f32 * 5.5;
+                    scene.push_layer(rebuilt_rect(*x, *y, width, 9.));
+                    for (index, &tile) in glyphs.iter().enumerate() {
+                        let mut glyph = shimmering_glyph(0);
+                        glyph.effect = SpriteEffect::default();
+                        glyph.tile.tile_id = crate::TileId(tile);
+                        glyph.bounds = rebuilt_rect(x + index as f32 * 5.5, *y, 6., 8.);
+                        glyph.content_mask = mask;
+                        glyph.color = color(*hue);
+                        if tile == 4 {
+                            scene.insert_subpixel_sprite(SubpixelSprite {
+                                order: 0,
+                                pad: 0,
+                                tile: glyph.tile,
+                                bounds: glyph.bounds,
+                                content_mask: glyph.content_mask,
+                                color: glyph.color,
+                                effect: glyph.effect,
+                                transformation: glyph.transformation,
+                                rounded_clip: 0,
+                                clip_padding: 0,
+                            });
+                        } else {
+                            scene.insert_monochrome_sprite(glyph);
+                        }
+                    }
+                    if *underlined {
+                        scene.insert_primitive(Underline {
+                            order: 0,
+                            wave_thickness: ScaledPixels(1.),
+                            bounds: rebuilt_rect(*x, y + 8., width, 1.),
+                            content_mask: mask,
+                            color: color(*hue),
+                            thickness: ScaledPixels(1.),
+                            wavy: false.into(),
+                            rounded_clip: 0,
+                            clip_padding: 0,
+                        });
+                    }
+                    scene.pop_layer();
+                }
+                Shown::Card { bounds, hue, shadow } => {
+                    if let Some(inset) = *shadow {
+                        scene.insert_primitive(Shadow {
+                            order: 0,
+                            blur_radius: ScaledPixels(2.),
+                            bounds: if inset { bounds.dilate(ScaledPixels(-1.)) } else { *bounds },
+                            corner_radii: Corners::default(),
+                            content_mask: mask,
+                            color: crate::black(),
+                            element_bounds: *bounds,
+                            element_corner_radii: Corners::default(),
+                            inset: inset.into(),
+                            pad: 0,
+                            rounded_clip: 0,
+                            clip_padding: 0,
+                        });
+                    }
+                    scene.insert_primitive(Quad {
+                        bounds: *bounds,
+                        content_mask: mask,
+                        background: color(*hue).into(),
+                        ..Default::default()
+                    });
+                }
+                Shown::Image { bounds, tile } => {
+                    let mut tile_of = shimmering_glyph(0).tile;
+                    tile_of.tile_id = crate::TileId(*tile);
+                    scene.insert_primitive(PolychromeSprite {
+                        order: 0,
+                        pad: 0,
+                        tile: tile_of,
+                        grayscale: false.into(),
+                        opacity: 1.,
+                        bounds: *bounds,
+                        content_mask: mask,
+                        corner_radii: Corners::default(),
+                        rounded_clip: 0,
+                        clip_padding: 0,
+                    });
+                }
+                Shown::Shape(path) => scene.insert_primitive(path.clone()),
+                Shown::Frost(bounds) => scene.insert_backdrop_blur(BackdropBlur {
+                    bounds: *bounds,
+                    content_mask: mask,
+                    ..unit_backdrop_blur()
+                }),
+                Shown::Unbounded => {
+                    scene.insert_monochrome_sprite(MonochromeSprite {
+                        content_mask: ContentMask { bounds: rebuilt_rect(0., 0., 160., 96.) },
+                        bounds: rebuilt_rect(1., 1., 3., 3.),
+                        transformation: TransformationMatrix::unit()
+                            .scale(crate::size(1.5, 1.5)),
+                        color: color(shown.len() as f32 / 40.),
+                        effect: SpriteEffect::default(),
+                        ..shimmering_glyph(0)
+                    });
+                }
+            }
+        }
+        scene.finish();
+        scene.advance_time_animations();
+        scene
+    }
+
+    /// What every pixel shows: everything drawn over it, in the order it is
+    /// drawn in, as one number. Where a blur is, that includes everything
+    /// beneath any part of it.
+    fn pixels_shown(scene: &Scene) -> Vec<u64> {
+        use std::hash::{Hash, Hasher};
+        // By order, then as a renderer goes through the kinds of one order.
+        let mut drawn: Vec<(u32, u32, Bounds<ScaledPixels>, u64)> = Vec::new();
+        let mut draw = |order: u32, kind: u32, extent: Bounds<ScaledPixels>, mask: &ContentMask<ScaledPixels>, what: String| {
+            let mut hasher = std::hash::DefaultHasher::new();
+            (kind, what).hash(&mut hasher);
+            drawn.push((order, kind, extent.intersect(&mask.bounds), hasher.finish()));
+        };
+        for blur in &scene.backdrop_blurs {
+            draw(blur.order, 0, blur.bounds, &blur.content_mask, format!("{:?}", BackdropBlur { order: 0, ..*blur }));
+        }
+        for shadow in &scene.shadows {
+            // Three radii out, or across the element.
+            let extent = if shadow.inset == 0 { shadow.bounds.dilate(ScaledPixels(6.)) } else { shadow.element_bounds };
+            draw(shadow.order, 1, extent, &shadow.content_mask, format!("{:?}", Shadow { order: 0, ..*shadow }));
+        }
+        for quad in &scene.quads {
+            draw(quad.order, 2, quad.bounds, &quad.content_mask, format!("{:?}", Quad { order: 0, ..*quad }));
+        }
+        for path in &scene.paths {
+            draw(path.order, 3, path.paint.bounds, &path.paint.content_mask, format!("{:?}", path.paint));
+        }
+        for underline in &scene.underlines {
+            draw(underline.order, 4, underline.bounds, &underline.content_mask, format!("{:?}", Underline { order: 0, ..*underline }));
+        }
+        for sprite in &scene.monochrome_sprites {
+            let extent = if sprite.transformation == TransformationMatrix::unit() {
+                sprite.bounds
+            } else {
+                rebuilt_rect(0., 0., 160., 96.)
+            };
+            draw(sprite.order, 5, extent, &sprite.content_mask, format!("{:?}", MonochromeSprite { order: 0, ..*sprite }));
+        }
+        for sprite in &scene.subpixel_sprites {
+            draw(sprite.order, 6, sprite.bounds, &sprite.content_mask, format!("{:?}", SubpixelSprite { order: 0, ..*sprite }));
+        }
+        for sprite in &scene.polychrome_sprites {
+            draw(sprite.order, 7, sprite.bounds, &sprite.content_mask, format!("{:?}", PolychromeSprite { order: 0, ..*sprite }));
+        }
+        drawn.sort_by_key(|&(order, kind, ..)| (order, kind));
+        let mut pixels = vec![0u64; REBUILT_WIDTH * REBUILT_HEIGHT];
+        let covered = |extent: &Bounds<ScaledPixels>| {
+            let columns = extent.left().0.floor().max(0.) as usize..(extent.right().0.ceil().max(0.) as usize).min(REBUILT_WIDTH);
+            let rows = extent.top().0.floor().max(0.) as usize..(extent.bottom().0.ceil().max(0.) as usize).min(REBUILT_HEIGHT);
+            rows.flat_map(move |row| columns.clone().map(move |column| row * REBUILT_WIDTH + column))
+        };
+        for (_, kind, extent, what) in &drawn {
+            if extent.is_empty() {
+                continue;
+            }
+            let beneath = if *kind == 0 {
+                covered(extent).fold(0u64, |all, pixel| all.wrapping_mul(31).wrapping_add(pixels[pixel]))
+            } else {
+                0
+            };
+            for pixel in covered(extent) {
+                let mut hasher = std::hash::DefaultHasher::new();
+                (pixels[pixel], what, beneath).hash(&mut hasher);
+                pixels[pixel] = hasher.finish();
+            }
+        }
+        pixels
+    }
+
+    /// Redrawing only the damage of a rebuilt scene, on a surface that holds
+    /// any of the last three, leaves what drawing all of it would: outside
+    /// the damage, every pixel shows the same things in the same order.
+    #[test]
+    fn rebuilt_damage_covers_every_pixel_that_changed_since_any_recent_scene() {
+        use rand::{Rng, SeedableRng};
+        let viewport = device_viewport(REBUILT_WIDTH as i32, REBUILT_HEIGHT as i32);
+        let mut damage = Vec::new();
+        // How often each age was answered for, and with less than half.
+        let mut answered = [0usize; MAX_REBUILDS + 1];
+        let mut refused = 0;
+        for seed in 0..150u64 {
+            let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
+            let mut shown: Vec<Shown> = (0..rng.random_range(1..14)).map(|_| random_shown(&mut rng)).collect();
+            let first = scene_of(&shown);
+            let mut held = vec![(first.content_id(), first.last_advanced_at(), pixels_shown(&first))];
+            let mut previous = first;
+            for step in 0..24 {
+                for _ in 0..rng.random_range(0..3) {
+                    change_shown(&mut shown, &mut rng);
+                }
+                let mut scene = scene_of(&shown);
+                scene.compare_static_quads(&previous);
+                let pixels = pixels_shown(&scene);
+                for (age, (content, at, old)) in held.iter().rev().enumerate() {
+                    if !scene.rebuilt_damage(*content, *at, viewport, &mut damage) {
+                        assert!(damage.is_empty());
+                        refused += 1;
+                        continue;
+                    }
+                    answered[age + 1] += 1;
+                    for (pixel, (now, then)) in pixels.iter().zip(old).enumerate() {
+                        let at = point(
+                            DevicePixels((pixel % REBUILT_WIDTH) as i32),
+                            DevicePixels((pixel / REBUILT_WIDTH) as i32),
+                        );
+                        let redrawn = damage.iter().any(|rect| {
+                            (rect.left()..rect.right()).contains(&at.x)
+                                && (rect.top()..rect.bottom()).contains(&at.y)
+                        });
+                        assert!(
+                            redrawn || now == then,
+                            "seed {seed}, step {step}, {} scenes back: {at:?} changed outside {damage:?}",
+                            age + 1,
+                        );
+                    }
+                }
+                held.push((scene.content_id(), scene.last_advanced_at(), pixels));
+                if held.len() > MAX_REBUILDS + 1 {
+                    held.remove(0);
+                }
+                previous = scene;
+            }
+        }
+        assert!(answered[1..].iter().all(|&count| count > 1000), "{answered:?}, refused {refused}");
+        // What cannot be bounded, and what is older than the history.
+        assert!(refused > 1000, "{answered:?}, refused {refused}");
+        // One that was never advanced was never drawn into a surface.
+        let old = scene_of(&[]);
+        let mut scene = scene_of(&[]);
+        scene.compare_static_quads(&old);
+        assert!(scene.rebuilt_damage(old.content_id(), old.last_advanced_at(), viewport, &mut damage));
+        assert!(!scene.rebuilt_damage(old.content_id(), None, viewport, &mut damage));
     }
 
     /// Sorting keys and permuting in place gives what a stable sort by the
@@ -5419,6 +5898,13 @@ pub struct Underline {
     pub clip_padding: u32,
 }
 
+impl Underline {
+    /// Where it can draw, before its content mask.
+    fn drawn_extent(&self) -> Bounds<ScaledPixels> {
+        self.bounds.dilate(self.thickness)
+    }
+}
+
 impl From<Underline> for Primitive {
     fn from(underline: Underline) -> Self {
         Primitive::Underline(underline)
@@ -5493,6 +5979,19 @@ pub struct Shadow {
     pub pad: u32, // align to 8 bytes
     pub rounded_clip: u32,
     pub clip_padding: u32,
+}
+
+impl Shadow {
+    /// Where it can draw, before its content mask. A drop shadow is blurred
+    /// out to three radii past its bounds by the shader; an inset one, whose
+    /// bounds are the hole it leaves, draws across the element.
+    fn drawn_extent(&self) -> Bounds<ScaledPixels> {
+        if self.inset != 0 {
+            self.element_bounds
+        } else {
+            self.bounds.dilate(self.blur_radius * 3.)
+        }
+    }
 }
 
 impl From<Shadow> for Primitive {
@@ -6158,7 +6657,7 @@ impl From<MonochromeSprite> for Primitive {
     }
 }
 
-#[derive(Copy, Clone, Debug)]
+#[derive(PartialEq, Copy, Clone, Debug)]
 #[repr(C)]
 #[expect(missing_docs)]
 pub struct SubpixelSprite {
@@ -6232,7 +6731,7 @@ pub struct PathCurve {
     pub pad: u32, // align to 8 bytes
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 #[repr(C)]
 #[expect(missing_docs)]
 pub struct PathPaint {
@@ -6271,6 +6770,12 @@ pub struct PaintedPath {
 
 #[expect(missing_docs)]
 impl PaintedPath {
+    /// Whether it is `other`, drawn again from the last frame. One tiled
+    /// anew counts as another, whatever its curves.
+    fn draws_the_same(&self, other: &Self) -> bool {
+        self.order == other.order && self.paint == other.paint && Rc::ptr_eq(&self.tiles, &other.tiles)
+    }
+
     /// Bins `path` into tiles, to be filled with `color` within `content_mask`.
     pub fn new(
         path: Path,
