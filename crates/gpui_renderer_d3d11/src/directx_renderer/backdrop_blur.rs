@@ -581,7 +581,7 @@ impl DirectXRenderer {
 
 #[cfg(test)]
 mod tests {
-    use crate::{DirectXDevices, DirectXRenderer};
+    use crate::{DirectXDevices, DirectXRenderer, directx_renderer::rgba_pixel};
     use gpui::{
         BackdropBlur, Background, Bounds, ContentMask, Corners, DevicePixels, Edges, HitboxId,
         Hsla, NativeViewId, PaintNativeView, Point, Quad, ScaledPixels, Scene, Size,
@@ -654,7 +654,7 @@ mod tests {
         let image = renderer
             .render_to_image(&scene, [0.0, 0.0, 0.0, 1.0])
             .expect("headless render succeeds");
-        let pixel = |x: u32| image.get_pixel(x, 50).0;
+        let pixel = |x: u32| rgba_pixel(&image, x, 50);
         assert_eq!(pixel(25)[..3], [0, 255, 0], "green over red, outside the blur");
         assert_eq!(pixel(130)[..3], [0, 0, 255], "the quad above the blur covers it");
         assert_eq!(pixel(175)[..3], [0, 0, 255]);
@@ -707,7 +707,7 @@ mod tests {
         let image = renderer
             .render_to_image(&scene, [0.0, 0.0, 0.0, 1.0])
             .expect("headless render succeeds");
-        let pixel = |x: u32| image.get_pixel(x, 50).0;
+        let pixel = |x: u32| rgba_pixel(&image, x, 50);
         assert_eq!(pixel(25), [0, 0, 0, 0], "beside the blur the view's hole is open");
         for x in 50..100 {
             let [red, green, blue, alpha] = pixel(x);

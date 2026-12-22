@@ -4678,6 +4678,7 @@ impl Window {
     /// Produces a new frame and assigns it to `rendered_frame`. To actually show
     /// the contents of the new [`Scene`], use [`Self::present`].
     pub fn draw(&mut self, cx: &mut App) -> ArenaClearNeeded {
+        crate::draw_start::draw_starts();
         let mut arena_clear_needed = self.draw_frame(cx);
         if mem::take(&mut self.view_retention.redraw_from_scratch) {
             // A view drawn deferred had to be built and could not be where
