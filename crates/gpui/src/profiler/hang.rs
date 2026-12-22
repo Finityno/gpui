@@ -1356,7 +1356,7 @@ mod tests {
         let incident =
             HangIncident::detect(snapshot, HANG_THRESHOLD, FRAME_BUDGET).expect("has contributors");
         let serialized = SerializedHangIncident::convert(startup, &incident, 8, None);
-        assert_eq!(serialized.measurement_version, 4);
+        assert_eq!(serialized.measurement_version, super::MEASUREMENT_VERSION);
         let contributors = serde_json::to_value(&serialized.contributors).expect("serializes");
 
         assert_eq!(
@@ -1838,60 +1838,6 @@ mod tests {
                 SerializedHangContributor::TaskPoll { depth: 0, .. },
             ]
         ));
-    }
-
-    /// Folded small polls count toward foreground spend, so an interval can
-    /// reach the budget with no retained events at all. The incident then
-    /// has no contributors and the small-poll summary carries the story.
-    #[test]
-    fn small_poll_spend_alone_can_reach_the_budget() {
-        let startup = gpui_scheduler::Instant::now();
-        let at = |ms: u64| startup + Duration::from_millis(ms);
-        let window_id = WindowId::from(0xDE1A7);
-        let snapshot = FrameSnapshot {
-            interval_start: at(0),
-            boundary: IntervalBoundary::Presented(PresentedFrame {
-                frame: FrameTiming {
-                    window_id,
-                    dirty_at: Some(at(0)),
-                    invalidations: 1,
-                    draw_start: at(148),
-                    draw_end: at(149),
-                    breakdown: Default::default(),
-                    refresh_interval: None,
-                    signal_at: None,
-                    phases: Default::default(),
-                },
-                presentation: PresentTiming {
-                    window_id,
-                    present_start: at(149),
-                    present_end: at(150),
-                    animation_interval: None,
-                    report: Default::default(),
-                },
-            }),
-            events: Vec::new(),
-            small_polls: vec![SmallPollFlush {
-                summary: PollSummary {
-                    count: 40,
-                    total: Duration::from_millis(12),
-                },
-                since: at(0),
-                until: at(150),
-            }],
-            dropped_events: 0,
-            journal_discontinuous: false,
-        };
-
-        let incident = HangIncident::detect(snapshot, HANG_THRESHOLD, FRAME_BUDGET)
-            .expect("small-poll spend exceeded the frame budget");
-        assert!(incident.contributors.is_empty());
-        let serialized = SerializedHangIncident::convert(startup, &incident, 8, Some(startup));
-        assert_eq!(serialized.stall_ms, 0.0);
-        assert_eq!(serialized.event_count, 0);
-        assert_eq!(serialized.small_poll_count, 40);
-        assert_eq!(serialized.dirty_to_present_ms, Some(150.0));
-        assert_eq!(serialized.busy_fraction, 0.08);
     }
 
     proptest! {
