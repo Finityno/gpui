@@ -1239,7 +1239,7 @@ impl Scene {
         if compare {
             self.compare_static_quads(previous);
         } else if put_off {
-            self.fruitless_comparisons = fruitless.saturating_add(1);
+            self.fruitless_comparisons = fruitless.wrapping_add(1);
         }
     }
 
@@ -1971,7 +1971,7 @@ impl Scene {
             return;
         }
         let Some(changed) = self.changed_since(old) else {
-            self.fruitless_comparisons = old.fruitless_comparisons.saturating_add(1);
+            self.fruitless_comparisons = old.fruitless_comparisons.wrapping_add(1);
             return;
         };
         let kept = old.rebuilds.len().saturating_sub(MAX_REBUILDS - 1);
@@ -3753,6 +3753,22 @@ mod tests {
             assert!(show(page(90., 200 + edit)).1, "edit {edit}");
         }
         assert!(!previous.rebuilt_damage(content, at, viewport, &mut Vec::new()), "nothing spans the gap");
+    }
+
+    #[test]
+    fn comparisons_put_off_for_ever_still_come_due() {
+        let mut previous = Scene::default();
+        previous.insert_primitive(opaque_quad());
+        previous.finish();
+        previous.fruitless_comparisons = u32::MAX - 2;
+        let known = (0..10).filter(|_| {
+            let mut next = Scene::default();
+            next.insert_primitive(opaque_quad());
+            next.finish_frame(&mut previous, true);
+            previous = std::mem::take(&mut next);
+            !previous.rebuilds.is_empty()
+        }).count();
+        assert!(known > 0);
     }
 
     /// Frames that animate are never compared, which costs nothing, so the
