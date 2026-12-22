@@ -6859,6 +6859,7 @@ mod backdrop_blur_memory_tests {
         const ALONE: &str = "GPUI_FROSTED_MEMORY_TEST_ALONE";
         if std::env::var_os(ALONE).is_none() {
             let test = std::thread::current().name().expect("tests run on named threads").to_owned();
+            #[expect(clippy::disallowed_methods, reason = "no executor runs here")]
             let output = std::process::Command::new(std::env::current_exe().expect("the test binary has a path"))
                 .args([test.as_str(), "--exact", "--nocapture", "--test-threads=1"])
                 .env(ALONE, "1")
