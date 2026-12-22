@@ -7489,7 +7489,19 @@ mod partial_present_tests {
         }
         let mut pulse = pulsing_scene();
         pulse.compare_static_quads(&old);
-        assert!(!pulse.rebuilt_damage(old.content_id(), old.last_advanced_at(), SIZE, &mut renderer.damage_rects));
+        assert!(!pulse.rebuilt_damage(old.content_id(), old.last_advanced_at(), SIZE, &mut renderer.damage_rects), "a blur came");
+        pulse.advance_time_animations();
+        let previous = target(&renderer);
+        draw(&mut renderer, &pulse, &previous, None);
+        let mut again = pulsing_scene();
+        again.compare_static_quads(&pulse);
+        again.advance_time_animations();
+        assert!(again.rebuilt_damage(pulse.content_id(), pulse.last_advanced_at(), SIZE, &mut renderer.damage_rects));
+        assert!(!renderer.damage_rects.is_empty(), "what pulses is drawn again");
+        let next = target(&renderer);
+        let partial = draw(&mut renderer, &again, &next, Some(&previous));
+        let reference = target(&renderer);
+        assert_eq!(partial, draw(&mut renderer, &again, &reference, None));
         Ok(())
     }
 
@@ -8322,6 +8334,7 @@ mod partial_present_tests {
     /// Text edited at random, drawn into surfaces of random age from what
     /// each still holds, shows what a whole frame would: also when a glyph
     /// is new to the atlas, and when it takes the place of one that left it.
+    /// A spinner turns and a caret blinks meanwhile, for some of the edits.
     #[test]
     fn edited_text_drawn_over_older_frames_matches_a_whole_frame() -> anyhow::Result<()> {
         use gpui::PlatformAtlas as _;
@@ -8341,7 +8354,16 @@ mod partial_present_tests {
             .collect();
         let mut old = Scene::default();
         let (mut partial_after_upload, mut reused, mut partial) = (0, 0, 0);
+        let (mut spinner, mut caret) = (None, None);
+        let (mut partial_spinning, mut partial_blinking) = (0, 0);
         for step in 0..600 {
+            match random.below(20) {
+                0 => spinner = Some((random.below(80) as f32, random.below(50) as f32)),
+                1 => caret = Some((random.below(90) as f32, random.below(50) as f32)),
+                2 => spinner = None,
+                3 => caret = None,
+                _ => {}
+            }
             let index = random.below(cells.len() as u32) as usize;
             let mut uploads = false;
             match random.below(8) {
@@ -8391,6 +8413,22 @@ mod partial_present_tests {
                     });
                 }
             }
+            // Short enough that no two presents show the same.
+            if let Some((x, y)) = spinner {
+                scene.insert_turning_sprite(gpui::MonochromeSprite {
+                    tile: glyph_of(&renderer, 0)?, bounds: rect(x, y, 9., 7.), content_mask: ContentMask { bounds: viewport },
+                    color: gpui::white(), effect: Default::default(),
+                    transformation: gpui::TransformationMatrix::unit(),
+                    rounded_clip: 0, clip_padding: 0, order: 0, pad: 0,
+                }, std::time::Duration::from_millis(37));
+            }
+            if let Some((x, y)) = caret {
+                let interval = std::time::Duration::from_millis(3);
+                scene.insert_opacity_cycled_quad(
+                    quad(rect(x, y, 2., 9.), gpui::white()),
+                    OpacityCycle::blink(interval, std::time::Instant::now()),
+                );
+            }
             let frosted = rect(60., 40., 30., 20.);
             scene.insert_backdrop_blur(BackdropBlur {
                 order: 0, blur_radius: ScaledPixels(2.), saturation: 1.4, opacity: 1., bounds: frosted,
@@ -8398,26 +8436,37 @@ mod partial_present_tests {
             });
             scene.finish();
             scene.compare_static_quads(&old);
-            scene.advance_time_animations();
-
-            let surface = random.below(3) as usize;
-            let held = surfaces[surface].1.replace(super::HeldFrame {
-                reuse_generation: Some(renderer.sprite_atlas.reuse_generation()),
-                content_id: scene.content_id(),
-                advanced_at: scene.last_advanced_at(),
-            });
-            let texture = surfaces[surface].0.clone();
-            let actual = if renderer.damage_since(held, &scene, SIZE) {
-                partial += 1;
-                partial_after_upload += usize::from(uploads);
-                draw_kept(&mut renderer, &scene, &texture)
-            } else {
-                draw(&mut renderer, &scene, &texture, None)
-            };
-            let full = draw(&mut renderer, &scene, &reference, None);
-            assert!(actual == full, "step {step}, damage {:?}", renderer.damage_rects);
+            for present in 0..1 + random.below(3) {
+                scene.restore_lifted_quads();
+                scene.advance_time_animations();
+                if random.below(2) == 0 {
+                    scene.lift_stepped_quads();
+                }
+                let surface = random.below(3) as usize;
+                let held = surfaces[surface].1.replace(super::HeldFrame {
+                    reuse_generation: Some(renderer.sprite_atlas.reuse_generation()),
+                    content_id: scene.content_id(),
+                    advanced_at: scene.last_advanced_at(),
+                });
+                let texture = surfaces[surface].0.clone();
+                let rebuilt = held.is_some_and(|held| held.content_id != scene.content_id());
+                let actual = if renderer.damage_since(held, &scene, SIZE) {
+                    partial += 1;
+                    partial_after_upload += usize::from(uploads);
+                    partial_spinning += usize::from(rebuilt && spinner.is_some());
+                    partial_blinking += usize::from(rebuilt && caret.is_some());
+                    draw_kept(&mut renderer, &scene, &texture)
+                } else {
+                    draw(&mut renderer, &scene, &texture, None)
+                };
+                let damage = renderer.damage_rects.clone();
+                let full = draw(&mut renderer, &scene, &reference, None);
+                assert!(actual == full, "step {step}, present {present}, damage {damage:?}");
+            }
             old = scene;
         }
+        assert!(partial_spinning > 100, "only {partial_spinning} rebuilt frames were drawn in part around a spinner");
+        assert!(partial_blinking > 100, "only {partial_blinking} rebuilt frames were drawn in part around a caret");
         assert!(partial > 100, "only {partial} frames were drawn in part");
         assert!(partial_after_upload > 20, "only {partial_after_upload} of them after an upload");
         assert!(reused > 20, "only {reused} glyphs took another's place");
