@@ -8350,7 +8350,8 @@ mod partial_present_tests {
     /// Text edited at random, drawn into surfaces of random age from what
     /// each still holds, shows what a whole frame would: also when a glyph
     /// is new to the atlas, and when it takes the place of one that left it.
-    /// A spinner turns and a caret blinks meanwhile, for some of the edits.
+    /// A spinner turns, a caret blinks and something fades in meanwhile, for
+    /// some of the edits.
     #[test]
     fn edited_text_drawn_over_older_frames_matches_a_whole_frame() -> anyhow::Result<()> {
         use gpui::PlatformAtlas as _;
@@ -8370,14 +8371,16 @@ mod partial_present_tests {
             .collect();
         let mut old = Scene::default();
         let (mut partial_after_upload, mut reused, mut partial) = (0, 0, 0);
-        let (mut spinner, mut caret) = (None, None);
-        let (mut partial_spinning, mut partial_blinking) = (0, 0);
+        let (mut spinner, mut caret, mut arriving) = (None, None, None);
+        let (mut partial_spinning, mut partial_blinking, mut partial_fading) = (0, 0, 0);
         for step in 0..600 {
             match random.below(20) {
                 0 => spinner = Some((random.below(80) as f32, random.below(50) as f32)),
                 1 => caret = Some((random.below(90) as f32, random.below(50) as f32)),
                 2 => spinner = None,
                 3 => caret = None,
+                4 => arriving = Some((random.below(80) as f32, random.below(50) as f32, std::time::Instant::now())),
+                5 => arriving = None,
                 _ => {}
             }
             let index = random.below(cells.len() as u32) as usize;
@@ -8429,6 +8432,10 @@ mod partial_present_tests {
                     });
                 }
             }
+            if let Some((x, y, since)) = arriving {
+                let fade = gpui::TimeTransition::new(since, std::time::Duration::from_millis(60)).opacity(0., 1.);
+                scene.insert_transitioned_quad(quad(rect(x, y, 13., 8.), gpui::green()), fade, 1.);
+            }
             // Short enough that no two presents show the same.
             if let Some((x, y)) = spinner {
                 scene.insert_turning_sprite(gpui::MonochromeSprite {
@@ -8471,6 +8478,7 @@ mod partial_present_tests {
                     partial_after_upload += usize::from(uploads);
                     partial_spinning += usize::from(rebuilt && spinner.is_some());
                     partial_blinking += usize::from(rebuilt && caret.is_some());
+                    partial_fading += usize::from(rebuilt && arriving.is_some());
                     draw_kept(&mut renderer, &scene, &texture)
                 } else {
                     draw(&mut renderer, &scene, &texture, None)
@@ -8483,6 +8491,7 @@ mod partial_present_tests {
         }
         assert!(partial_spinning > 100, "only {partial_spinning} rebuilt frames were drawn in part around a spinner");
         assert!(partial_blinking > 100, "only {partial_blinking} rebuilt frames were drawn in part around a caret");
+        assert!(partial_fading > 100, "only {partial_fading} rebuilt frames were drawn in part around something that fades");
         assert!(partial > 100, "only {partial} frames were drawn in part");
         assert!(partial_after_upload > 20, "only {partial_after_upload} of them after an upload");
         assert!(reused > 20, "only {reused} glyphs took another's place");

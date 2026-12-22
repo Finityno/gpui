@@ -1980,12 +1980,12 @@ impl Scene {
             }
             // Turning about its centre, the sprite stays inside the square
             // its corners sweep.
-            // A fixed affine transform has the same sweep on every tick.
-            // A concurrent transition can move its pivot between presents.
-            if painted != TransformationMatrix::unit() && !self.transitions.is_empty() {
+            // A fixed affine transform has the same sweep on every tick,
+            // unless a transition moves its pivot between presents.
+            let sprite = &self.monochrome_sprites[index as usize];
+            if painted != TransformationMatrix::unit() && self.travels(sprite.pad) {
                 return None;
             }
-            let sprite = &self.monochrome_sprites[index as usize];
             reached(&swept_by_turning(&sprite.bounds, painted), &sprite.content_mask);
         }
         for &index in &self.animated_quads {
@@ -2005,14 +2005,54 @@ impl Scene {
         Some(())
     }
 
+    /// Whether `transition`, or one it was pushed inside, moves what it
+    /// carries rather than only fading it.
+    fn travels(&self, mut transition: u32) -> bool {
+        while let Some(index) = (transition as usize).checked_sub(1) {
+            let SceneTransition { transition: own, parent, .. } = &self.transitions[index];
+            if own.from_offset != Point::default() || own.to_offset != Point::default() {
+                return true;
+            }
+            transition = *parent;
+        }
+        false
+    }
+
+    /// Everything that looks different from one present of this scene to
+    /// another: what loops, and what fades, such as arriving words. `None`
+    /// if a transition moves something, or if a loop has no bounds.
+    fn reached_over_time(
+        &self,
+        mut reached: impl FnMut(&Bounds<ScaledPixels>, &ContentMask<ScaledPixels>),
+    ) -> Option<()> {
+        self.swept_by_loops(&mut reached)?;
+        if self.rounded_clips.iter().any(|clip| self.travels(clip.transition)) {
+            return None;
+        }
+        for primitive in &self.transitioned {
+            if self.travels(primitive.transition) {
+                return None;
+            }
+            // One that turns while it fades has its sweep counted above.
+            if let TransitionTarget::MonochromeSprite { index, .. } = primitive.target
+                && self.monochrome_sprites[index as usize].effect.animation & ROTATION_ANIMATION != 0
+            {
+                continue;
+            }
+            let (extent, mask) = self.transitioned_extent(primitive)?;
+            reached(&extent, mask);
+        }
+        Some(())
+    }
+
     /// Works out where this scene draws something else than `old`, the one
     /// finished before it, for [`Self::rebuilt_damage`]: quads, text, images,
-    /// shadows, underlines and paths of scenes no transition moves. Compares
+    /// shadows, underlines and paths of scenes in which nothing travels. Compares
     /// the final draw streams before the old frame is recycled: no hashes,
     /// atlas ownership or borrowed scene data survive the comparison.
     ///
-    /// What loops, such as a spinner, looks different in every present and
-    /// so always counts as changed, across its whole sweep in both scenes.
+    /// What loops, such as a spinner, or fades looks different in every
+    /// present and so always counts as changed, wherever it is in both scenes.
     /// That holds for whichever present of `old` a surface shows, and for
     /// every later present of this scene.
     pub fn compare_static_quads(&mut self, old: &Self) {
@@ -2040,12 +2080,15 @@ impl Scene {
         let bounded = |scene: &Self| {
             scene.surfaces.is_empty()
                 && scene.native_views.is_empty()
-                && scene.transitions.is_empty()
-                && scene.swept_by_loops(|_, _| {}).is_some()
+                && scene.reached_over_time(|_, _| {}).is_some()
+        };
+        // Transitions are numbered anew in every scene, and none moves a clip.
+        let clips = |scene: &Self| {
+            scene.rounded_clips.iter().map(|clip| RoundedClipNode { transition: 0, ..*clip }).collect::<smallvec::SmallVec<[_; 8]>>()
         };
         bounded(self)
             && bounded(old)
-            && self.rounded_clips == old.rounded_clips
+            && clips(self) == clips(old)
             && self.backdrop_blurs == old.backdrop_blurs
     }
 
@@ -2055,13 +2098,16 @@ impl Scene {
     fn changed_since(&self, old: &Self) -> Option<Vec<Bounds<ScaledPixels>>> {
         let mut changed = ChangedBounds::default();
         for scene in [old, self] {
-            scene.swept_by_loops(|bounds, mask| changed.add(bounds, mask))?;
+            scene.reached_over_time(|bounds, mask| changed.add(bounds, mask))?;
         }
-        let loops = |quad: &Quad| quad.background.time_animation() != 0;
+        let loops = |quad: &Quad| {
+            quad.background.time_animation() != 0 || quad.background.time_transition() != 0
+        };
         changed.compare(&old.quads, &self.quads, |quad| quad.order, PartialEq::eq, loops, |quad| {
             Some((quad.bounds, &quad.content_mask))
         })?;
-        changed.compare(&old.shadows, &self.shadows, |shadow| shadow.order, PartialEq::eq, |_| false, |shadow| {
+        let fades = |shadow: &Shadow| shadow.pad != 0;
+        changed.compare(&old.shadows, &self.shadows, |shadow| shadow.order, PartialEq::eq, fades, |shadow| {
             Some((shadow.drawn_extent(), &shadow.content_mask))
         })?;
         changed.compare(
@@ -2069,7 +2115,7 @@ impl Scene {
             &self.underlines,
             |underline| underline.order,
             PartialEq::eq,
-            |_| false,
+            |underline| underline.clip_padding != 0,
             |underline| Some((underline.drawn_extent(), &underline.content_mask)),
         )?;
         changed.compare(
@@ -2080,7 +2126,7 @@ impl Scene {
             |_| false,
             |path| Some((path.paint.bounds, &path.paint.content_mask)),
         )?;
-        let loops = |sprite: &MonochromeSprite| sprite.effect.animation != 0;
+        let loops = |sprite: &MonochromeSprite| sprite.effect.animation != 0 || sprite.pad != 0;
         let (old_sprites, sprites) = without_common_bits(&old.monochrome_sprites, &self.monochrome_sprites, loops);
         changed.compare(
             old_sprites,
@@ -2093,7 +2139,7 @@ impl Scene {
                     .then_some((sprite.bounds, &sprite.content_mask))
             },
         )?;
-        let loops = |sprite: &SubpixelSprite| sprite.effect.animation != 0;
+        let loops = |sprite: &SubpixelSprite| sprite.effect.animation != 0 || sprite.pad != 0;
         let (old_sprites, sprites) = without_common_bits(&old.subpixel_sprites, &self.subpixel_sprites, loops);
         changed.compare(
             old_sprites,
@@ -2111,7 +2157,7 @@ impl Scene {
             &self.polychrome_sprites,
             |sprite| (sprite.order, sprite.tile.texture_id.index, sprite.tile.tile_id.0),
             PartialEq::eq,
-            |_| false,
+            |sprite| sprite.pad != 0,
             |sprite| Some((sprite.bounds, &sprite.content_mask)),
         )?;
         Some(changed.0)
@@ -2225,53 +2271,64 @@ impl Scene {
             let Some(back) = back(primitive.transition) else {
                 continue;
             };
-            let (extent, mask) = match primitive.target {
-                TransitionTarget::MonochromeSprite { index, .. } => {
-                    let sprite = &self.monochrome_sprites[index as usize];
-                    if sprite.transformation != TransformationMatrix::unit() {
-                        return false;
-                    }
-                    (sprite.bounds, &sprite.content_mask)
-                }
-                TransitionTarget::SubpixelSprite { index, .. } => {
-                    let sprite = &self.subpixel_sprites[index as usize];
-                    if sprite.transformation != TransformationMatrix::unit() {
-                        return false;
-                    }
-                    (sprite.bounds, &sprite.content_mask)
-                }
-                TransitionTarget::PolychromeSprite { index, .. } => {
-                    let sprite = &self.polychrome_sprites[index as usize];
-                    (sprite.bounds, &sprite.content_mask)
-                }
-                TransitionTarget::Underline { index, .. } => {
-                    let underline = &self.underlines[index as usize];
-                    (underline.drawn_extent(), &underline.content_mask)
-                }
-                TransitionTarget::Shadow { index, .. } => {
-                    let shadow = &self.shadows[index as usize];
-                    (shadow.drawn_extent(), &shadow.content_mask)
-                }
-                // A bouncing quad sweeps its whole cycle from where the
-                // transition rests it, at either time; its bounds hold
-                // this present's phase on top.
-                TransitionTarget::Quad { index, .. } => {
-                    let quad = &self.quads[index as usize];
-                    // `finish` lists the bouncing quads in quad order.
-                    let swept = self.quad_offset(quad).and_then(|offset| {
-                        let position = self
-                            .offset_quads
-                            .binary_search_by_key(&index, |offset_quad| offset_quad.index)
-                            .ok()?;
-                        Some(offset.swept(&quad.bounds, Some(self.offset_quads[position].rest_origin)))
-                    });
-                    let extent = swept.unwrap_or(quad.bounds);
-                    (extent, &quad.content_mask)
-                }
+            let Some((extent, mask)) = self.transitioned_extent(primitive) else {
+                return false;
             };
             push_both(extent, mask, back);
         }
         true
+    }
+
+    /// Where the latest advance has `primitive` drawing, or `None` for a
+    /// glyph or icon that is transformed.
+    fn transitioned_extent(
+        &self,
+        primitive: &TransitionedPrimitive,
+    ) -> Option<(Bounds<ScaledPixels>, &ContentMask<ScaledPixels>)> {
+        Some(match primitive.target {
+            TransitionTarget::MonochromeSprite { index, .. } => {
+                let sprite = &self.monochrome_sprites[index as usize];
+                if sprite.transformation != TransformationMatrix::unit() {
+                    return None;
+                }
+                (sprite.bounds, &sprite.content_mask)
+            }
+            TransitionTarget::SubpixelSprite { index, .. } => {
+                let sprite = &self.subpixel_sprites[index as usize];
+                if sprite.transformation != TransformationMatrix::unit() {
+                    return None;
+                }
+                (sprite.bounds, &sprite.content_mask)
+            }
+            TransitionTarget::PolychromeSprite { index, .. } => {
+                let sprite = &self.polychrome_sprites[index as usize];
+                (sprite.bounds, &sprite.content_mask)
+            }
+            TransitionTarget::Underline { index, .. } => {
+                let underline = &self.underlines[index as usize];
+                (underline.drawn_extent(), &underline.content_mask)
+            }
+            TransitionTarget::Shadow { index, .. } => {
+                let shadow = &self.shadows[index as usize];
+                (shadow.drawn_extent(), &shadow.content_mask)
+            }
+            // A bouncing quad sweeps its whole cycle from where the
+            // transition rests it, at either time; its bounds hold
+            // this present's phase on top.
+            TransitionTarget::Quad { index, .. } => {
+                let quad = &self.quads[index as usize];
+                // `finish` lists the bouncing quads in quad order.
+                let swept = self.quad_offset(quad).and_then(|offset| {
+                    let position = self
+                        .offset_quads
+                        .binary_search_by_key(&index, |offset_quad| offset_quad.index)
+                        .ok()?;
+                    Some(offset.swept(&quad.bounds, Some(self.offset_quads[position].rest_origin)))
+                });
+                let extent = swept.unwrap_or(quad.bounds);
+                (extent, &quad.content_mask)
+            }
+        })
     }
 
     /// Each transition's offset and opacity at `at`, composed with the
@@ -3864,7 +3921,8 @@ mod tests {
         };
         let easing = || {
             let mut scene = still();
-            assert!(scene.push_transition(rolling_in(gpui_scheduler::Instant::now())).is_some());
+            scene.insert_transitioned_quad(
+                opaque_quad(), rolling_in(gpui_scheduler::Instant::now()).transition, 1.);
             scene
         };
         let mut previous = still();
@@ -4080,14 +4138,30 @@ mod tests {
     #[derive(Clone, Debug)]
     enum Shown {
         /// A line of text, one layer, some of its glyphs subpixel ones.
-        Line { x: f32, y: f32, glyphs: Vec<u32>, hue: f32, underlined: bool, shimmers: bool },
-        Card { bounds: Bounds<ScaledPixels>, hue: f32, shadow: Option<bool>, motion: Option<Motion> },
+        Line { x: f32, y: f32, glyphs: Vec<u32>, hue: f32, underlined: bool, shimmers: bool, fading: usize },
+        Card { bounds: Bounds<ScaledPixels>, hue: f32, shadow: Option<bool>, motion: Option<Motion>, enters: Option<Entry> },
         Spinner { bounds: Bounds<ScaledPixels>, stretched: bool },
         Image { bounds: Bounds<ScaledPixels>, tile: u32 },
         Shape(PaintedPath),
         Frost(Bounds<ScaledPixels>),
         /// What the damage of a rebuild is not worked out for.
         Unbounded,
+    }
+
+    /// How a card comes in, once.
+    #[derive(Clone, Copy, Debug)]
+    enum Entry {
+        Fades,
+        /// Nothing bounds what this redraws.
+        Slides,
+    }
+
+    fn random_entry(rng: &mut impl rand::Rng) -> Option<Entry> {
+        match rng.random_range(0..40) {
+            0 => Some(Entry::Slides),
+            1..=4 => Some(Entry::Fades),
+            _ => None,
+        }
     }
 
     /// How a card moves for as long as it is shown.
@@ -4121,12 +4195,14 @@ mod tests {
                 hue: 0.2,
                 underlined: rng.random_bool(0.3),
                 shimmers: rng.random_bool(0.1),
+                fading: if rng.random_bool(0.2) { rng.random_range(1..4) } else { 0 },
             },
             6..=8 => Shown::Card {
                 bounds: rebuilt_rect(x, y, size(rng, 60), size(rng, 30)),
                 hue: 0.4,
                 shadow: rng.random_bool(0.4).then(|| rng.random_bool(0.5)),
                 motion: random_motion(rng),
+                enters: random_entry(rng),
             },
             9 => Shown::Image {
                 bounds: rebuilt_rect(x, y, size(rng, 20), size(rng, 20)),
@@ -4168,7 +4244,7 @@ mod tests {
             }
             3 if rng.random_bool(0.3) => shown.push(Shown::Unbounded),
             _ => match &mut shown[index] {
-                Shown::Line { x, glyphs, hue, underlined, shimmers, .. } => match rng.random_range(0..9) {
+                Shown::Line { x, glyphs, hue, underlined, shimmers, fading, .. } => match rng.random_range(0..10) {
                     // Typed, erased, or streamed onto the end.
                     0..=3 => {
                         let at = rng.random_range(0..=glyphs.len());
@@ -4180,12 +4256,14 @@ mod tests {
                     5 => *hue = rng.random_range(0..4) as f32 / 4.,
                     6 => *underlined = !*underlined,
                     7 => *shimmers = !*shimmers,
+                    8 => *fading = if rng.random_bool(0.2) { rng.random_range(1..4) } else { 0 },
                     _ => *x += 0.25,
                 },
-                Shown::Card { bounds, hue, shadow, motion } => match rng.random_range(0..4) {
+                Shown::Card { bounds, hue, shadow, motion, enters } => match rng.random_range(0..5) {
                     0 => *hue = rng.random_range(0..4) as f32 / 4.,
                     1 => bounds.origin.y.0 += rng.random_range(-6..6) as f32 / 2.,
                     2 => *motion = random_motion(rng),
+                    3 => *enters = random_entry(rng),
                     _ => *shadow = rng.random_bool(0.5).then(|| rng.random_bool(0.5)),
                 },
                 Shown::Spinner { bounds, .. } => bounds.origin.x.0 += rng.random_range(-6..6) as f32 / 2.,
@@ -4201,14 +4279,30 @@ mod tests {
         }
     }
 
+    /// Leaves nothing that animates but what blinks, which is then lifted.
+    fn only_blink(shown: &mut Vec<Shown>) {
+        shown.retain(|one| !matches!(one, Shown::Spinner { .. }));
+        for one in shown {
+            match one {
+                Shown::Line { shimmers, fading, .. } => (*shimmers, *fading) = (false, 0),
+                Shown::Card { motion, enters, .. } => {
+                    *enters = None;
+                    *motion = motion.filter(|motion| matches!(motion, Motion::Blinks));
+                }
+                _ => {}
+            }
+        }
+    }
+
     fn scene_of(shown: &[Shown]) -> Scene {
         let mut scene = Scene::default();
         // What is clipped draws nothing past here.
         let mask = ContentMask { bounds: rebuilt_rect(4., 4., 150., 88.) };
         let color = |hue| crate::hsla(hue, 1., 0.5, 0.8);
+        let fade = TimeTransition::new(gpui_scheduler::Instant::now(), std::time::Duration::from_secs(1)).opacity(0., 1.);
         for one in shown {
             match one {
-                Shown::Line { x, y, glyphs, hue, underlined, shimmers } => {
+                Shown::Line { x, y, glyphs, hue, underlined, shimmers, fading } => {
                     let shimmer = shimmers.then(|| scene.push_shimmer_animation(ShimmerAnimation {
                         period: std::time::Duration::from_secs(1),
                         hold: 0.,
@@ -4217,7 +4311,13 @@ mod tests {
                     }));
                     let width = glyphs.len() as f32 * 5.5;
                     scene.push_layer(rebuilt_rect(*x, *y, width, 9.));
+                    // The last ones arrived later, each on its own.
                     for (index, &tile) in glyphs.iter().enumerate() {
+                        if index + fading >= glyphs.len() {
+                            let fade = SceneTransition { transition: fade, scale_factor: 1., parent: 0 };
+                            let fade = scene.push_transition(fade).expect("few transitions");
+                            scene.set_current_transition(fade);
+                        }
                         let mut glyph = shimmering_glyph(0);
                         glyph.effect = SpriteEffect { animation: shimmer.unwrap_or(0), ..SpriteEffect::default() };
                         glyph.tile.tile_id = crate::TileId(tile);
@@ -4242,6 +4342,7 @@ mod tests {
                         }
                     }
                     if *underlined {
+                        // Under the last fade, if any.
                         scene.insert_primitive(Underline {
                             order: 0,
                             wave_thickness: ScaledPixels(1.),
@@ -4254,6 +4355,7 @@ mod tests {
                             clip_padding: 0,
                         });
                     }
+                    scene.set_current_transition(0);
                     scene.pop_layer();
                 }
                 Shown::Spinner { bounds, stretched } => {
@@ -4265,7 +4367,16 @@ mod tests {
                     }
                     scene.insert_monochrome_sprite(spinner);
                 }
-                Shown::Card { bounds, hue, shadow, motion } => {
+                Shown::Card { bounds, hue, shadow, motion, enters } => {
+                    if let Some(entry) = enters {
+                        let transition = match entry {
+                            Entry::Fades => fade,
+                            Entry::Slides => fade.offset(point(px(0.), px(10.)), Point::default()),
+                        };
+                        let entry = SceneTransition { transition, scale_factor: 1., parent: 0 };
+                        let entry = scene.push_transition(entry).expect("few transitions");
+                        scene.set_current_transition(entry);
+                    }
                     if let Some(inset) = *shadow {
                         scene.insert_primitive(Shadow {
                             order: 0,
@@ -4308,6 +4419,7 @@ mod tests {
                             scene.insert_primitive(quad);
                         }
                     }
+                    scene.set_current_transition(0);
                 }
                 Shown::Image { bounds, tile } => {
                     let mut tile_of = shimmering_glyph(0).tile;
@@ -4372,6 +4484,21 @@ mod tests {
                 let rest = scene.offset_quads.iter().find(|moving| moving.index == index).unwrap().rest_origin;
                 quad.bounds.origin = rest + offset.peak.map(|value| ScaledPixels((value.0 * rise).round()));
             }
+        }
+        for sprite in scene.monochrome_sprites.iter_mut().filter(|sprite| sprite.pad != 0) {
+            sprite.color.a = rng.random();
+        }
+        for sprite in scene.subpixel_sprites.iter_mut().filter(|sprite| sprite.pad != 0) {
+            sprite.color.a = rng.random();
+        }
+        for quad in scene.quads.iter_mut().filter(|quad| quad.background.time_transition() != 0) {
+            quad.border_color.a = rng.random();
+        }
+        for shadow in scene.shadows.iter_mut().filter(|shadow| shadow.pad != 0) {
+            shadow.color.a = rng.random();
+        }
+        for underline in scene.underlines.iter_mut().filter(|underline| underline.clip_padding != 0) {
+            underline.color.a = rng.random();
         }
         if rng.random_bool(0.5) {
             scene.lift_stepped_quads();
@@ -4467,17 +4594,27 @@ mod tests {
         let mut answered = [0usize; MAX_REBUILDS + 1];
         let mut refused = 0;
         // Of those answered, with something that loops; and with it lifted.
-        let (mut looping, mut lifted) = (0, 0);
+        let (mut looping, mut lifted, mut fading) = (0, 0, 0);
         for seed in 0..150u64 {
             let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
             let mut shown: Vec<Shown> = (0..rng.random_range(1..14)).map(|_| random_shown(&mut rng)).collect();
+            let only_blinks = seed % 4 == 0;
+            if only_blinks {
+                only_blink(&mut shown);
+            }
             let mut first = scene_of(&shown);
             advance_at_random(&mut first, &mut rng);
             let mut held = vec![(first.content_id(), first.last_advanced_at(), pixels_shown(&first))];
             let mut previous = first;
             for step in 0..24 {
                 for _ in 0..rng.random_range(0..3) {
+                    if shown.is_empty() {
+                        shown.push(random_shown(&mut rng));
+                    }
                     change_shown(&mut shown, &mut rng);
+                }
+                if only_blinks {
+                    only_blink(&mut shown);
                 }
                 let mut scene = scene_of(&shown);
                 scene.compare_static_quads(&previous);
@@ -4494,6 +4631,7 @@ mod tests {
                         }
                         answered[age + 1] += 1;
                         looping += usize::from(scene.has_looping_animations());
+                        fading += usize::from(!scene.transitioned.is_empty());
                         for (pixel, (now, then)) in pixels.iter().zip(old).enumerate() {
                             let at = point(
                                 DevicePixels((pixel % REBUILT_WIDTH) as i32),
@@ -4518,7 +4656,10 @@ mod tests {
                 previous = scene;
             }
         }
-        assert!(looping > 1000 && lifted > 100, "{looping} answers for scenes that loop, {lifted} presents lifted");
+        assert!(
+            looping > 1000 && fading > 1000 && lifted > 50,
+            "{looping} answers for scenes that loop, {fading} for ones that fade, {lifted} presents lifted",
+        );
         assert!(answered[1..].iter().all(|&count| count > 1000), "{answered:?}, refused {refused}");
         // What cannot be bounded, and what is older than the history.
         assert!(refused > 1000, "{answered:?}, refused {refused}");
