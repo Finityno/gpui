@@ -1945,21 +1945,23 @@ impl Scene {
             PaintedPath::draws_the_same,
             |path| Some((path.paint.bounds, &path.paint.content_mask)),
         )?;
+        let (old_sprites, sprites) = without_common_bits(&old.monochrome_sprites, &self.monochrome_sprites);
         changed.compare(
-            &old.monochrome_sprites,
-            &self.monochrome_sprites,
+            old_sprites,
+            sprites,
             |sprite| (sprite.order, sprite.tile.texture_id.index, sprite.tile.tile_id.0),
-            PartialEq::eq,
+            same_sprite,
             |sprite| {
                 (sprite.transformation == TransformationMatrix::unit())
                     .then_some((sprite.bounds, &sprite.content_mask))
             },
         )?;
+        let (old_sprites, sprites) = without_common_bits(&old.subpixel_sprites, &self.subpixel_sprites);
         changed.compare(
-            &old.subpixel_sprites,
-            &self.subpixel_sprites,
+            old_sprites,
+            sprites,
             |sprite| (sprite.order, sprite.tile.texture_id.index, sprite.tile.tile_id.0),
-            PartialEq::eq,
+            same_sprite,
             |sprite| {
                 (sprite.transformation == TransformationMatrix::unit())
                     .then_some((sprite.bounds, &sprite.content_mask))
@@ -2792,6 +2794,85 @@ fn without_common_ends<'a, T>(
     let start = old.iter().zip(new).take_while(|(old, new)| same(old, new)).count();
     let (old, new) = (&old[start..], &new[start..]);
     let end = old.iter().rev().zip(new.iter().rev()).take_while(|(old, new)| same(old, new)).count();
+    (&old[..old.len() - end], &new[..new.len() - end])
+}
+
+/// Glyph sprites, of which a frame has thousands, almost all of them where
+/// they were: comparing those a field at a time costs more than anything else
+/// in telling two scenes apart.
+///
+/// # Safety
+///
+/// Every byte of a value is initialized: the type is `repr(C)` and as large as
+/// its fields together, which leaves no room for padding.
+unsafe trait WithoutPadding: Copy {}
+
+const _: () = {
+    // Every field is made of 32-bit integers, floats and `repr(C)` enums.
+    assert!(size_of::<AtlasTile>() == 32);
+    assert!(size_of::<SpriteEffect>() == 64);
+    assert!(size_of::<MonochromeSprite>() == 184 && align_of::<MonochromeSprite>() == 4);
+    assert!(size_of::<SubpixelSprite>() == 184 && align_of::<SubpixelSprite>() == 4);
+};
+
+// SAFETY: its fields take 8 (order, pad), 32 (tile), 16 (bounds), 16 (mask),
+// 16 (color), 64 (effect), 24 (transformation) and 8 (clips) bytes, which are
+// the 184 it has.
+unsafe impl WithoutPadding for MonochromeSprite {}
+// SAFETY: as for `MonochromeSprite`, whose fields it has.
+unsafe impl WithoutPadding for SubpixelSprite {}
+
+fn same_sprite<T: WithoutPadding + PartialEq>(old: &T, new: &T) -> bool {
+    same_bits(std::slice::from_ref(old), std::slice::from_ref(new)) || old == new
+}
+
+fn words_of<T: WithoutPadding>(items: &[T]) -> &[u32] {
+    const { assert!(align_of::<T>() == align_of::<u32>() && size_of::<T>().is_multiple_of(4)) };
+    // SAFETY: the slice covers exactly the memory of `items`, borrowed for as
+    // long, which is aligned as a `u32` is and whose size is a multiple of
+    // one's, as asserted above. All of it is initialized by the contract of
+    // `WithoutPadding`, and any 32 bits are a `u32`.
+    unsafe { std::slice::from_raw_parts(items.as_ptr().cast(), size_of_val(items) / 4) }
+}
+
+/// Whether `old` and `new`, as many of each, are the same bits.
+fn same_bits<T: WithoutPadding>(old: &[T], new: &[T]) -> bool {
+    // Without stopping at the first difference, which lets the compiler take
+    // many words at once.
+    let words = words_of(old).iter().zip(words_of(new));
+    words.fold(0, |differing, (old, new)| differing | (old ^ new)) == 0
+}
+
+/// `old` and `new` without the items both start with, and both end with, bit
+/// for bit. Items that are equal and yet not the same bits stay.
+fn without_common_bits<'a, T: WithoutPadding>(
+    old: &'a [T],
+    new: &'a [T],
+) -> (&'a [T], &'a [T]) {
+    const TOGETHER: usize = 32;
+    let same = same_bits::<T>;
+    let shorter = old.len().min(new.len());
+    let mut start = 0;
+    while start + TOGETHER <= shorter
+        && same(&old[start..start + TOGETHER], &new[start..start + TOGETHER])
+    {
+        start += TOGETHER;
+    }
+    while start < shorter && same(&old[start..=start], &new[start..=start]) {
+        start += 1;
+    }
+    let (old, new) = (&old[start..], &new[start..]);
+    let shorter = shorter - start;
+    let mut end = 0;
+    let from_end = |items: &'a [T], end: usize, count: usize| {
+        &items[items.len() - end - count..items.len() - end]
+    };
+    while end + TOGETHER <= shorter && same(from_end(old, end, TOGETHER), from_end(new, end, TOGETHER)) {
+        end += TOGETHER;
+    }
+    while end < shorter && same(from_end(old, end, 1), from_end(new, end, 1)) {
+        end += 1;
+    }
     (&old[..old.len() - end], &new[..new.len() - end])
 }
 
@@ -3951,6 +4032,43 @@ mod tests {
         scene.compare_static_quads(&old);
         assert!(scene.rebuilt_damage(old.content_id(), old.last_advanced_at(), viewport, &mut damage));
         assert!(!scene.rebuilt_damage(old.content_id(), None, viewport, &mut damage));
+    }
+
+    /// What is left of two lists of glyphs without the bits they share at
+    /// both ends is what comparing them one by one leaves.
+    #[test]
+    fn glyphs_share_their_bits_where_they_are_equal() {
+        use rand::{Rng, SeedableRng};
+        let glyph = |tile: u32| {
+            let mut glyph = shimmering_glyph(0);
+            glyph.tile.tile_id = crate::TileId(tile);
+            glyph
+        };
+        for seed in 0..400u64 {
+            let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
+            let old = (0..rng.random_range(0..150)).map(|_| glyph(rng.random_range(0..3))).collect::<Vec<_>>();
+            let mut new = old.clone();
+            for _ in 0..rng.random_range(0..3) {
+                let at = rng.random_range(0..=new.len());
+                match rng.random_range(0..4) {
+                    0 => new.insert(at, glyph(rng.random_range(0..3))),
+                    1 if at < new.len() => _ = new.remove(at),
+                    2 if at < new.len() => new[at].clip_padding += 1,
+                    3 => new.truncate(at),
+                    _ => {}
+                }
+            }
+            let left = without_common_bits(&old, &new);
+            assert_eq!(left, without_common_ends(&old, &new, PartialEq::eq), "seed {seed}");
+        }
+        // Equal, and yet not the same bits: kept, for the comparison to find.
+        let mut negative = glyph(0);
+        negative.bounds.origin.x = ScaledPixels(-0.);
+        let mut positive = negative;
+        positive.bounds.origin.x = ScaledPixels(0.);
+        assert_eq!(negative, positive);
+        let (old, new) = without_common_bits(std::slice::from_ref(&negative), std::slice::from_ref(&positive));
+        assert_eq!((old.len(), new.len()), (1, 1));
     }
 
     /// Sorting keys and permuting in place gives what a stable sort by the
