@@ -2405,7 +2405,7 @@ impl Window {
                     #[cfg(feature = "profiler")]
                     profiler::journal::record_frame_skipped(
                         window_id,
-                        Instant::now(),
+                        clock.now(),
                         if inactive_without_high_rate_input
                             && inactive_frame_interval == min_frame_interval
                         {
@@ -2945,7 +2945,7 @@ impl Window {
             input_rate_tracker,
             interactive_until: None,
             #[cfg(feature = "profiler")]
-            window_profiler: profiler::WindowProfiler::new(handle.window_id())?,
+            window_profiler: profiler::WindowProfiler::with_clock(handle.window_id(), clock)?,
             #[cfg(feature = "profiler")]
             draw_clock: draw_profile::DrawClock::new(),
             #[cfg(feature = "profiler")]
@@ -5016,7 +5016,7 @@ impl Window {
         #[cfg(feature = "profiler")]
         let _foreground_turn = profiler::journal::foreground_turn();
         #[cfg(feature = "profiler")]
-        let present_start = Instant::now();
+        let present_start = self.window_profiler.now();
         let atlas_frame_before_draw = self.sprite_atlas.frame_index();
         self.rendered_frame.scene.advance_time_animations();
         // A transition that has landed stops asking for frames here, since
@@ -5065,8 +5065,11 @@ impl Window {
             self.needs_present.set(true);
             self.last_present_at.set(previous_present_at);
             #[cfg(feature = "profiler")]
-            self.window_profiler
-                .record_deferred_present(present_start, Instant::now(), report);
+            self.window_profiler.record_deferred_present(
+                present_start,
+                self.window_profiler.now(),
+                report,
+            );
             return;
         }
         self.retired_tile_redraw_deferred = false;
@@ -5231,7 +5234,7 @@ impl Window {
         frame_work::add_elapsed(&mut self.frame_work.stats.build_time, build_started_at);
         let prepaint_started_at = self.frame_work.clock();
         #[cfg(feature = "profiler")]
-        let prepaint_start = Instant::now();
+        let prepaint_start = self.window_profiler.now();
         self.layout_engine
             .as_mut()
             .unwrap()
@@ -5276,7 +5279,7 @@ impl Window {
         self.mark_draw_phase(draw_profile::DrawClockPhase::Paint);
         let paint_started_at = self.frame_work.clock();
         #[cfg(feature = "profiler")]
-        let paint_start = Instant::now();
+        let paint_start = self.window_profiler.now();
         self.invalidator.set_phase(DrawPhase::Paint);
         root_element.paint(self, cx);
 
@@ -7514,7 +7517,7 @@ impl Window {
         self.invalidator.debug_assert_prepaint();
 
         #[cfg(feature = "profiler")]
-        let layout_started_at = self.draw_clock.begin_layout();
+        let layout_started_at = self.draw_clock.begin_layout(|| self.window_profiler.now());
         let started_at = self.frame_work.clock();
         let mut layout_engine = self.layout_engine.take().unwrap();
         if cx.view_retention() {
@@ -7671,10 +7674,11 @@ impl Window {
     ) -> R {
         self.rendered_entity_stack.push(id);
         #[cfg(feature = "profiler")]
-        self.view_timer.enter();
+        self.view_timer.enter(|| self.window_profiler.now());
         let result = f(self);
         #[cfg(feature = "profiler")]
-        self.view_timer.exit(id, view_name);
+        self.view_timer
+            .exit(id, view_name, || self.window_profiler.now());
         self.rendered_entity_stack.pop();
         result
     }
