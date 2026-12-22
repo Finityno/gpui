@@ -445,6 +445,8 @@ struct ViewRecording {
     hitboxes_start: u64,
     /// The view being prepainted.
     view: Option<EntityId>,
+    /// Whether it is a cached view, whose writes to itself are watched.
+    watched: bool,
     writes_start: Writes,
     /// [`ViewRetention::mask_reads`] as it began.
     mask_reads_start: u64,
@@ -1690,6 +1692,7 @@ impl Window {
     ) -> ViewRecording {
         let layout_scope = self.layout_keys.prepaint_scope();
         let start = self.prepaint_index();
+        let cached = source.cached;
         let views = &mut self.next_frame.retained_views;
         let index = (!views.by_id.contains_key(id)).then(|| {
             let index = views.push(ViewRecord {
@@ -1739,15 +1742,21 @@ impl Window {
             .map_or(0, |engine| engine.record_claimed_keys());
         let retention = &mut self.view_retention;
         retention.open_recordings += 1;
+        let dependencies = cx.begin_recording_dependencies();
+        let view = self.rendered_entity_stack.last().copied();
+        if cached && let Some(view) = view {
+            cx.watch_own_writes(view);
+        }
         ViewRecording {
             index,
-            dependencies: cx.begin_recording_dependencies(),
+            dependencies,
             layout_keys,
             nested_keys: retention.nested_keys.len(),
             hovers_start: retention.hovers.len(),
             hover_nested: retention.hover_nested.len(),
             hitboxes_start: self.next_hitbox_id.0,
-            view: self.rendered_entity_stack.last().copied(),
+            view,
+            watched: cached,
             writes_start: Writes::now(cx),
             mask_reads_start: retention.mask_reads.get(),
         }
@@ -1762,10 +1771,7 @@ impl Window {
         cx: &mut App,
     ) -> Option<usize> {
         let prepaint_layout_keys = self.finish_own_keys(recording.layout_keys, recording.nested_keys);
-        if let Some(view) = recording.view
-            && let Some(index) = recording.index
-            && self.next_frame.retained_views.records[index].source.cached
-        {
+        if recording.watched && let Some(view) = recording.view {
             cx.settle_own_writes(&recording.dependencies, view);
         }
         let dependencies = cx.finish_recording_dependencies(recording.dependencies);
@@ -2728,7 +2734,7 @@ impl Window {
             && (self.layout_engine.as_ref().is_some_and(|engine| {
                 engine.layout_writes() == writes_before
                     && !engine.needs_layout(layout_id)
-                    && !engine.laid_out_elsewhere()
+                    && !engine.laid_out_elsewhere(layout_id)
             }) || self.lay_out_again_in_place(layout_id, bounds, cx));
         if unchanged {
             element.prepaint(self, cx);

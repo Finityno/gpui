@@ -47,10 +47,11 @@ pub(crate) struct TaffyLayoutEngine {
     /// them at the origin, and the element offset they are prepainted at
     /// places them, so their bounds do not add their parents' origins.
     detached_layouts: FxHashSet<LayoutId>,
-    /// Where nodes are drawn that [`Self::lay_out_again_in_place`] left
-    /// somewhere else, until they are laid out where they are drawn or drawn
-    /// where they are laid out.
-    drawn_layouts: FxHashMap<LayoutId, [f32; 4]>,
+    /// Where the nodes of a tree, by its root, are drawn, if
+    /// [`Self::lay_out_again_in_place`] left some of them somewhere else and
+    /// the tree was not laid out where it is drawn, or drawn where it is laid
+    /// out, since.
+    drawn_layouts: FxHashMap<LayoutId, FxHashMap<LayoutId, [f32; 4]>>,
     layout_bounds_scratch_space: Vec<LayoutId>,
     /// Nodes the last cleared frame held, and the most any frame has held
     /// since the tree was last built. `TaffyTree::clear` empties its node
@@ -279,8 +280,8 @@ impl TaffyLayoutEngine {
         let detached = self.taffy.parent(id.0).is_some();
         if detached {
             self.detached_layouts.insert(id);
-        } else if self.drawn_layouts.contains_key(&id) {
-            self.drawn_layouts.clear();
+        } else {
+            self.drawn_layouts.remove(&id);
         }
         if !self.computed_layouts.insert(id) || detached {
             let stack = &mut self.layout_bounds_scratch_space;
@@ -521,10 +522,10 @@ impl TaffyLayoutEngine {
         !self.detached_layouts.is_empty()
     }
 
-    /// Whether a tree holds layouts it is not drawn at, left by a
-    /// [`Self::lay_out_again_in_place`] that moved something.
-    pub(crate) fn laid_out_elsewhere(&self) -> bool {
-        !self.drawn_layouts.is_empty()
+    /// Whether the tree `id` is in holds layouts it is not drawn at, left by
+    /// a [`Self::lay_out_again_in_place`] that moved something.
+    pub(crate) fn laid_out_elsewhere(&self, id: LayoutId) -> bool {
+        !self.drawn_layouts.is_empty() && self.drawn_layouts.contains_key(&self.tree_root(id))
     }
 
     /// Lays the tree rooted at `root` out again in `available_space`, after
@@ -543,18 +544,21 @@ impl TaffyLayoutEngine {
         cx: &mut App,
     ) -> bool {
         let mut drawn = self.layouts_around(root, inside);
-        for (id, layout) in &mut drawn {
-            if let Some(drawn) = self.drawn_layouts.get(id) {
-                *layout = *drawn;
+        if let Some(drawn_layouts) = self.drawn_layouts.get(&root) {
+            for (id, layout) in &mut drawn {
+                if let Some(drawn) = drawn_layouts.get(id) {
+                    *layout = *drawn;
+                }
             }
         }
         self.lay_out_again(root, available_space, window, cx);
         let in_place = self.layouts_around(root, inside) == drawn;
         if in_place {
-            self.drawn_layouts.clear();
+            self.drawn_layouts.remove(&root);
         } else {
+            let drawn_layouts = self.drawn_layouts.entry(root).or_default();
             for (id, layout) in drawn {
-                self.drawn_layouts.entry(id).or_insert(layout);
+                drawn_layouts.entry(id).or_insert(layout);
             }
         }
         in_place

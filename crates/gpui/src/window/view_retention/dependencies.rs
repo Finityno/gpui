@@ -346,6 +346,8 @@ pub(crate) struct EntityAccessLog {
     /// the window draws.
     write_generation: u64,
     written_at: FxHashMap<EntityId, u64>,
+    /// The cached views being drawn, innermost last.
+    cached_views: Vec<CachedViewWrites>,
     /// Counts the writes while the window draws that keep the view drawing
     /// them in place (see `stays_put`): all of them but writes to an entity
     /// the views being drawn said they do not depend on, which a view drawn
@@ -362,6 +364,15 @@ pub(crate) struct EntityAccessLog {
     /// The entity asked something by the platform (a text input's selection,
     /// say), whose update does not count as a change unless it notifies.
     queried: Option<EntityId>,
+}
+
+/// Who wrote a cached view as it is drawn.
+struct CachedViewWrites {
+    view: EntityId,
+    /// How many recordings are open while it is drawn and nothing in it is.
+    recordings: usize,
+    /// Whether a view nested in it wrote it.
+    nested: bool,
 }
 
 impl EntityAccessLog {
@@ -532,6 +543,12 @@ pub(crate) fn note_update(entities: &mut EntityMap, entity_id: EntityId) {
                 }
                 log.write_generation += 1;
                 log.written_at.insert(entity_id, log.write_generation);
+                let recordings = log.recordings.get();
+                for cached in &mut log.cached_views {
+                    if cached.view == entity_id && cached.recordings != recordings {
+                        cached.nested = true;
+                    }
+                }
             }
         }
     }
@@ -815,13 +832,33 @@ impl App {
         }
     }
 
+    /// Begins telling the writes `view`, a cached view whose recording just
+    /// began, makes to itself from the ones the views nested in it make,
+    /// until [`Self::settle_own_writes`].
+    pub(crate) fn watch_own_writes(&mut self, view: EntityId) {
+        let log = &mut self.entities.access_log;
+        let recordings = log.recordings.get();
+        log.cached_views.push(CachedViewWrites {
+            view,
+            recordings,
+            nested: false,
+        });
+    }
+
     /// Takes the reads `view` made of itself since `recording` began, outside
     /// the views nested in it, as made now: writing itself as it is drawn (a
     /// list's processor updates the view to build its rows) then does not
     /// count as a change to it. For a cached view, which is drawn again until
-    /// it is notified whatever it does to itself without saying so.
+    /// it is notified whatever it does to itself without saying so. A view
+    /// nested in it that wrote it did change what it read, so then its reads
+    /// stay where they were.
     pub(crate) fn settle_own_writes(&mut self, recording: &DependencyRecording, view: EntityId) {
         let log = &mut self.entities.access_log;
+        let watched = log.cached_views.pop();
+        debug_assert!(watched.as_ref().is_some_and(|watched| watched.view == view));
+        if watched.is_none_or(|watched| watched.nested) {
+            return;
+        }
         let Some(&written_at) = log.written_at.get(&view) else {
             return;
         };

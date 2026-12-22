@@ -82,6 +82,7 @@ renames **Unreleased** to the version and date, and starts a new empty
 ### Changed
 
 - gpui: Update `taffy` from 0.16.1 to 0.17, whose flexbox fixes can change some layouts: a container gets the same size when it is measured as when it is laid out, an item that does not grow no longer adds a positive contribution to the container's max-content size, wrapped stretch items are measured against the definite cross space, and the gap is no longer subtracted twice when flex factors sum to less than one.
+- gpui: With view retention on, draw a cached view again around the views nested in it that changed instead of building all of it.
 - gpui_platform_macos: Prefetch a Metal drawable when the display link has another frame pending and return it when demand stops.
 - gpui_platform_apple: Generate four vertices per rectangular instance and remove the shared corner buffer.
 - gpui_platform_apple: Upload fewer glyphs on repeated partial presents.
@@ -111,6 +112,7 @@ renames **Unreleased** to the version and date, and starts a new empty
 
 ### Fixed
 
+- gpui: With view retention on, a view drawn again around its nested views no longer keeps one of them hovered after it scrolled away from the pointer.
 - `gpui`: Lists apply every scroll event in order between two paints, so a zero-distance event or a reversal no longer drops the movement before it.
 - `gpui`: Standalone modifier taps are cancelled by pointer input, caps lock and window activation.
 - `gpui`: `active` styles apply to elements with no other mouse interactivity, an explicit image aspect ratio sizes the automatic axis, and an animation with no duration renders once.

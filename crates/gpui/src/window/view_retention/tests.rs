@@ -6127,3 +6127,84 @@ fn a_view_growing_in_a_cached_pane_builds_what_it_moves() {
         }
     }
 }
+
+/// A cached view showing a count that a view nested in it writes, without
+/// notifying, after it read it.
+struct CountedPane {
+    count: usize,
+    counter: Entity<PaneCounter>,
+}
+
+struct PaneCounter {
+    pane: crate::WeakEntity<CountedPane>,
+    count: usize,
+}
+
+impl Render for PaneCounter {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let count = self.count;
+        if let Some(pane) = self.pane.upgrade() {
+            pane.update(cx, |pane, _| pane.count = count);
+        }
+        div().w(px(5.)).h(px(5.)).bg(PALETTE[0])
+    }
+}
+
+impl Render for CountedPane {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .size_full()
+            .child(div().w(px(10. + self.count as f32)).h(px(5.)).bg(PALETTE[1]))
+            .child(self.counter.clone())
+    }
+}
+
+struct CountedHost {
+    pane: Entity<CountedPane>,
+}
+
+impl Render for CountedHost {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .size_full()
+            .child(self.pane.clone().cached(StyleRefinement::default().w(px(100.)).h(px(100.))))
+    }
+}
+
+/// A cached view writing itself is no change to it, but a view nested in it
+/// that wrote it after it was read is: it is built with what was written on
+/// the next frame.
+#[test]
+fn a_cached_view_a_nested_view_wrote_is_built() {
+    let mut cx = TestAppContext::single();
+    cx.update(|cx| cx.set_view_retention(true));
+    let window = cx.add_window(|_, cx| CountedHost {
+        pane: cx.new(|cx| {
+            let pane = cx.weak_entity();
+            CountedPane {
+                count: 0,
+                counter: cx.new(|_| PaneCounter { pane, count: 0 }),
+            }
+        }),
+    });
+    let mut widths = |cx: &mut TestAppContext| {
+        cx.update_window(window.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+            let quads = &window.rendered_frame.scene.quads;
+            quads.iter().map(|quad| quad.bounds.size.width.0 / window.scale_factor()).collect::<Vec<_>>()
+        })
+        .unwrap()
+    };
+    for _ in 0..3 {
+        widths(&mut cx);
+    }
+    let counter = window
+        .read_with(&cx, |host, cx| host.pane.read(cx).counter.clone())
+        .unwrap();
+    counter.update(&mut cx, |counter, cx| {
+        counter.count = 7;
+        cx.notify();
+    });
+    widths(&mut cx);
+    assert!(widths(&mut cx).contains(&17.), "{:?}", widths(&mut cx));
+}
