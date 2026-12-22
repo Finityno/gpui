@@ -2252,14 +2252,47 @@ impl From<RenderImageParams> for AtlasKey {
 /// views when its retained scene is older than this and so may still name them.
 pub const ATLAS_TILE_MAX_IDLE_FRAMES: u64 = 600;
 
+/// CPU-side information stored with a sprite atlas allocation.
+#[derive(Clone, Copy)]
+pub struct AtlasEntry {
+    /// The allocation used by the renderer.
+    pub tile: AtlasTile,
+    /// Original SVG dimensions, if supplied when the tile was built.
+    pub svg_size: Option<Size<f32>>,
+}
+
 #[expect(missing_docs)]
 pub trait PlatformAtlas {
+    /// Maximum supported tile width or height, in device pixels.
+    fn max_texture_dimension(&self) -> DevicePixels {
+        DevicePixels(i32::MAX)
+    }
+
     /// The builder runs with the atlas mutably borrowed and must not re-enter the same atlas.
     fn get_or_insert_with<'a>(
         &self,
         key: AtlasKey,
         build: &mut dyn FnMut() -> Result<Option<(Size<DevicePixels>, Cow<'a, [u8]>)>>,
     ) -> Result<Option<AtlasTile>>;
+
+    /// Cache an SVG mask together with its intrinsic dimensions. The builder must not
+    /// re-enter the atlas. Backends using the default re-read SVG dimensions on hits.
+    fn get_or_insert_svg_with(
+        &self,
+        key: RenderSvgParams,
+        build: &mut dyn FnMut() -> Result<Option<crate::SvgAlphaMask>>,
+    ) -> Result<Option<AtlasEntry>> {
+        let mut svg_size = None;
+        let tile = self.get_or_insert_with(key.into(), &mut || {
+            let Some(mask) = build()? else {
+                return Ok(None);
+            };
+            svg_size = Some(mask.intrinsic_size);
+            Ok(Some((mask.size, Cow::Owned(mask.bytes))))
+        })?;
+        Ok(tile.map(|tile| AtlasEntry { tile, svg_size }))
+    }
+
     fn remove(&self, key: &AtlasKey);
 
     /// Advances the atlas's frame counter and records every tile `scene` references
@@ -2356,7 +2389,7 @@ impl AtlasInvalidationFlag {
 
 #[doc(hidden)]
 pub struct AtlasState<Backend> {
-    tiles_by_key: FxHashMap<AtlasKey, AtlasTile>,
+    tiles_by_key: FxHashMap<AtlasKey, AtlasEntry>,
     /// Every live tile, grouped by the page it sits on, with the frame it was
     /// last drawn. Ordered so `retire_unused` can walk the pages round-robin.
     pages: BTreeMap<AtlasPageKey, AtlasPage>,
@@ -2531,12 +2564,33 @@ impl<Backend: AtlasBackend> AtlasState<Backend> {
         key: AtlasKey,
         build: &mut dyn FnMut() -> Result<Option<(Size<DevicePixels>, Cow<'a, [u8]>)>>,
     ) -> Result<Option<AtlasTile>> {
-        if let Some(tile) = self.tiles_by_key.get(&key).copied() {
-            self.touch(tile);
-            return Ok(Some(tile));
+        let entry = self.get_or_insert_entry(key, || {
+            Ok(build()?.map(|(size, bytes)| (size, bytes, None)))
+        })?;
+        Ok(entry.map(|entry| entry.tile))
+    }
+
+    pub fn get_or_insert_svg_with(
+        &mut self,
+        key: RenderSvgParams,
+        build: &mut dyn FnMut() -> Result<Option<crate::SvgAlphaMask>>,
+    ) -> Result<Option<AtlasEntry>> {
+        self.get_or_insert_entry(key.into(), || {
+            Ok(build()?.map(|mask| (mask.size, Cow::Owned(mask.bytes), Some(mask.intrinsic_size))))
+        })
+    }
+
+    fn get_or_insert_entry<'a>(
+        &mut self,
+        key: AtlasKey,
+        build: impl FnOnce() -> Result<Option<(Size<DevicePixels>, Cow<'a, [u8]>, Option<Size<f32>>)>>,
+    ) -> Result<Option<AtlasEntry>> {
+        if let Some(entry) = self.tiles_by_key.get(&key).copied() {
+            self.touch(entry.tile);
+            return Ok(Some(entry));
         }
         profiling::scope!("new tile");
-        let Some((size, bytes)) = build()? else {
+        let Some((size, bytes, svg_size)) = build()? else {
             return Ok(None);
         };
         let is_image = matches!(key, AtlasKey::Image(_));
@@ -2544,14 +2598,15 @@ impl<Backend: AtlasBackend> AtlasState<Backend> {
             .backend
             .insert(key.texture_kind(), is_image, size, &bytes)?;
         self.record(tile, key.clone());
-        self.tiles_by_key.insert(key, tile);
-        Ok(Some(tile))
+        let entry = AtlasEntry { tile, svg_size };
+        self.tiles_by_key.insert(key, entry);
+        Ok(Some(entry))
     }
 
     pub fn remove(&mut self, key: &AtlasKey) {
-        if let Some(tile) = self.tiles_by_key.remove(key) {
-            self.forget(tile);
-            self.backend.remove(tile);
+        if let Some(entry) = self.tiles_by_key.remove(key) {
+            self.forget(entry.tile);
+            self.backend.remove(entry.tile);
             if matches!(key, AtlasKey::Glyph(_)) {
                 self.glyphs_invalidated.mark();
             }
@@ -2610,9 +2665,9 @@ impl<Backend: AtlasBackend> AtlasState<Backend> {
 
     pub fn remove_where(&mut self, mut predicate: impl FnMut(&AtlasKey) -> bool) {
         let mut removed = Vec::new();
-        self.tiles_by_key.retain(|key, tile| {
+        self.tiles_by_key.retain(|key, entry| {
             if predicate(key) {
-                removed.push((matches!(key, AtlasKey::Glyph(_)), *tile));
+                removed.push((matches!(key, AtlasKey::Glyph(_)), entry.tile));
                 false
             } else {
                 true
@@ -2704,6 +2759,14 @@ impl AtlasBackend for HeadlessAtlasBackend {
 }
 
 impl PlatformAtlas for HeadlessAtlas {
+    fn get_or_insert_svg_with(
+        &self,
+        key: RenderSvgParams,
+        build: &mut dyn FnMut() -> Result<Option<crate::SvgAlphaMask>>,
+    ) -> Result<Option<AtlasEntry>> {
+        self.state.borrow_mut().get_or_insert_svg_with(key, build)
+    }
+
     fn get_or_insert_with<'a>(
         &self,
         key: AtlasKey,

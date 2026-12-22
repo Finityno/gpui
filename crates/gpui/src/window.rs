@@ -19,7 +19,7 @@ use crate::{
     MouseMoveEvent, MouseUpEvent, NativeMenuItem, OffsetCycle, OpacityCycle, PaintedPath, Path,
     PathHash, Pixels, PlatformAtlas, PlatformDisplay, PlatformInput, PlatformInputHandler,
     PlatformWindow, Point, PolychromeSprite, PresentOutcome, Priority, PromptButton, PromptLevel,
-    Quad, Render, RenderGlyphParams, RenderImage, RenderImageParams, RenderSvgParams, Replay,
+    Quad, Render, RenderGlyphParams, RenderImage, RenderSvgParams, Replay,
     ResizeEdge, Rgba, SMOOTH_SVG_SCALE_FACTOR, SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y,
     ScaledPixels, Scene, Shadow, SharedString, Size, SpriteEffect, StrikethroughStyle, Style,
     Subscription, SystemWindowTab, SystemWindowTabController, Task,
@@ -1269,9 +1269,7 @@ impl Frame {
             images: self
                 .painted_images
                 .iter()
-                .map(|image| match image {
-                    ImageTileKey::Frame(params) => (params.image_id, params.frame_index),
-                })
+                .map(|image| image.frame_id())
                 .collect(),
             mouse_listeners: self.mouse_listeners.len(),
         }
@@ -6959,38 +6957,40 @@ impl Window {
         let element_opacity = self.element_opacity();
         let snapped_bounds = self.snap_bounds(bounds);
 
-        let params = RenderSvgParams {
-            path,
-            size: snapped_bounds.size.map(|pixels| {
-                DevicePixels::from((pixels.0 * SMOOTH_SVG_SCALE_FACTOR).ceil() as i32)
-            }),
-        };
-
+        let mask_size = snapped_bounds
+            .size
+            .map(|pixels| DevicePixels::from((pixels.0 * SMOOTH_SVG_SCALE_FACTOR).ceil() as i32));
         let key = RenderSvgParams {
-            path: content.atlas_path(&params.path),
-            size: params.size,
+            path: content.atlas_path(&path),
+            size: mask_size,
         };
-        let Some(tile) = self.sprite_atlas.get_or_insert_with(key.into(), &mut || {
-            let Some((size, bytes)) = cx.svg_renderer.render_alpha_mask(&params, content)? else {
-                return Ok(None);
-            };
-            Ok(Some((size, Cow::Owned(bytes))))
+        let max_dimension = self.sprite_atlas.max_texture_dimension();
+        let Some(entry) = self.sprite_atlas.get_or_insert_svg_with(key, &mut || {
+            cx.svg_renderer.with_svg(&path, content, |svg| {
+                svg.render_alpha_mask(mask_size, max_dimension)
+            })
         })?
         else {
             return Ok(());
         };
-        let content_mask = self.snapped_content_mask();
-        let svg_bounds = Bounds {
-            origin: snapped_bounds.center()
-                - Point::new(
-                    ScaledPixels(tile.bounds.size.width.0 as f32 / SMOOTH_SVG_SCALE_FACTOR / 2.),
-                    ScaledPixels(tile.bounds.size.height.0 as f32 / SMOOTH_SVG_SCALE_FACTOR / 2.),
-                ),
-            size: tile
-                .bounds
-                .size
-                .map(|value| ScaledPixels(value.0 as f32 / SMOOTH_SVG_SCALE_FACTOR)),
+        let intrinsic = match entry.svg_size {
+            Some(size) => size,
+            None => {
+                let Some(size) = cx
+                    .svg_renderer
+                    .with_svg(&path, content, |svg| Ok(svg.intrinsic_size()))?
+                else {
+                    return Ok(());
+                };
+                size
+            }
         };
+        let width = snapped_bounds.size.width;
+        let height = ScaledPixels(
+            (f64::from(width.0) * f64::from(intrinsic.height) / f64::from(intrinsic.width)) as f32,
+        );
+        let content_mask = self.snapped_content_mask();
+        let svg_bounds = Bounds::centered_at(snapped_bounds.center(), size(width, height));
         let final_bounds = svg_bounds
             .map_origin(|value| ScaledPixels(round_half_toward_zero(value.0)))
             .map_size(|size| size.ceil());
@@ -7025,7 +7025,7 @@ impl Window {
                 animation,
                 ..SpriteEffect::default()
             },
-            tile,
+            tile: entry.tile,
             transformation,
         });
 
@@ -7059,7 +7059,11 @@ impl Window {
             return Ok(());
         }
 
-        let visible_bounds_snapped = self.snap_bounds(visible_bounds);
+        let svg_bounds = data.svg.is_some().then(|| self.snap_bounds(image_bounds));
+        let visible_bounds_snapped = match svg_bounds {
+            Some(svg_bounds) => self.snap_bounds(bounds).intersect(&svg_bounds),
+            None => self.snap_bounds(visible_bounds),
+        };
         let content_mask = self.snapped_content_mask();
         if visible_bounds_snapped
             .intersect(&content_mask.bounds)
@@ -7068,29 +7072,27 @@ impl Window {
             return Ok(());
         }
 
-        let params = RenderImageParams {
-            image_id: data.id,
-            frame_index,
-        };
-        let tile = self.sprite_atlas.get_or_insert_with(AtlasKey::from(params), &mut || {
-            let bytes = data.as_bytes(frame_index).context("invalid image frame index")?;
-            Ok(Some((data.size(frame_index), Cow::Borrowed(bytes))))
-        })?;
-        let Some(tile) = tile else {
+        let svg_size = svg_bounds.map(|bounds| bounds.size.map(DevicePixels::from));
+        let Some(tile) = self.image_tile_for_paint(&data, frame_index, svg_size)? else {
             return Ok(());
         };
-
-        if tile.bounds.is_empty() {
-            return Ok(());
-        }
-
-        let key = ImageTileKey::Frame(params);
-        self.next_frame.painted_images.push(key);
-        self.image_atlas_cache
-            .record_tile(&data, key, params, self.sprite_atlas.as_ref(), tile);
 
         let sub_tile = if visible_bounds == image_bounds {
             tile
+        } else if let Some(svg_bounds) = svg_bounds
+            && tile.bounds.size == svg_bounds.size.map(DevicePixels::from)
+        {
+            // Crop at the device-pixel edges the sprite is drawn at, so the raster stays
+            // texel for texel instead of stretching by a pixel.
+            let offset =
+                (visible_bounds_snapped.origin - svg_bounds.origin).map(DevicePixels::from);
+            AtlasTile {
+                bounds: Bounds {
+                    origin: tile.bounds.origin + offset,
+                    size: visible_bounds_snapped.size.map(DevicePixels::from),
+                },
+                ..tile
+            }
         } else {
             let x_offset_ratio =
                 (visible_bounds.origin.x - image_bounds.origin.x) / image_bounds.size.width;

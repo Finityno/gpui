@@ -150,6 +150,18 @@ struct MetalAtlasTextures {
 }
 
 impl PlatformAtlas for MetalAtlas {
+    fn get_or_insert_svg_with(
+        &self,
+        key: gpui::RenderSvgParams,
+        build: &mut dyn FnMut() -> Result<Option<gpui::SvgAlphaMask>>,
+    ) -> Result<Option<gpui::AtlasEntry>> {
+        self.state.borrow_mut().get_or_insert_svg_with(key, build)
+    }
+
+    fn max_texture_dimension(&self) -> DevicePixels {
+        MAX_TEXTURE_SIZE.width
+    }
+
     fn get_or_insert_with<'a>(
         &self,
         key: AtlasKey,
