@@ -122,6 +122,9 @@ impl DrawableAcquirer {
             return false;
         }
         state.requested = Some(state.generation);
+        // Notifying under the lock queues the thread on it, and the unlock may
+        // then hand it over before the thread runs: `wait` would spin for it.
+        drop(state);
         self.shared.changed.notify_all();
         true
     }

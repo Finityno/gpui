@@ -82,6 +82,7 @@ renames **Unreleased** to the version and date, and starts a new empty
 ### Changed
 
 - gpui_platform_macos: On Apple GPUs, windows draw into IOSurfaces that keep their pixels and repaint only what changed, instead of into `CAMetalLayer` drawables. `MetalRenderer::layer_ptr` returns a `CALayer`. Set `GPUI_METAL_LAYER=1` to present drawables.
+- gpui_platform_apple: Requesting a drawable no longer hands the acquire thread a lock that the present waiting for the drawable then spins on.
 - gpui: Update `taffy` from 0.16.1 to 0.17, whose flexbox fixes can change some layouts: a container gets the same size when it is measured as when it is laid out, an item that does not grow no longer adds a positive contribution to the container's max-content size, wrapped stretch items are measured against the definite cross space, and the gap is no longer subtracted twice when flex factors sum to less than one.
 - gpui_platform_macos: Prefetch a Metal drawable when the display link has another frame pending and return it when demand stops.
 - gpui_platform_apple: Generate four vertices per rectangular instance and remove the shared corner buffer.

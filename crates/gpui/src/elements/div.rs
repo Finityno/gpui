@@ -7500,14 +7500,14 @@ mod tests {
         cx.simulate_event(wheel());
         cx.update(|window, cx| {
             let state = handle.0.borrow();
-            assert_eq!(state.scroll_bounce.offset(px(0.), px(300.), window, cx), px(0.));
+            assert_eq!(state.scroll_bounce.displacement_at(px(0.), px(300.), window, cx), None);
             cx.set_global(crate::ScrollEdgeBounce(true));
         });
         cx.simulate_event(wheel());
         assert_eq!(handle.offset().y, px(0.));
         cx.update(|window, cx| {
             let state = handle.0.borrow();
-            assert!(state.scroll_bounce.offset(px(0.), px(300.), window, cx) > px(0.));
+            assert!(state.scroll_bounce.displacement_at(px(0.), px(300.), window, cx).is_some_and(|displacement| displacement > px(0.)));
         });
         handle.set_offset(point(px(0.), px(-300.)));
         let mut bottom_wheel = wheel();
@@ -7516,9 +7516,9 @@ mod tests {
         assert_eq!(handle.offset().y, px(-300.));
         cx.update(|window, cx| {
             let state = handle.0.borrow();
-            assert!(state.scroll_bounce.offset(px(-300.), px(300.), window, cx) < px(0.));
+            assert!(state.scroll_bounce.displacement_at(px(-300.), px(300.), window, cx).is_some_and(|displacement| displacement < px(0.)));
             cx.set_reduce_motion(true);
-            assert_eq!(state.scroll_bounce.offset(px(-300.), px(300.), window, cx), px(0.));
+            assert_eq!(state.scroll_bounce.displacement_at(px(-300.), px(300.), window, cx), None);
         });
     }
 
@@ -7554,12 +7554,12 @@ mod tests {
             ..Default::default()
         });
         cx.update(|window, cx| {
-            assert_eq!(inner.0.borrow().scroll_bounce.offset(px(0.), px(50.), window, cx), px(0.));
-            assert!(outer.0.borrow().scroll_bounce.offset(px(0.), px(350.), window, cx) > px(0.));
+            assert_eq!(inner.0.borrow().scroll_bounce.displacement_at(px(0.), px(50.), window, cx), None);
+            assert!(outer.0.borrow().scroll_bounce.displacement_at(px(0.), px(350.), window, cx).is_some_and(|displacement| displacement > px(0.)));
         });
         cx.deactivate_window();
         cx.update(|window, cx| {
-            assert_eq!(outer.0.borrow().scroll_bounce.offset(px(0.), px(350.), window, cx), px(0.));
+            assert_eq!(outer.0.borrow().scroll_bounce.displacement_at(px(0.), px(350.), window, cx), None);
         });
     }
 
