@@ -1176,7 +1176,10 @@ mod global_element_id_tests {
 #[cfg(test)]
 mod a11y_rect_tests {
     use super::*;
-    use crate::{point, px, size};
+    use crate::{
+        Context, InteractiveElement as _, Render, StatefulInteractiveElement as _, Styled as _,
+        TestAppContext, div, point, px, size,
+    };
 
     #[test]
     fn edge_a_hair_under_a_device_pixel_rounds_to_it() {
@@ -1208,5 +1211,50 @@ mod a11y_rect_tests {
             2.,
         );
         assert_eq!((rect.x0, rect.y0, rect.x1, rect.y1), (20., 40., 220., 140.));
+    }
+
+    /// A button placed and sized at `logical`. When `logical` times the scale lands a hair
+    /// under a device pixel in f32, the left, right and bottom edges do too.
+    struct HairUnderEdges {
+        logical: f32,
+    }
+
+    impl Render for HairUnderEdges {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().child(
+                div()
+                    .id("edge")
+                    .role(accesskit::Role::Button)
+                    .ml(px(self.logical))
+                    .w(px(self.logical))
+                    .h(px(self.logical)),
+            )
+        }
+    }
+
+    #[crate::test]
+    fn a11y_node_edges_round_to_device_pixels(cx: &mut TestAppContext) {
+        // 786 / 2.625 is one of the device pixels whose nearest f32 multiplies back below it.
+        let logical = 786.0_f32 / 2.625;
+        let (_, cx) = cx.add_window_view(|_, _| HairUnderEdges { logical });
+        cx.simulate_scale_factor_change(2.625);
+        cx.simulate_accessibility_activation();
+        cx.update(|window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+
+            let update = window.last_a11y_tree_update().unwrap();
+            let (_, node) = update
+                .nodes
+                .iter()
+                .find(|(_, node)| node.role() == accesskit::Role::Button)
+                .unwrap();
+            let rect = node.bounds().unwrap();
+            // Left edge 786, right edge 2 * 786, top 0, bottom 786, in device pixels.
+            assert_eq!(
+                (rect.x0, rect.y0, rect.x1, rect.y1),
+                (786., 0., 1572., 786.)
+            );
+        });
     }
 }

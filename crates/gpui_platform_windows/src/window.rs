@@ -1137,6 +1137,19 @@ impl PlatformWindow for WindowsWindow {
         true
     }
 
+    fn get_title(&self) -> String {
+        // SAFETY: This window owns a live HWND on the calling thread.
+        let length = unsafe { GetWindowTextLengthW(self.0.hwnd) };
+        if length == 0 {
+            return String::new();
+        }
+        let mut title = vec![0; length as usize + 1];
+        // SAFETY: The slice includes space for the terminator. Windows writes
+        // at most the slice length and does not retain the buffer.
+        let written = unsafe { GetWindowTextW(self.0.hwnd, &mut title) };
+        String::from_utf16_lossy(&title[..written as usize])
+    }
+
     fn set_title(&mut self, title: &str) {
         unsafe { SetWindowTextW(self.0.hwnd, &HSTRING::from(title)) }
             .inspect_err(|e| log::error!("Set title failed: {e}"))

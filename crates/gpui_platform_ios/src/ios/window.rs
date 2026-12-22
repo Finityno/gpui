@@ -1012,7 +1012,7 @@ impl PlatformWindow for IosWindow {
     }
 
     fn gpu_specs(&self) -> Option<GpuSpecs> {
-        None
+        Some(self.renderer.lock().gpu_specs())
     }
 
     fn update_ime_position(&self, _bounds: Bounds<Pixels>) {

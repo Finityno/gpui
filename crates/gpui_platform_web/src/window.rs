@@ -38,7 +38,6 @@ pub(crate) struct WebWindowMutableState {
     pub(crate) bounds: Bounds<Pixels>,
     pub(crate) scale_factor: f32,
     pub(crate) max_texture_dimension: u32,
-    pub(crate) title: String,
     pub(crate) input_handler: Option<PlatformInputHandler>,
     pub(crate) is_fullscreen: bool,
     pub(crate) is_active: bool,
@@ -141,7 +140,7 @@ impl WebWindow {
 
     pub(crate) fn new(
         _handle: AnyWindowHandle,
-        _params: WindowParams,
+        params: WindowParams,
         context: &WgpuContext,
         canvas: web_sys::HtmlCanvasElement,
         surface: wgpu::Surface<'static>,
@@ -190,7 +189,6 @@ impl WebWindow {
             bounds: initial_bounds,
             scale_factor: dpr,
             max_texture_dimension,
-            title: String::new(),
             input_handler: None,
             is_fullscreen: false,
             is_active: document_is_active(&browser_window),
@@ -261,6 +259,10 @@ impl WebWindow {
                     None
                 }
             };
+
+        if let Some(title) = params.titlebar.and_then(|titlebar| titlebar.title) {
+            document.set_title(&title);
+        }
 
         Ok(Self {
             inner,
@@ -894,8 +896,15 @@ impl PlatformWindow for WebWindow {
         self.inner.state.borrow().background_appearance
     }
 
+    fn get_title(&self) -> String {
+        self.inner
+            .browser_window
+            .document()
+            .map(|document| document.title())
+            .unwrap_or_default()
+    }
+
     fn set_title(&mut self, title: &str) {
-        self.inner.state.borrow_mut().title = title.to_owned();
         if let Some(document) = self.inner.browser_window.document() {
             document.set_title(title);
         }

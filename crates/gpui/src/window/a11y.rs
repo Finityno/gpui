@@ -306,12 +306,17 @@ impl A11y {
     }
 
     /// Clear per-frame state and push the root node to start a new frame.
-    pub(crate) fn begin_frame(&mut self) {
+    ///
+    /// `root_bounds` is the window's content area, in physical pixels like every other node.
+    /// Without it, UI Automation reports the native window's rectangle, whose corners are on the
+    /// frame. NVDA looks for a status bar at the bottom-left corner.
+    pub(crate) fn begin_frame(&mut self, root_bounds: accesskit::Rect) {
         self.begin_replay_frame();
         self.focus_ids.clear();
         self.node_bounds.clear();
         self.action_listeners.clear();
-        self.nodes.begin_frame(self.window_title.as_ref());
+        self.nodes
+            .begin_frame(self.window_title.as_ref(), root_bounds);
     }
 
     /// Finalize the tree and produce a [`TreeUpdate`] for the platform adapter.
@@ -332,6 +337,14 @@ impl A11y {
 
     pub(crate) fn debug_tree_json(&self) -> Option<String> {
         self.debug.to_json()
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl Window {
+    /// Returns the last accessibility tree captured for this window.
+    pub fn last_a11y_tree_update(&self) -> Option<&TreeUpdate> {
+        self.a11y.debug.last_tree_update()
     }
 }
 
@@ -514,7 +527,7 @@ impl A11yNodeBuilder {
     }
 
     /// Push the root node to start a new frame.
-    fn begin_frame(&mut self, window_title: Option<&SharedString>) {
+    fn begin_frame(&mut self, window_title: Option<&SharedString>, root_bounds: accesskit::Rect) {
         self.all_nodes.clear();
         self.ids_stack.clear();
         self.nodes_stack.clear();
@@ -522,6 +535,7 @@ impl A11yNodeBuilder {
         #[cfg(debug_assertions)]
         self.node_info.clear();
         let mut root_node = accesskit::Node::new(accesskit::Role::Window);
+        root_node.set_bounds(root_bounds);
         if let Some(title) = window_title {
             root_node.set_label(title.to_string());
         }
@@ -691,13 +705,13 @@ mod tests {
 
     fn new_builder() -> A11yNodeBuilder {
         let mut builder = A11yNodeBuilder::new();
-        builder.begin_frame(None);
+        builder.begin_frame(None, accesskit::Rect::ZERO);
         builder
     }
 
     fn new_a11y() -> A11y {
         let mut a11y = A11y::new(Arc::new(AtomicBool::new(true)), false, None);
-        a11y.begin_frame();
+        a11y.begin_frame(accesskit::Rect::ZERO);
         a11y
     }
 

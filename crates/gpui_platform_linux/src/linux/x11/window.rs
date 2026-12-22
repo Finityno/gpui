@@ -20,7 +20,7 @@ use x11rb::{
     errors::ConnectionError,
     properties::{WmHints, WmSizeHints},
     protocol::{
-        sync,
+        shape, sync,
         xinput::{self, ConnectionExt as _},
         xproto::{self, ClientMessageEvent, ConnectionExt, TranslateCoordinatesReply},
     },
@@ -298,6 +298,7 @@ impl WmState {
 
 pub(crate) struct X11WindowState {
     printing: super::super::printing::PrintOwner,
+    title: String,
     parent: Option<X11WindowStatePtr>,
     children: FxHashSet<xproto::Window>,
     client: X11ClientStatePtr,
@@ -631,9 +632,8 @@ impl X11WindowState {
                 ),
             )?;
 
-            if let Some(titlebar) = params.titlebar
-                && let Some(title) = titlebar.title
-            {
+            let title = params.titlebar.and_then(|titlebar| titlebar.title);
+            if let Some(title) = &title {
                 check_reply(
                     || "X11 ChangeProperty8 on WM_NAME failed.",
                     xcb.change_property8(
@@ -871,6 +871,7 @@ impl X11WindowState {
 
             Ok(Self {
                 printing: super::super::printing::PrintOwner::default(),
+                title: title.unwrap_or_default().to_string(),
                 parent,
                 children: FxHashSet::default(),
                 client,
@@ -1818,6 +1819,10 @@ impl PlatformWindow for X11Window {
         self.0.state.borrow().hovered
     }
 
+    fn get_title(&self) -> String {
+        self.0.state.borrow().title.clone()
+    }
+
     fn set_title(&mut self, title: &str) {
         check_reply(
             || "X11 ChangeProperty8 on WM_NAME failed.",
@@ -1831,7 +1836,7 @@ impl PlatformWindow for X11Window {
         )
         .log_err();
 
-        check_reply(
+        let updated = check_reply(
             || "X11 ChangeProperty8 on _NET_WM_NAME failed.",
             self.0.xcb.change_property8(
                 xproto::PropMode::REPLACE,
@@ -1842,6 +1847,9 @@ impl PlatformWindow for X11Window {
             ),
         )
         .log_err();
+        if updated.is_some() {
+            title.clone_into(&mut self.0.state.borrow_mut().title);
+        }
         xcb_flush(&self.0.xcb);
     }
 
@@ -2138,6 +2146,55 @@ impl PlatformWindow for X11Window {
                 Decorations::Client { tiling }
             }
         }
+    }
+
+    fn set_input_region(&self, region: Option<&[Bounds<Pixels>]>) {
+        let xcb = self.0.xcb.as_ref();
+        let window = self.0.x_window;
+        let request = match region {
+            None => shape::mask(
+                xcb,
+                shape::SO::SET,
+                shape::SK::INPUT,
+                window,
+                0,
+                0,
+                x11rb::NONE,
+            ),
+            Some(bounds) => {
+                let scale = self.scale_factor();
+                let rectangles = bounds
+                    .iter()
+                    .map(|rect| rect.to_device_pixels(scale))
+                    .filter(|rect| !rect.is_empty())
+                    .map(|rect| {
+                        Ok(xproto::Rectangle {
+                            x: rect.origin.x.0.try_into()?,
+                            y: rect.origin.y.0.try_into()?,
+                            width: rect.size.width.0.try_into()?,
+                            height: rect.size.height.0.try_into()?,
+                        })
+                    })
+                    .collect::<Result<Vec<_>, std::num::TryFromIntError>>();
+                let Some(rectangles) = rectangles
+                    .context("input region exceeds X11 coordinate limits")
+                    .log_err()
+                else {
+                    return;
+                };
+                shape::rectangles(
+                    xcb,
+                    shape::SO::SET,
+                    shape::SK::INPUT,
+                    xproto::ClipOrdering::UNSORTED,
+                    window,
+                    0,
+                    0,
+                    &rectangles,
+                )
+            }
+        };
+        check_reply(|| "X11 setting the window input shape failed", request).log_err();
     }
 
     fn set_client_inset(&self, inset: Pixels) {
