@@ -6128,6 +6128,124 @@ fn a_view_growing_in_a_cached_pane_builds_what_it_moves() {
     }
 }
 
+/// Counts how often it is built and prepainted, as a view does that measures
+/// what it holds, or lays something out out of view.
+struct PrepaintCounter {
+    builds: Rc<Cell<usize>>,
+    prepaints: Rc<Cell<usize>>,
+    /// Whether it has a menu open.
+    defers: bool,
+    /// How much its height changes with, if it does.
+    grown: f32,
+}
+
+impl Render for PrepaintCounter {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        self.builds.set(self.builds.get() + 1);
+        let prepaints = self.prepaints.clone();
+        div()
+            .w(px(40.))
+            .bg(PALETTE[0])
+            .child(div().w(px(10.)).h(px(10. + self.grown)))
+            .children(self.defers.then(|| {
+                deferred(div().absolute().w(px(4.)).h(px(4.)).bg(PALETTE[2]))
+            }))
+            .on_children_prepainted(move |_, _, _| prepaints.set(prepaints.get() + 1))
+    }
+}
+
+struct PrepaintCounters {
+    counters: Vec<Entity<PrepaintCounter>>,
+}
+
+impl Render for PrepaintCounters {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div().size_full().flex().flex_col().items_start().children(self.counters.iter().cloned())
+    }
+}
+
+struct PrepaintCountersHost {
+    counters: Entity<PrepaintCounters>,
+    cached: bool,
+}
+
+impl Render for PrepaintCountersHost {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let counters = self.counters.clone();
+        div().size_full().map(|this| {
+            if self.cached {
+                this.child(counters.cached(StyleRefinement::default().size_full()))
+            } else {
+                this.child(counters)
+            }
+        })
+    }
+}
+
+/// Views that change in one draw are each prepainted once in it, whichever of
+/// them asks for another layout and whether or not they have a menu open:
+/// what a view does as it is prepainted (it counts a pass, it notes a height)
+/// is done once for each frame. The one given up on, and those built before
+/// it, are built a second time, with what is around them.
+#[test]
+fn a_view_is_prepainted_once_in_a_draw_that_builds_what_is_around_it() {
+    for (cached, defers, growing) in [false, true]
+        .into_iter()
+        .flat_map(|cached| [false, true].map(|defers| (cached, defers)))
+        .flat_map(|(cached, defers)| [None, Some(0), Some(1), Some(2)].map(|growing| (cached, defers, growing)))
+    {
+        let mut cx = TestAppContext::single();
+        cx.update(|cx| cx.set_view_retention(true));
+        let counts = [(); 3].map(|()| (Rc::new(Cell::new(0)), Rc::new(Cell::new(0))));
+        let counters = counts.clone().map(|(builds, prepaints)| {
+            cx.new(|_| PrepaintCounter { builds, prepaints, defers, grown: 0. })
+        });
+        let window = cx.add_window({
+            let counters = counters.to_vec();
+            move |_, cx| PrepaintCountersHost {
+                counters: cx.new(|_| PrepaintCounters { counters }),
+                cached,
+            }
+        });
+        for _ in 0..3 {
+            cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx)).unwrap();
+        }
+        for grown in [4., 9., 2.] {
+            for (builds, prepaints) in &counts {
+                builds.set(0);
+                prepaints.set(0);
+            }
+            cx.update_window(window.into(), |_, window, _| window.reset_frame_work_stats(false)).unwrap();
+            // Drawn once for the change, and asked for no frame more.
+            cx.update(|cx| {
+                for (index, counter) in counters.iter().enumerate() {
+                    counter.update(cx, |counter, cx| {
+                        if Some(index) == growing {
+                            counter.grown = grown;
+                        }
+                        cx.notify();
+                    });
+                }
+            });
+            cx.run_until_parked();
+            let work = cx
+                .update_window(window.into(), |_, window, _| window.frame_work_stats())
+                .unwrap();
+            let context = format!("cached {cached}, menus {defers}, {growing:?} grows: {work:?}");
+            assert_eq!(work.frames, 1, "{context}");
+            for (index, (builds, prepaints)) in counts.iter().enumerate() {
+                assert_eq!(prepaints.get(), 1, "view {index}, {context}");
+                let given_up_on = growing.is_some_and(|growing| index <= growing);
+                assert!(
+                    (1..=1 + given_up_on as usize).contains(&builds.get()),
+                    "view {index} built {} times, {context}",
+                    builds.get(),
+                );
+            }
+        }
+    }
+}
+
 /// A cached view showing a count that a view nested in it writes, without
 /// notifying, after it read it.
 struct CountedPane {
