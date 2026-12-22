@@ -333,7 +333,8 @@ fn surface_texture(
         size.width.0 as usize,
         size.height.0 as usize,
         MTLPixelFormat::BGRA8Unorm,
-        MTLStorageMode::Private,
+        // Metal does not take a private texture for memory other processes read.
+        MTLStorageMode::Shared,
         // Backdrop blurs sample the frame they are drawn over.
         MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead,
     );
