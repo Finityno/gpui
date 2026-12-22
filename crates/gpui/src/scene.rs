@@ -4855,8 +4855,8 @@ mod tests {
             ("beside it", |quad| quad.bounds.origin.x = ScaledPixels(12.)),
             ("around a faint fill", |quad| quad.background = Background::from(crate::white().opacity(0.01))),
             ("around a gradient, which is dithered", |quad| {
-                let clear = || crate::linear_color_stop(crate::transparent_black(), 0.);
-                quad.background = crate::linear_gradient(90., clear(), clear());
+                let clear = |at| crate::linear_color_stop(crate::transparent_black(), at);
+                quad.background = crate::linear_gradient(90., clear(0.), clear(1.));
             }),
             ("uneven around corners", |quad| quad.border_widths.top = ScaledPixels(1.)),
         ];
