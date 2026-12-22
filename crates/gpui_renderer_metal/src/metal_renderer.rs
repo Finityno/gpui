@@ -1160,7 +1160,7 @@ impl MetalRenderer {
             stale_texture_heals: 0,
             intermediate_textures_released: false,
             presented_frame: None,
-            compare_rebuilds: std::env::var("GPUI_REBUILT_DAMAGE").as_deref() == Ok("1"),
+            compare_rebuilds: Scene::compares_rebuilt_frames(),
             glyph_layer: None,
             reuse_glyph_layers,
             compact_glyphs,

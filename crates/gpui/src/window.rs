@@ -1402,10 +1402,7 @@ impl Frame {
             prev_frame.element_states.shrink_to(target);
         }
 
-        static COMPARE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let compare = *COMPARE.get_or_init(|| cfg!(target_os = "macos")
-            && std::env::var("GPUI_REBUILT_DAMAGE").as_deref() == Ok("1"));
-        self.scene.finish_frame(&mut prev_frame.scene, compare);
+        self.scene.finish_frame(&mut prev_frame.scene, Scene::compares_rebuilt_frames());
     }
 }
 
