@@ -1,7 +1,7 @@
 //! Per-draw accounting behind [`crate::DrawBreakdown`]: where a window draw's
 //! time went, phase by phase.
 //!
-//! The fast path is a handful of `Instant::now()` calls per draw, two per
+//! The fast path is a handful of clock reads per draw, two per
 //! taffy layout pass and, under the default sampling policy, one read of the
 //! thread's CPU time (a system call); everything costlier runs only after a
 //! quiet gap or for slow draws.
@@ -44,7 +44,7 @@ impl Window {
     /// start timing views part way through the draw (see
     /// [`Self::time_views_from_now_if_slow`]), reusing the mark's timestamp.
     pub(super) fn mark_draw_phase(&mut self, phase: DrawClockPhase) {
-        let now = self.draw_clock.mark(phase);
+        let now = self.draw_clock.mark(phase, self.window_profiler.now());
         let timed_from = match phase {
             DrawClockPhase::Prepaint => ViewTimingStart::Prepaint,
             DrawClockPhase::Paint => ViewTimingStart::Paint,
@@ -63,7 +63,10 @@ impl Window {
     /// only paint. The check reuses the pass's end timestamp.
     #[inline]
     pub(super) fn end_draw_layout(&mut self, started_at: Option<Instant>) {
-        if let Some(now) = self.draw_clock.end_layout(started_at) {
+        if let Some(now) = self
+            .draw_clock
+            .end_layout(started_at, || self.window_profiler.now())
+        {
             self.time_views_from_now_if_slow(now, ViewTimingStart::Layout);
         }
     }
@@ -104,7 +107,7 @@ impl Window {
         invalidations: u64,
         cx: &App,
     ) -> Duration {
-        let now = Instant::now();
+        let now = self.window_profiler.now();
         let duration = self.draw_clock.elapsed(now);
         let slow = duration >= profiler::draw_detail_threshold();
         let resources = self
@@ -234,9 +237,8 @@ impl DrawClock {
     }
 
     /// Charges the time since the last mark to the current phase and
-    /// switches to `next`. Returns the mark's timestamp.
-    pub(crate) fn mark(&mut self, next: DrawClockPhase) -> Instant {
-        let now = Instant::now();
+    /// switches to `next` at `now`, which it returns.
+    pub(crate) fn mark(&mut self, next: DrawClockPhase, now: Instant) -> Instant {
         if self.active {
             self.charge(now);
             self.phase = next;
@@ -248,20 +250,24 @@ impl DrawClock {
     /// now, so the pass itself goes to `layout`. Returns `None` outside a
     /// profiled draw. Layout passes do not nest (the window's layout engine
     /// is taken for the duration of one), so no depth tracking is needed.
-    pub(crate) fn begin_layout(&mut self) -> Option<Instant> {
+    pub(crate) fn begin_layout(&mut self, now: impl FnOnce() -> Instant) -> Option<Instant> {
         if !self.active {
             return None;
         }
-        let now = Instant::now();
+        let now = now();
         self.charge(now);
         Some(now)
     }
 
     /// Called as a taffy layout pass ends, with [`Self::begin_layout`]'s
     /// result. Returns the pass's end inside a profiled draw.
-    pub(crate) fn end_layout(&mut self, started_at: Option<Instant>) -> Option<Instant> {
+    pub(crate) fn end_layout(
+        &mut self,
+        started_at: Option<Instant>,
+        now: impl FnOnce() -> Instant,
+    ) -> Option<Instant> {
         let started_at = started_at?;
-        let now = Instant::now();
+        let now = now();
         self.layout += now.saturating_duration_since(started_at);
         self.layout_passes = self.layout_passes.saturating_add(1);
         self.phase_started_at = now;
@@ -382,10 +388,10 @@ impl ViewTimer {
     /// through [`Self::exit`], and a timer that starts mid-view mirrors the
     /// views already entered, so enters and exits always pair.
     #[inline]
-    pub(crate) fn enter(&mut self) {
+    pub(crate) fn enter(&mut self, now: impl FnOnce() -> Instant) {
         if self.armed.is_some() {
             self.stack.push(TimedView {
-                started_at: Instant::now(),
+                started_at: now(),
                 nested: Duration::ZERO,
             });
         }
@@ -394,18 +400,28 @@ impl ViewTimer {
     /// The view most recently entered is being left. `view_name` is its
     /// type's name where the caller knows it.
     #[inline]
-    pub(crate) fn exit(&mut self, entity_id: EntityId, view_name: ViewName) {
+    pub(crate) fn exit(
+        &mut self,
+        entity_id: EntityId,
+        view_name: ViewName,
+        now: impl FnOnce() -> Instant,
+    ) {
         if self.armed.is_some() {
-            self.exit_timed(entity_id, view_name.0);
+            self.exit_timed(entity_id, view_name.0, now());
         }
     }
 
-    fn exit_timed(&mut self, entity_id: EntityId, type_name: Option<&'static str>) {
+    fn exit_timed(
+        &mut self,
+        entity_id: EntityId,
+        type_name: Option<&'static str>,
+        now: Instant,
+    ) {
         let Some(view) = self.stack.pop() else {
             debug_assert!(false, "a timed view was left that was never entered");
             return;
         };
-        let total = view.started_at.elapsed();
+        let total = now.saturating_duration_since(view.started_at);
         if let Some(parent) = self.stack.last_mut() {
             parent.nested += total;
         }
@@ -510,9 +526,9 @@ impl DrawResourceSampler {
 
 #[cfg(test)]
 mod tests {
-    use std::{cell::Cell, rc::Rc, time::Duration};
+    use std::{cell::Cell, rc::Rc, sync::Arc, time::Duration};
 
-    use gpui_scheduler::Instant;
+    use gpui_scheduler::{Clock as _, TestClock};
 
     use super::ViewTimer;
     use crate::{
@@ -575,11 +591,10 @@ mod tests {
         }
     }
 
-    fn spin(duration: Duration) {
-        let started_at = Instant::now();
-        while started_at.elapsed() < duration {
-            std::hint::spin_loop();
-        }
+    /// The clock the windows of `cx` read. Advancing it is how these tests
+    /// make a phase or a view take time, so nothing else in a draw does.
+    fn test_clock(cx: &TestAppContext) -> Arc<TestClock> {
+        cx.dispatcher.scheduler().clock()
     }
 
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -594,23 +609,26 @@ mod tests {
     /// in its render, its measure closure or its paint when asked to.
     struct Worker {
         spin_in: Rc<Cell<SpinIn>>,
+        clock: Arc<TestClock>,
     }
 
     impl Render for Worker {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
             if matches!(self.spin_in.get(), SpinIn::Render | SpinIn::RenderAndPaint) {
-                spin(SPIN);
+                self.clock.advance(SPIN);
             }
             let spin_in = self.spin_in.clone();
+            let clock = self.clock.clone();
             div()
                 .w(px(10.))
                 .h(px(10.))
-                .child(MeasuredLeaf { spin_in })
+                .child(MeasuredLeaf { spin_in, clock })
         }
     }
 
     struct MeasuredLeaf {
         spin_in: Rc<Cell<SpinIn>>,
+        clock: Arc<TestClock>,
     }
 
 
@@ -634,10 +652,11 @@ mod tests {
             _: &mut crate::App,
         ) -> (crate::LayoutId, ()) {
             let spin_in = self.spin_in.clone();
+            let clock = self.clock.clone();
             let layout_id =
                 window.request_measured_layout(Style::default(), move |_, _, _, _| {
                     if spin_in.get() == SpinIn::Measure {
-                        spin(SPIN);
+                        clock.advance(SPIN);
                     }
                     size(px(5.), px(5.))
                 });
@@ -666,7 +685,7 @@ mod tests {
             _: &mut crate::App,
         ) {
             if self.spin_in.get() == SpinIn::RenderAndPaint {
-                spin(SPIN);
+                self.clock.advance(SPIN);
             }
         }
     }
@@ -712,12 +731,13 @@ mod tests {
     }
 
     fn open_window(cx: &mut TestAppContext) -> Fixture {
+        let clock = test_clock(cx);
         let spin_in = Rc::new(Cell::new(SpinIn::Nowhere));
         let window = cx.update(|cx| {
             cx.open_window_sync(WindowOptions::default(), {
                 let spin_in = spin_in.clone();
                 move |_, cx| {
-                    let worker = cx.new(|_| Worker { spin_in });
+                    let worker = cx.new(|_| Worker { spin_in, clock });
                     let cached = cx.new(|_| Cached);
                     cx.new(|_| Root {
                         worker,
@@ -753,6 +773,8 @@ mod tests {
 
         /// Notifies `entity` and draws the resulting frame.
         fn redraw<T: 'static>(&self, entity: &Entity<T>, cx: &mut TestAppContext) -> FrameTiming {
+            // A slow draw's detail is found by when the draw started, so no two may start at once.
+            test_clock(cx).advance(Duration::from_millis(1));
             cx.update(|cx| entity.update(cx, |_, cx| cx.notify()));
             self.test_window
                 .simulate_frame_request(RequestFrameOptions::default());
@@ -894,9 +916,11 @@ mod tests {
         let test_window = cx.test_window(window.into());
         test_window.simulate_active_status_change(true);
         test_window.simulate_frame_request(RequestFrameOptions::default());
+        let clock = test_clock(cx);
         let _subscription = window
             .update(cx, |root, window, cx| {
-                let subscription = window.on_focus_in(&root.handle, cx, |_, _| spin(SPIN));
+                let subscription =
+                    window.on_focus_in(&root.handle, cx, move |_, _| clock.advance(SPIN));
                 window.focus(&root.handle, cx);
                 subscription
             })
@@ -982,7 +1006,7 @@ mod tests {
             "a draw right after another reads the thread's CPU time only"
         );
 
-        std::thread::sleep(DRAW_QUIET_GAP + Duration::from_millis(10));
+        test_clock(cx).advance(DRAW_QUIET_GAP + Duration::from_millis(10));
         fixture.redraw(&fixture.worker, cx);
         assert_eq!(
             cx.test_platform.take_draw_resource_requests(),
@@ -1132,6 +1156,7 @@ mod tests {
 
     #[test]
     fn a_timed_view_is_named_by_whichever_phase_names_it() {
+        let clock = TestClock::new();
         let mut timer = ViewTimer::new();
         timer.reset(Some(ViewTimingStart::Start));
         let replayed = crate::EntityId::from(1u64);
@@ -1140,9 +1165,9 @@ mod tests {
             (replayed, ViewName(Some("app::Replayed"))),
             (unnamed, ViewName::default()),
         ] {
-            timer.enter();
-            spin(SLOW_DRAW_VIEW_MIN);
-            timer.exit(entity_id, view_name);
+            timer.enter(|| clock.now());
+            clock.advance(SLOW_DRAW_VIEW_MIN);
+            timer.exit(entity_id, view_name, || clock.now());
         }
         let mut names = timer
             .slowest_views()
@@ -1158,12 +1183,13 @@ mod tests {
     /// A list row that spins in its render when asked to.
     struct Row {
         spin: Rc<Cell<bool>>,
+        clock: Arc<TestClock>,
     }
 
     impl Render for Row {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
             if self.spin.get() {
-                spin(ROW_SPIN);
+                self.clock.advance(ROW_SPIN);
             }
             div().h(px(10.)).child("row")
         }
@@ -1191,6 +1217,7 @@ mod tests {
     fn a_draw_slowed_by_a_list_row_times_the_rest_of_prepaint(cx: &mut TestAppContext) {
         let _knobs = Knobs::set(NO_DRAW_IS_SLOW, DrawResourceSampling::Off);
         profiler::set_view_timing(ViewTimingMode::OnSlowDraws);
+        let clock = test_clock(cx);
         let spin_rows = Rc::new(Cell::new(false));
         let window = cx.update(|cx| {
             cx.open_window_sync(WindowOptions::default(), {
@@ -1199,7 +1226,8 @@ mod tests {
                     let rows = (0..3)
                         .map(|_| {
                             let spin = spin_rows.clone();
-                            cx.new(|_| Row { spin })
+                            let clock = clock.clone();
+                            cx.new(|_| Row { spin, clock })
                         })
                         .collect();
                     cx.new(|_| Rows {
@@ -1254,6 +1282,7 @@ mod tests {
     /// A hand-written view: props from its parent, identity from an entity.
     struct Handwritten {
         identity: Entity<Cached>,
+        clock: Arc<TestClock>,
     }
 
     impl crate::View for Handwritten {
@@ -1262,19 +1291,21 @@ mod tests {
         }
 
         fn render(self, _: &mut Window, _: &mut crate::App) -> impl IntoElement {
-            spin(SPIN);
+            self.clock.advance(SPIN);
             div().w(px(10.)).h(px(10.))
         }
     }
 
     struct HandwrittenHost {
         identity: Entity<Cached>,
+        clock: Arc<TestClock>,
     }
 
     impl Render for HandwrittenHost {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
             div().size_full().child(crate::ViewElement::new(Handwritten {
                 identity: self.identity.clone(),
+                clock: self.clock.clone(),
             }))
         }
     }
@@ -1283,10 +1314,11 @@ mod tests {
     fn a_hand_written_view_is_counted_and_named(cx: &mut TestAppContext) {
         let _knobs = Knobs::set(Duration::from_millis(1), DrawResourceSampling::Off);
         profiler::set_view_timing(ViewTimingMode::Always);
+        let clock = test_clock(cx);
         let window = cx.update(|cx| {
             cx.open_window_sync(WindowOptions::default(), |_, cx| {
                 let identity = cx.new(|_| Cached);
-                cx.new(|_| HandwrittenHost { identity })
+                cx.new(|_| HandwrittenHost { identity, clock })
             })
             .unwrap()
         });
