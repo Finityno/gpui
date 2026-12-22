@@ -3163,6 +3163,9 @@ impl ChangedBounds {
     /// Two that match are drawn in the order they were. Their matches come in
     /// the order they were painted in, and that is what orders two glyphs of
     /// one draw order and tile, all other orders being part of what matches.
+    ///
+    /// This holds while every glyph painted is drawn, as `Scene::finish` does.
+    /// One of `old` that was left out would count as shown already.
     fn compare_glyphs<T: WithoutPadding + PartialEq>(
         &mut self,
         old: &[T],
