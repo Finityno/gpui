@@ -11,7 +11,7 @@ use dispatch2::DispatchQueue;
 use futures::channel::oneshot;
 use gpui::{
     Action, ActivationPolicy, ActivityGuard, AnyWindowHandle, ClipboardImagePreferences, ClipboardItem,
-    CursorStyle, ForegroundExecutor, GraphicalEnvironment, KeyContext, KeybindingKeystroke, Keymap,
+    CursorStyle, ForegroundExecutor, GraphicalEnvironment, KeyBinding, KeyContext, KeybindingKeystroke, Keymap,
     Menu, MenuItem,
     OsMenu, PathPromptOptions, Platform, PlatformDisplay, PlatformKeyboardLayout,
     PlatformTextSystem, PlatformWindow, PowerMode, Result, SystemMenuType,
@@ -23,7 +23,7 @@ use gpui_platform_apple::{
     process_info::{self, ProcessInfoObserver},
 };
 use gpui_util::{ResultExt, new_std_command};
-use itertools::Itertools;
+use itertools::Itertools as _;
 use objc2::{
     Encode, MainThreadMarker, MainThreadOnly, class, msg_send,
     rc::{Retained, autoreleasepool},
@@ -124,7 +124,7 @@ unsafe fn build_classes() {
             );
             decl.add_method(
                 sel!(validateMenuItem:),
-                validate_menu_item as extern "C-unwind" fn(_, Sel, *mut AnyObject) -> Bool,
+                validate_menu_item as extern "C-unwind" fn(_, Sel, *mut NSMenuItem) -> Bool,
             );
             decl.add_method(
                 sel!(menuWillOpen:),
@@ -187,10 +187,9 @@ enum MenuSurface {
     Dock,
 }
 
-/// Tag offset separating Dock menu indices from main menu bar indices.
-/// Placed well above any plausible menu item count so each tag decodes back
-/// into its surface and index without bounding menu size.
-const DOCK_TAG_BASE: NSInteger = 1 << 32;
+// Keep both ranges away from the default zero tag and AppKit's own window menu entries.
+const MAIN_TAG_BASE: NSInteger = 1 << 32;
+const DOCK_TAG_BASE: NSInteger = 2 << 32;
 
 impl MenuActions {
     fn table(&mut self, surface: MenuSurface) -> &mut Vec<(Box<dyn Action>, bool)> {
@@ -209,19 +208,19 @@ impl MenuActions {
         let index = table.len() as NSInteger;
         table.push((action, disabled));
         match surface {
-            MenuSurface::Main => index,
+            MenuSurface::Main => MAIN_TAG_BASE + index,
             MenuSurface::Dock => DOCK_TAG_BASE + index,
         }
     }
 
     fn get(&self, tag: NSInteger) -> Option<&(Box<dyn Action>, bool)> {
-        if tag < 0 {
+        if tag < MAIN_TAG_BASE {
             return None;
         }
         let (table, index) = if tag >= DOCK_TAG_BASE {
             (&self.dock, tag - DOCK_TAG_BASE)
         } else {
-            (&self.main, tag)
+            (&self.main, tag - MAIN_TAG_BASE)
         };
         table.get(index as usize)
     }
@@ -247,7 +246,7 @@ pub(crate) struct MacPlatformState {
     system_power_observers_registered: bool,
     quit: Option<Box<dyn FnMut() -> bool>>,
     menu_command: Option<Box<dyn FnMut(&dyn Action)>>,
-    validate_menu_command: Option<Box<dyn FnMut(&dyn Action) -> bool>>,
+    validate_menu_command: Option<Box<dyn FnMut(&dyn Action) -> Option<gpui::MenuCommandState>>>,
     will_open_menu: Option<Box<dyn FnMut()>>,
     /// Each menu item's action and whether the item is disabled, indexed by surface and tag.
     menu_actions: MenuActions,
@@ -489,8 +488,6 @@ impl MacPlatform {
                     checked,
                     disabled,
                 } => {
-                    let keystrokes = Self::keystrokes_for_menu_action(action.as_ref(), keymap);
-
                     let selector = match os_action {
                         Some(gpui::OsAction::Cut) => sel!(cut:),
                         Some(gpui::OsAction::Copy) => sel!(copy:),
@@ -503,7 +500,21 @@ impl MacPlatform {
                         None => sel!(handleGPUIMenuItem:),
                     };
 
-                    let item = Self::new_menu_item_with_key_equivalent(name, selector, keystrokes, self.1);
+                    let item = NSMenuItem::initWithTitle_action_keyEquivalent(
+                        NSMenuItem::alloc(self.1),
+                        &NSString::from_str(name),
+                        Some(selector),
+                        &NSString::from_str(""),
+                    );
+                    if Self::os_version() >= Version::new(12, 0, 0) {
+                        item.setAllowsAutomaticKeyEquivalentLocalization(false);
+                    }
+                    set_menu_shortcut(
+                        &item,
+                        keymap
+                            .bindings_for_action_in_context(action.as_ref(), &[])
+                            .next_back(),
+                    );
 
                     if *checked {
                         item.setState(NSControlStateValueOn);
@@ -1120,7 +1131,10 @@ impl Platform for MacPlatform {
         self.0.lock().will_open_menu = Some(callback);
     }
 
-    fn on_validate_app_menu_command(&self, callback: Box<dyn FnMut(&dyn Action) -> bool>) {
+    fn on_validate_app_menu_command(
+        &self,
+        callback: Box<dyn FnMut(&dyn Action) -> Option<gpui::MenuCommandState>>,
+    ) {
         self.0.lock().validate_menu_command = Some(callback);
     }
 
@@ -1643,33 +1657,53 @@ extern "C-unwind" fn handle_menu_item(this: &AnyObject, _: Sel, item: *mut AnyOb
     }
 }
 
-extern "C-unwind" fn validate_menu_item(this: &AnyObject, _: Sel, item: *mut AnyObject) -> Bool {
-    unsafe {
-        let mut result = false;
-        let platform = get_mac_platform(this);
+extern "C-unwind" fn validate_menu_item(this: &AnyObject, _: Sel, item: *mut NSMenuItem) -> Bool {
+    // SAFETY: AppKit validates a live menu item on our registered delegate.
+    let Some(item) = (unsafe { item.as_ref() }) else {
+        return Bool::NO;
+    };
+    // SAFETY: The delegate owns the platform ivar for its lifetime.
+    let platform = unsafe { get_mac_platform(this) };
+    let tag = item.tag();
+    let (mut validate, action, disabled) = {
         let mut lock = platform.0.lock();
-        if let Some(mut callback) = lock.validate_menu_command.take() {
-            let tag: NSInteger = if item.is_null() {
-                0
-            } else {
-                msg_send![item, tag]
-            };
-            // As in `handle_menu_item`, the tag may have no action.
-            let action = lock
-                .menu_actions
-                .get(tag)
-                .map(|(action, disabled)| (action.boxed_clone(), *disabled));
-            drop(lock);
-            if let Some((action, disabled)) = action {
-                result = !disabled && callback(action.as_ref());
-            }
-            platform
-                .0
-                .lock()
-                .validate_menu_command
-                .get_or_insert(callback);
-        }
-        result.to_objc()
+        let Some((action, disabled)) = lock.menu_actions.get(tag) else {
+            return Bool::NO;
+        };
+        let (action, disabled) = (action.boxed_clone(), *disabled);
+        let Some(validate) = lock.validate_menu_command.take() else {
+            return Bool::NO;
+        };
+        (validate, action, disabled)
+    };
+    let state = validate(action.as_ref());
+    platform
+        .0
+        .lock()
+        .validate_menu_command
+        .get_or_insert(validate);
+    let Some(state) = state else {
+        return Bool::NO;
+    };
+    set_menu_shortcut(item, state.binding.as_ref());
+    (!disabled && state.enabled).to_objc()
+}
+
+fn set_menu_shortcut(item: &NSMenuItem, binding: Option<&KeyBinding>) {
+    let mut mask = NSEventModifierFlags::empty();
+    let key = if let Some([stroke]) = binding.map(KeyBinding::keystrokes) {
+        let modifiers = stroke.modifiers();
+        mask.set(NSEventModifierFlags::Command, modifiers.platform);
+        mask.set(NSEventModifierFlags::Control, modifiers.control);
+        mask.set(NSEventModifierFlags::Option, modifiers.alt);
+        mask.set(NSEventModifierFlags::Shift, modifiers.shift);
+        NSString::from_str(&key_to_menu_equivalent(stroke.key()))
+    } else {
+        NSString::from_str("")
+    };
+    if item.keyEquivalent() != key || item.keyEquivalentModifierMask() != mask {
+        item.setKeyEquivalent(&key);
+        item.setKeyEquivalentModifierMask(mask);
     }
 }
 
@@ -1856,6 +1890,7 @@ mod menu_action_tests {
         let mut actions = MenuActions::default();
         actions.push(MenuSurface::Main, First.boxed_clone(), false);
 
+        assert!(actions.get(0).is_none());
         assert!(actions.get(9).is_none());
         assert!(actions.get(DOCK_TAG_BASE).is_none());
         assert!(actions.get(-1).is_none());

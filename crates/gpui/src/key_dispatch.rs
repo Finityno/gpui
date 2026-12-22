@@ -25,9 +25,7 @@
 //! }
 //!```
 //!
-//! The keybindings themselves are managed independently by calling cx.bind_keys().
-//! (Though mostly when developing Zed itself, you just need to add a new line to
-//!  assets/keymaps/default-{platform}.json).
+//! Register the keybindings separately with `cx.bind_keys()`.
 //!
 //! ```ignore
 //! cx.bind_keys([
@@ -41,8 +39,8 @@
 //!
 //! In real apps, it is a little more complicated than this, because typically you have
 //! several nested views that each register keyboard handlers. In this case action matching
-//! bubbles up from the bottom. For example in Zed, the Workspace is the top-level view, which contains Pane's, which contain Editors. If there are conflicting keybindings defined
-//! then the Editor's bindings take precedence over the Pane's bindings, which take precedence over the Workspace.
+//! bubbles up from the bottom. For example, if a workspace contains a pane with a focused
+//! editor, the editor's bindings take precedence over the pane's, then the workspace's.
 //!
 //! In GPUI, keybindings are not limited to just single keystrokes, you can define
 //! sequences by separating the keys with a space:
@@ -618,7 +616,7 @@ impl DispatchTree {
         false
     }
 
-    pub(crate) fn available_actions(&self, target: DispatchNodeId) -> Vec<Box<dyn Action>> {
+    pub(crate) fn available_actions(&self, target: Option<DispatchNodeId>) -> Vec<Box<dyn Action>> {
         let mut actions = Vec::<Box<dyn Action>>::new();
         for node_id in self.dispatch_path(target) {
             let node = &self.nodes[node_id.0];
@@ -637,7 +635,11 @@ impl DispatchTree {
         actions
     }
 
-    pub(crate) fn is_action_available(&self, action: &dyn Action, target: DispatchNodeId) -> bool {
+    pub(crate) fn is_action_available(
+        &self,
+        action: &dyn Action,
+        target: Option<DispatchNodeId>,
+    ) -> bool {
         for node_id in self.dispatch_path(target) {
             let node = &self.nodes[node_id.0];
             if node
@@ -665,10 +667,7 @@ impl DispatchTree {
         // methods, but this can't be done very cleanly since keymap must be borrowed.
         let keymap = self.keymap.borrow();
         keymap
-            .bindings_for_action(action)
-            .filter(|binding| {
-                Self::binding_matches_predicate_and_not_shadowed(&keymap, binding, context_stack)
-            })
+            .bindings_for_action_in_context(action, context_stack)
             .cloned()
             .collect()
     }
@@ -682,25 +681,9 @@ impl DispatchTree {
     ) -> Option<KeyBinding> {
         let keymap = self.keymap.borrow();
         keymap
-            .bindings_for_action(action)
-            .rev()
-            .find(|binding| {
-                Self::binding_matches_predicate_and_not_shadowed(&keymap, binding, context_stack)
-            })
+            .bindings_for_action_in_context(action, context_stack)
+            .next_back()
             .cloned()
-    }
-
-    fn binding_matches_predicate_and_not_shadowed(
-        keymap: &Keymap,
-        binding: &KeyBinding,
-        context_stack: &[KeyContext],
-    ) -> bool {
-        let (bindings, _) = keymap.bindings_for_input(&binding.keystrokes, context_stack);
-        if let Some(found) = bindings.iter().next() {
-            found.action.partial_eq(binding.action.as_ref())
-        } else {
-            false
-        }
     }
 
     pub(crate) fn bindings_for_input(
@@ -818,9 +801,13 @@ impl DispatchTree {
         (input, to_replay)
     }
 
-    pub(crate) fn dispatch_path(&self, target: DispatchNodeId) -> SmallVec<[DispatchNodeId; 32]> {
+    /// The path from the root to `target`; empty for no target, as before the first frame.
+    pub(crate) fn dispatch_path(
+        &self,
+        target: Option<DispatchNodeId>,
+    ) -> SmallVec<[DispatchNodeId; 32]> {
         let mut dispatch_path: SmallVec<[DispatchNodeId; 32]> = SmallVec::new();
-        let mut current_node_id = Some(target);
+        let mut current_node_id = target;
         while let Some(node_id) = current_node_id {
             dispatch_path.push(node_id);
             current_node_id = self.nodes.get(node_id.0).and_then(|node| node.parent);
@@ -866,9 +853,9 @@ impl DispatchTree {
         self.focusable_node_ids.get(&target).copied()
     }
 
-    pub(crate) fn root_node_id(&self) -> DispatchNodeId {
-        debug_assert!(!self.nodes.is_empty());
-        DispatchNodeId(0)
+    /// The root of the tree, or `None` before the first frame.
+    pub(crate) fn root_node_id(&self) -> Option<DispatchNodeId> {
+        (!self.nodes.is_empty()).then_some(DispatchNodeId(0))
     }
 
     pub(crate) fn active_node_id(&self) -> Option<DispatchNodeId> {
@@ -1388,7 +1375,7 @@ mod tests {
         tree.set_key_context(KeyContext::parse("ContextB").unwrap());
         tree.pop_node();
 
-        let dispatch_path = tree.dispatch_path(node_id);
+        let dispatch_path = tree.dispatch_path(Some(node_id));
         let result = dispatch(&mut tree, SmallVec::new(), "space", &dispatch_path);
 
         assert_eq!(result.pending.len(), 1);

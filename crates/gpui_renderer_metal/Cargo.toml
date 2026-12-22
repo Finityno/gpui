@@ -70,7 +70,7 @@ cbindgen.workspace = true
 gpui = { workspace = true, features = ["test-support"] }
 image.workspace = true
 libc.workspace = true
-objc2-core-foundation = { workspace = true, features = ["CFDictionary"] }
+objc2-core-foundation = { workspace = true, features = ["CFDictionary", "CFNumber"] }
 objc2-core-video = { workspace = true, features = ["CVBase"] }
 
 [package.metadata.docs.rs]
