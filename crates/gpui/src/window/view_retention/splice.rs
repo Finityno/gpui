@@ -44,8 +44,9 @@ use crate::{
     Point, PrepaintStateIndex, TextStyle, TextStyleRefinement, Window,
     key_dispatch::DispatchNodeId, view::ViewName,
 };
+use gpui_scheduler::Instant;
 use smallvec::SmallVec;
-use std::{mem, ops::Range, time::Instant};
+use std::{mem, ops::Range};
 
 /// A view laid out as it was last frame, to be drawn again around the nested
 /// views at `gaps`, all records of the last frame.

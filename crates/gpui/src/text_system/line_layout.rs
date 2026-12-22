@@ -1,6 +1,7 @@
 use crate::{
     FontId, GlyphId, Pixels, PlatformTextSystem, Point, SharedString, Size, TextAlign, point, px,
 };
+use gpui_scheduler::Instant;
 use gpui_util::collections::{FxHashMap, FxHashSet};
 use itertools::Itertools;
 use parking_lot::Mutex;
@@ -15,7 +16,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use super::LineWrapper;

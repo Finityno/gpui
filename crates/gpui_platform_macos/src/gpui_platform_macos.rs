@@ -135,5 +135,5 @@ fn ns_string(string: &str) -> *mut AnyObject {
 /// allocation validation executable only.
 #[cfg(feature = "text-allocation-validation")]
 pub fn admitted_text_validation_backend() -> std::sync::Arc<dyn gpui::PlatformTextSystem> {
-    std::sync::Arc::new(MacTextSystem::new())
+    std::sync::Arc::new(AppleTextSystem::new())
 }

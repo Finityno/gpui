@@ -3,7 +3,8 @@
 //! only moved it around.
 
 use super::Window;
-use std::time::{Duration, Instant};
+use gpui_scheduler::Instant;
+use std::time::Duration;
 
 /// The work a window did drawing frames since
 /// [`Window::reset_frame_work_stats`] was last called, or since it opened.

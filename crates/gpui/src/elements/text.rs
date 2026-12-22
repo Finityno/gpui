@@ -9,6 +9,7 @@ use crate::{
     WrappedLineLayout, px,
 };
 use anyhow::Context as _;
+use gpui_scheduler::Instant;
 use gpui_util::ResultExt;
 use itertools::Itertools;
 use smallvec::SmallVec;
@@ -20,7 +21,7 @@ use std::{
     rc::Rc,
     sync::Arc,
     sync::LazyLock,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 mod clickable;
