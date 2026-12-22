@@ -110,7 +110,7 @@ impl From<bool> for PaddedBool32 {
 pub struct Scene {
     /// The window request whose presentation the renderer is encoding.
     pub present_trace: Option<crate::PresentTrace>,
-    rebuilt_from: Option<(u64, std::time::Instant)>,
+    rebuilt_from: Option<(u64, gpui_scheduler::Instant)>,
     changed_quads: Vec<Bounds<ScaledPixels>>,
     // Ranges into this stream survive cached-view replay. Keep one small
     // entry per operation, with the unsorted originals in append-only arrays.
@@ -186,7 +186,7 @@ pub struct Scene {
     /// Gathered by `finish`, like the animated sprite indices.
     transitioned: Vec<TransitionedPrimitive>,
     /// When the last transition this scene carries lands.
-    transitions_end_at: Option<std::time::Instant>,
+    transitions_end_at: Option<gpui_scheduler::Instant>,
     /// Each transition's composed offset and opacity for the present being
     /// prepared, reused across presents.
     transition_states: Vec<(Point<ScaledPixels>, f32)>,
@@ -195,7 +195,7 @@ pub struct Scene {
     /// present of a new one. Zero until the first `finish`.
     content_id: u64,
     /// When [`Self::advance_time_animations`] last ran on this content.
-    last_advanced_at: Option<std::time::Instant>,
+    last_advanced_at: Option<gpui_scheduler::Instant>,
     /// One tracker per vector above, in the order `clear` destructures them.
     shrink: [CapacityShrink; 17],
     glyph_shrink: [CapacityShrink; 2],
@@ -864,7 +864,7 @@ impl Scene {
         prev_scene: &Scene,
         transition: u32,
         remapped: &mut Vec<(u32, u32)>,
-        landed_before: Option<std::time::Instant>,
+        landed_before: Option<gpui_scheduler::Instant>,
     ) -> u32 {
         if let Some(&(_, id)) = remapped.iter().find(|(source, _)| *source == transition) {
             return id;
@@ -903,7 +903,7 @@ impl Scene {
         remapped: &mut Vec<(u32, u32)>,
         moved: Option<&SceneMove>,
         transitions: &mut Vec<(u32, u32)>,
-        landed_before: Option<std::time::Instant>,
+        landed_before: Option<gpui_scheduler::Instant>,
         inherited_clip: Option<(usize, u32)>,
     ) -> u32 {
         if index == 0 { return 0; }
@@ -1030,7 +1030,7 @@ impl Scene {
         let mut remapped_transitions: Vec<(u32, u32)> = Vec::new();
         // Only content drawn again from a view's record is compacted; a
         // cached view's replay stays as it was.
-        let landed_before = rebase.map(|_| std::time::Instant::now());
+        let landed_before = rebase.map(|_| gpui_scheduler::Instant::now());
         let rebase = rebase.filter(|(from, to)| from != to);
         remapped_transitions.extend(rebase);
         // Layers moved out from under the mask around them are left out, as
@@ -1384,7 +1384,7 @@ impl Scene {
         !self.transitioned.is_empty()
             && self
                 .transitions_end_at
-                .is_some_and(|end| std::time::Instant::now() < end)
+                .is_some_and(|end| gpui_scheduler::Instant::now() < end)
     }
 
     pub(crate) fn transition_interval(&self) -> Option<std::time::Duration> {
@@ -1469,17 +1469,17 @@ impl Scene {
     }
 
     pub(crate) fn advance_time_animations_at(&mut self, elapsed: std::time::Duration) {
-        self.advance_time_animations_from(std::time::Instant::now(), elapsed);
+        self.advance_time_animations_from(gpui_scheduler::Instant::now(), elapsed);
     }
 
     /// [`Self::advance_time_animations`] with transitions and shimmers where
     /// they are at `now`, for tests that step through them.
     #[cfg(any(test, feature = "test-support"))]
-    pub fn advance_time_animations_to(&mut self, now: std::time::Instant) {
+    pub fn advance_time_animations_to(&mut self, now: gpui_scheduler::Instant) {
         self.advance_time_animations_from(now, TIME_ANIMATION_EPOCH.elapsed());
     }
 
-    fn advance_time_animations_from(&mut self, now: std::time::Instant, elapsed: std::time::Duration) {
+    fn advance_time_animations_from(&mut self, now: gpui_scheduler::Instant, elapsed: std::time::Duration) {
         self.last_advanced_at = Some(now);
         if !self.has_time_animations() && self.transitioned.is_empty() {
             return;
@@ -1564,7 +1564,7 @@ impl Scene {
     /// When [`Self::advance_time_animations`] last ran on this content, which
     /// a renderer keeps with what it presents to pass back to
     /// [`Self::time_animation_damage`].
-    pub fn last_advanced_at(&self) -> Option<std::time::Instant> {
+    pub fn last_advanced_at(&self) -> Option<gpui_scheduler::Instant> {
         self.last_advanced_at
     }
 
@@ -1590,7 +1590,7 @@ impl Scene {
     pub fn time_animation_damage(
         &self,
         viewport: Size<DevicePixels>,
-        presented_at: Option<std::time::Instant>,
+        presented_at: Option<gpui_scheduler::Instant>,
         damage: &mut Vec<Bounds<DevicePixels>>,
     ) -> bool {
         damage.clear();
@@ -1725,7 +1725,7 @@ impl Scene {
 
     /// Reject a skipped draw, a deferred frame or an intervening present
     /// even if the previous scene's contents happened to be equal.
-    pub fn rebuilt_damage(&self, content: u64, at: Option<std::time::Instant>,
+    pub fn rebuilt_damage(&self, content: u64, at: Option<gpui_scheduler::Instant>,
         viewport: Size<DevicePixels>, damage: &mut Vec<Bounds<DevicePixels>>) -> bool {
         damage.clear();
         if self.rebuilt_from.is_none() || self.rebuilt_from != at.map(|time| (content, time)) {
@@ -1782,7 +1782,7 @@ impl Scene {
     /// `false` if the transitions were not advanced with this content.
     fn transition_damage(
         &self,
-        presented_at: std::time::Instant,
+        presented_at: gpui_scheduler::Instant,
         viewport: Size<DevicePixels>,
         rects: &mut Vec<DamageRect>,
     ) -> bool {
@@ -1887,7 +1887,7 @@ impl Scene {
     /// Each transition's offset and opacity at `at`, composed with the
     /// transitions it is inside, as [`Self::advance_transitions`] composes
     /// them.
-    fn composed_transition_states(&self, at: std::time::Instant) -> Vec<(Point<ScaledPixels>, f32)> {
+    fn composed_transition_states(&self, at: gpui_scheduler::Instant) -> Vec<(Point<ScaledPixels>, f32)> {
         let mut states: Vec<(Point<ScaledPixels>, f32)> = Vec::with_capacity(self.transitions.len());
         for transition in &self.transitions {
             let own = (transition.offset_at(at), transition.transition.opacity_at(at));
@@ -1920,7 +1920,7 @@ impl Scene {
         }
     }
 
-    fn advance_transitions(&mut self, now: std::time::Instant) {
+    fn advance_transitions(&mut self, now: gpui_scheduler::Instant) {
         if self.transitioned.is_empty() && self.rounded_clips.iter().all(|clip| clip.transition == 0) {
             return;
         }
@@ -3153,7 +3153,7 @@ mod tests {
             previous.clear();
             std::mem::swap(&mut previous, &mut next);
         }
-        previous.last_advanced_at = Some(std::time::Instant::now());
+        previous.last_advanced_at = Some(gpui_scheduler::Instant::now());
         next.finish_frame(&mut previous, true);
         assert_eq!(previous.monochrome_sprites.len(), 1);
         assert!(next.monochrome_sprites.is_empty());
@@ -3214,7 +3214,7 @@ mod tests {
             source.pop_layer();
         }
 
-        let started_at = std::time::Instant::now();
+        let started_at = gpui_scheduler::Instant::now();
         let mut replayed = Scene::default();
         replayed.insert_subpixel_sprite(subpixel(91, 9.));
         replayed.insert_monochrome_sprite(monochrome(92, 9.));
@@ -3439,7 +3439,7 @@ mod tests {
         }
     }
 
-    fn rolling_in(started_at: std::time::Instant) -> SceneTransition {
+    fn rolling_in(started_at: gpui_scheduler::Instant) -> SceneTransition {
         SceneTransition {
             transition: TimeTransition::new(started_at, std::time::Duration::from_millis(100))
                 .offset(point(px(0.), px(10.)), Point::default())
@@ -3450,7 +3450,7 @@ mod tests {
     }
 
     /// A slide along x with no fade, pushed inside `parent`.
-    fn sliding(started_at: std::time::Instant, parent: u32) -> SceneTransition {
+    fn sliding(started_at: gpui_scheduler::Instant, parent: u32) -> SceneTransition {
         SceneTransition {
             transition: TimeTransition::new(started_at, std::time::Duration::from_millis(100))
                 .offset(point(px(-6.), px(0.)), Point::default()),
@@ -3490,7 +3490,7 @@ mod tests {
 
     #[test]
     fn rounded_clip_cached_subtree_joins_a_new_transition_without_moving_its_ancestor() {
-        let started_at = std::time::Instant::now();
+        let started_at = gpui_scheduler::Instant::now();
         let mut source = Scene::default();
         let outer = RoundedClipNode {
             bounds: unit_bounds(),
@@ -3519,7 +3519,7 @@ mod tests {
 
     #[test]
     fn rounded_clip_replay_remaps_parents_and_moves_only_transition_local_masks() {
-        let started_at = std::time::Instant::now();
+        let started_at = gpui_scheduler::Instant::now();
         let mut source = Scene::default();
         let Some(transition) = source.push_transition(rolling_in(started_at)) else {
             panic!("a first transition fits");
@@ -3557,7 +3557,7 @@ mod tests {
 
     #[test]
     fn a_nested_transition_moves_with_the_one_around_it() {
-        let started_at = std::time::Instant::now();
+        let started_at = gpui_scheduler::Instant::now();
         let mut scene = Scene::default();
         let Some(outer) = scene.push_transition(rolling_in(started_at)) else {
             panic!("a first transition always fits");
@@ -3581,7 +3581,7 @@ mod tests {
 
     #[test]
     fn replaying_a_nested_transition_brings_its_parent_along() {
-        let started_at = std::time::Instant::now();
+        let started_at = gpui_scheduler::Instant::now();
         let mut source = Scene::default();
         let Some(outer) = source.push_transition(rolling_in(started_at)) else {
             panic!("a first transition always fits");
@@ -3609,7 +3609,7 @@ mod tests {
 
     #[test]
     fn a_transition_moves_and_fades_what_it_covers_from_rest() {
-        let started_at = std::time::Instant::now();
+        let started_at = gpui_scheduler::Instant::now();
         let mut scene = Scene::default();
         let transition = scene.push_transition(rolling_in(started_at));
         let Some(transition) = transition else {
@@ -3660,7 +3660,7 @@ mod tests {
     /// its easing and its fade span both reach their ends.
     #[test]
     fn a_landed_transition_rests_only_where_it_ends_at_identity() {
-        let now = std::time::Instant::now();
+        let now = gpui_scheduler::Instant::now();
         let landed = TimeTransition::new(
             now - std::time::Duration::from_secs(1),
             std::time::Duration::from_millis(200),
@@ -3675,7 +3675,7 @@ mod tests {
 
     #[test]
     fn a_landed_transition_stops_asking_for_frames() {
-        let started_at = std::time::Instant::now() - std::time::Duration::from_secs(1);
+        let started_at = gpui_scheduler::Instant::now() - std::time::Duration::from_secs(1);
         let mut scene = Scene::default();
         let Some(transition) = scene.push_transition(rolling_in(started_at)) else {
             panic!("a first transition always fits");
@@ -3691,7 +3691,7 @@ mod tests {
 
     #[test]
     fn replayed_transitions_are_remapped_into_the_new_scene() {
-        let started_at = std::time::Instant::now();
+        let started_at = gpui_scheduler::Instant::now();
         let mut source = Scene::default();
         let Some(transition) = source.push_transition(rolling_in(started_at)) else {
             panic!("a first transition always fits");
@@ -3730,7 +3730,7 @@ mod tests {
 
     #[test]
     fn a_fade_can_run_over_part_of_the_transition() {
-        let started_at = std::time::Instant::now();
+        let started_at = gpui_scheduler::Instant::now();
         let transition = TimeTransition::new(started_at, std::time::Duration::from_millis(100))
             .opacity(0.0, 1.0)
             .opacity_span(0.5, 1.0);
@@ -4007,7 +4007,7 @@ mod tests {
             });
         };
 
-        let landed_at = std::time::Instant::now() - std::time::Duration::from_secs(1);
+        let landed_at = gpui_scheduler::Instant::now() - std::time::Duration::from_secs(1);
         let mut scene = shimmer_scene_with_glyphs_at(&[(100., 100.)]);
         rolling_glyph(&mut scene, landed_at);
         scene.finish();
@@ -4036,7 +4036,7 @@ mod tests {
     fn a_nested_transition_is_damaged_where_its_parents_put_it() {
         let viewport = device_viewport(1000, 1000);
         let mut damage = Vec::new();
-        let landed_at = std::time::Instant::now() - std::time::Duration::from_secs(1);
+        let landed_at = gpui_scheduler::Instant::now() - std::time::Duration::from_secs(1);
         let mut scene = Scene::default();
         let Some(parent) = scene.push_transition(rolling_in(landed_at)) else {
             panic!("a first transition always fits");
@@ -4086,7 +4086,7 @@ mod tests {
     fn a_fading_inset_shadow_damages_its_element() {
         let viewport = device_viewport(1000, 1000);
         let mut damage = Vec::new();
-        let landed_at = std::time::Instant::now() - std::time::Duration::from_secs(1);
+        let landed_at = gpui_scheduler::Instant::now() - std::time::Duration::from_secs(1);
         let mut scene = Scene::default();
         let Some(transition) = scene.push_transition(rolling_in(landed_at)) else {
             panic!("a first transition always fits");
@@ -4128,7 +4128,7 @@ mod tests {
     fn a_bouncing_quad_in_a_moving_transition_damages_both_sweeps() {
         let viewport = device_viewport(1000, 1000);
         let mut damage = Vec::new();
-        let landed_at = std::time::Instant::now() - std::time::Duration::from_secs(1);
+        let landed_at = gpui_scheduler::Instant::now() - std::time::Duration::from_secs(1);
         let mut scene = Scene::default();
         let Some(transition) = scene.push_transition(rolling_in(landed_at)) else {
             panic!("a first transition always fits");
@@ -4501,7 +4501,7 @@ mod tests {
     /// from where it was painted its damage follows it there.
     #[test]
     fn an_offset_quad_in_a_transition_neither_compounds_nor_loses_its_damage() {
-        let landed_at = std::time::Instant::now() - std::time::Duration::from_secs(1);
+        let landed_at = gpui_scheduler::Instant::now() - std::time::Duration::from_secs(1);
         let mut scene = Scene::default();
         let Some(transition) = scene.push_transition(SceneTransition {
             transition: TimeTransition::new(landed_at, std::time::Duration::from_millis(100))
@@ -4656,7 +4656,7 @@ mod tests {
                 transformation: sprite.transformation,
             }
         }
-        let started_at = std::time::Instant::now();
+        let started_at = gpui_scheduler::Instant::now();
         let offscreen = MonochromeSprite {
             bounds: Bounds {
                 origin: point(ScaledPixels::from(50.), ScaledPixels::from(0.)),
@@ -5772,8 +5772,8 @@ impl OpacityCycle {
     }
 }
 
-static TIME_ANIMATION_EPOCH: std::sync::LazyLock<std::time::Instant> =
-    std::sync::LazyLock::new(std::time::Instant::now);
+static TIME_ANIMATION_EPOCH: std::sync::LazyLock<gpui_scheduler::Instant> =
+    std::sync::LazyLock::new(gpui_scheduler::Instant::now);
 
 /// How far through a cycle of `period` the shared animation clock is, in
 /// `0..1`. Computed in `f64` so the phase does not step after long uptimes.
@@ -5797,7 +5797,7 @@ fn time_animation_phase(period: std::time::Duration) -> f32 {
 /// so content can travel into or out of a clipped slot.
 #[derive(Copy, Clone, Debug)]
 pub struct TimeTransition {
-    started_at: std::time::Instant,
+    started_at: gpui_scheduler::Instant,
     duration: std::time::Duration,
     from_offset: Point<Pixels>,
     to_offset: Point<Pixels>,
@@ -5812,7 +5812,7 @@ pub struct TimeTransition {
 impl TimeTransition {
     /// A transition of `duration` from `started_at` that, until configured,
     /// neither moves nor fades anything.
-    pub fn new(started_at: std::time::Instant, duration: std::time::Duration) -> Self {
+    pub fn new(started_at: gpui_scheduler::Instant, duration: std::time::Duration) -> Self {
         Self {
             started_at,
             duration,
@@ -5875,7 +5875,7 @@ impl TimeTransition {
     /// painted: no offset, full opacity. An easing that does not end at 1,
     /// or a fade span that ends past the transition, leaves the content short
     /// of its endpoints, so it does not rest there.
-    pub(crate) fn rests_at_identity_by(&self, now: std::time::Instant) -> bool {
+    pub(crate) fn rests_at_identity_by(&self, now: gpui_scheduler::Instant) -> bool {
         self.ends_at() <= now
             && self.to_offset == Point::default()
             && self.to_opacity == 1.0
@@ -5884,12 +5884,12 @@ impl TimeTransition {
     }
 
     /// When the transition lands.
-    pub fn ends_at(&self) -> std::time::Instant {
+    pub fn ends_at(&self) -> gpui_scheduler::Instant {
         self.started_at + self.duration
     }
 
     /// Linear progress at `now`, in `0..=1`.
-    pub fn progress_at(&self, now: std::time::Instant) -> f32 {
+    pub fn progress_at(&self, now: gpui_scheduler::Instant) -> f32 {
         let duration = self.duration.as_secs_f32();
         if duration <= 0.0 {
             return 1.0;
@@ -5898,13 +5898,13 @@ impl TimeTransition {
     }
 
     /// Offset from the painted position at `now`.
-    pub fn offset_at(&self, now: std::time::Instant) -> Point<Pixels> {
+    pub fn offset_at(&self, now: gpui_scheduler::Instant) -> Point<Pixels> {
         let eased = (self.easing)(self.progress_at(now));
         self.from_offset + (self.to_offset - self.from_offset) * eased
     }
 
     /// Opacity factor at `now`.
-    pub fn opacity_at(&self, now: std::time::Instant) -> f32 {
+    pub fn opacity_at(&self, now: gpui_scheduler::Instant) -> f32 {
         let (start, end) = self.opacity_span;
         let progress = self.progress_at(now);
         let span_progress = if end > start {
@@ -5943,7 +5943,7 @@ pub(crate) struct SceneTransition {
 }
 
 impl SceneTransition {
-    fn offset_at(&self, now: std::time::Instant) -> Point<ScaledPixels> {
+    fn offset_at(&self, now: gpui_scheduler::Instant) -> Point<ScaledPixels> {
         self.transition.offset_at(now).scale(self.scale_factor)
     }
 }

@@ -4193,7 +4193,7 @@ fn update_window_scale_factor(window_state: &Arc<Mutex<MacWindowState>>) {
     let scale_factor = lock.scale_factor();
     let size = lock.content_size();
     let drawable_size = size.to_device_pixels(scale_factor);
-    let layer = lock.renderer.layer_ptr().cast::<AnyObject>();
+    let layer = lock.renderer.backing_layer_ptr().cast::<AnyObject>();
     if !layer.is_null() {
         unsafe {
             let _: () = msg_send![
@@ -4430,7 +4430,7 @@ extern "C" fn close_window(this: &AnyObject, _: Sel) {
 extern "C" fn make_backing_layer(this: &AnyObject, _: Sel) -> *mut AnyObject {
     let window_state = unsafe { get_window_state(this) };
     let window_state = window_state.as_ref().lock();
-    window_state.renderer.layer_ptr() as *mut AnyObject
+    window_state.renderer.backing_layer_ptr() as *mut AnyObject
 }
 
 extern "C" fn view_did_change_backing_properties(this: &AnyObject, _: Sel) {

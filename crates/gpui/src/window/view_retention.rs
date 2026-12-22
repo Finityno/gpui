@@ -72,10 +72,11 @@ use gpui_util::collections::FxHashMap;
 use dependencies::{
     AmbientReads, DependencyChange, DependencyRecording, Recorded, RenderDependencies,
 };
+use gpui_scheduler::Instant;
 use gpui_util::ResultExt;
 use refineable::Refineable;
 use smallvec::SmallVec;
-use std::{any::TypeId, cell::RefCell, ops::Range, rc::Rc, sync::OnceLock, time::Instant};
+use std::{any::TypeId, cell::RefCell, ops::Range, rc::Rc, sync::OnceLock};
 
 /// Whether view retention starts out on: `GPUI_RETAINED_VIEWS=1` (or `true`).
 pub(crate) fn view_retention_from_environment() -> bool {

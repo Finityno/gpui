@@ -1057,8 +1057,17 @@ impl MetalRenderer {
         self.layer.as_deref()
     }
 
+    /// Null for a window that draws into surfaces of its own.
+    #[deprecated(note = "use `backing_layer_ptr`, which every window has")]
+    pub fn layer_ptr(&self) -> *mut CAMetalLayer {
+        self.layer
+            .as_ref()
+            .map(|layer| Retained::as_ptr(layer).cast_mut())
+            .unwrap_or(ptr::null_mut())
+    }
+
     /// The layer a window's view is backed by.
-    pub fn layer_ptr(&self) -> *mut CALayer {
+    pub fn backing_layer_ptr(&self) -> *mut CALayer {
         #[cfg(target_os = "macos")]
         if let Some(swapchain) = &self.swapchain {
             return Retained::as_ptr(swapchain.layer()).cast_mut();
@@ -5801,7 +5810,7 @@ mod present_report_tests {
         if renderer.swapchain.is_none() {
             return Ok(());
         }
-        assert!(!renderer.layer_ptr().is_null());
+        assert!(!renderer.backing_layer_ptr().is_null());
         if let Some(swapchain) = &mut renderer.swapchain {
             swapchain.detached = true;
         }
