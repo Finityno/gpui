@@ -2121,6 +2121,20 @@ impl Window {
         self.next_frame.retained_views.records.len()
     }
 
+    /// Keeps what the views last frame's `records` stand for, drawn in a
+    /// deferred draw copied from that frame, accessed as they were laid out.
+    /// The view that deferred them, drawn again too, left it to them, and
+    /// their prepaint, which starts after this, does not include it.
+    pub(crate) fn keep_deferred_layout_states(&mut self, records: Range<usize>) {
+        let Some(records) = self.rendered_frame.retained_views.records.get(records) else {
+            return;
+        };
+        let layouts = records.iter().filter_map(|record| record.layout.as_deref());
+        self.next_frame
+            .accessed_element_states
+            .extend(layouts.flat_map(|layout| layout.element_states.iter().cloned()));
+    }
+
     /// Copies the records of the views a deferred draw drew last frame,
     /// `records` there, along with its prepaint drawn again from `from` to
     /// `to`, returning where they landed. Without them, the views it drew
@@ -2503,6 +2517,18 @@ pub(crate) enum ViewPrepaint {
     Spliced(splice::SplicedPrepaint),
 }
 
+/// A view built as far as asking for its layout, where it was laid out last
+/// frame; see [`Window::request_kept_layout`].
+struct KeptLayoutRequest {
+    element: AnyElement,
+    layout_id: LayoutId,
+    layout: Option<Rc<RetainedLayout>>,
+    dependencies: Recorded,
+    /// Whether it asked for the layout it had, or for one that moves nothing
+    /// around it.
+    unchanged: bool,
+}
+
 impl Window {
     /// Lays out an entity view with view retention on.
     pub(crate) fn request_retained_view_layout(
@@ -2699,72 +2725,22 @@ impl Window {
         render: &mut dyn FnMut(&mut Window, &mut App) -> AnyElement,
         cx: &mut App,
     ) -> ViewPrepaint {
-        self.try_build_at_kept_layout(previous, bounds, global_id, source, render, false, cx)
-            .unwrap_or_else(|| unreachable!("only a strict build gives up"))
-    }
-
-    /// Builds a view at the nodes it kept, as [`Self::build_at_kept_layout`]
-    /// does, unless `strict` and it asks for another layout, or its kept
-    /// layout is out of date: then it gives up, without prepainting it, for
-    /// what is drawn around it to be built instead (see [`splice`]).
-    pub(super) fn try_build_at_kept_layout(
-        &mut self,
-        previous: usize,
-        bounds: Bounds<Pixels>,
-        global_id: &GlobalElementId,
-        source: ViewSource,
-        render: &mut dyn FnMut(&mut Window, &mut App) -> AnyElement,
-        strict: bool,
-        cx: &mut App,
-    ) -> Option<ViewPrepaint> {
         let Some(kept) = self.rendered_frame.retained_views.records[previous]
             .layout
             .clone()
         else {
-            return Some(self.build_view_at(bounds, global_id, source, render, cx));
+            return self.build_view_at(bounds, global_id, source, render, cx);
         };
-        {
-            let records = &self.rendered_frame.retained_views.records;
-            let nested = records[previous].nested;
-            if let Some(engine) = self.layout_engine.as_mut() {
-                for record in &records[previous..=previous + nested] {
-                    if let Some(layout) = record.layout.as_deref() {
-                        engine.release_kept(&layout.keys);
-                    }
-                }
-            }
-        }
-        let writes_before = self
-            .layout_engine
-            .as_ref()
-            .map_or(0, |engine| engine.layout_writes());
         let recording = self.begin_view_prepaint(global_id, source, cx);
-        let layout_recording = self.begin_view_layout(cx);
-        let view_key = kept.view_key.unwrap_or_else(|| self.layout_keys.prepaint_scope());
-        self.layout_keys.push_key(view_key);
-        let mut element = render(self, cx);
-        let layout_id = element.request_layout(self, cx);
-        let (layout, layout_dependencies) = self.finish_view_layout(layout_recording, layout_id, cx);
-        self.layout_keys.pop();
-        // A kept layout stands if the view asked for the nodes it had, as they
-        // were, and they were laid out since they last changed: a tree laid
-        // out on its own (a list item) that nothing laid out again this frame
-        // still holds the layout it had then, unless a view nested in it was
-        // given up on and left it elsewhere. A node also stands if, its tree
-        // laid out again, it and everything around it come out as they were.
-        let unchanged = layout_id == kept.root
-            && (self.layout_engine.as_ref().is_some_and(|engine| {
-                engine.layout_writes() == writes_before
-                    && !engine.needs_layout(layout_id)
-                    && !engine.laid_out_elsewhere(layout_id)
-            }) || self.lay_out_again_in_place(layout_id, bounds, cx));
+        let KeptLayoutRequest {
+            mut element,
+            layout_id,
+            layout,
+            dependencies: layout_dependencies,
+            unchanged,
+        } = self.request_kept_layout(previous, &kept, bounds, render, cx);
         if unchanged {
             element.prepaint(self, cx);
-        } else if strict {
-            // Given up on: what was drawn around it is built instead, which
-            // lays it out again with the rest.
-            self.finish_view_prepaint(recording, bounds, None, Some(layout_dependencies), cx);
-            return None;
         } else {
             // Laid out on its own at the size it was given: what is around it
             // was laid out with the layout it had, and may have stretched or
@@ -2790,7 +2766,61 @@ impl Window {
             Some(layout_dependencies),
             cx,
         );
-        Some(ViewPrepaint::Built { element, record })
+        ViewPrepaint::Built { element, record }
+    }
+
+    /// Builds the view of last frame's record `previous` as far as asking for
+    /// its layout, at the nodes it `kept`, and finds out whether that is the
+    /// layout it had.
+    fn request_kept_layout(
+        &mut self,
+        previous: usize,
+        kept: &RetainedLayout,
+        bounds: Bounds<Pixels>,
+        render: &mut dyn FnMut(&mut Window, &mut App) -> AnyElement,
+        cx: &mut App,
+    ) -> KeptLayoutRequest {
+        {
+            let records = &self.rendered_frame.retained_views.records;
+            let nested = records[previous].nested;
+            if let Some(engine) = self.layout_engine.as_mut() {
+                for record in &records[previous..=previous + nested] {
+                    if let Some(layout) = record.layout.as_deref() {
+                        engine.release_kept(&layout.keys);
+                    }
+                }
+            }
+        }
+        let writes_before = self
+            .layout_engine
+            .as_ref()
+            .map_or(0, |engine| engine.layout_writes());
+        let layout_recording = self.begin_view_layout(cx);
+        let view_key = kept.view_key.unwrap_or_else(|| self.layout_keys.prepaint_scope());
+        self.layout_keys.push_key(view_key);
+        let mut element = render(self, cx);
+        let layout_id = element.request_layout(self, cx);
+        let (layout, dependencies) = self.finish_view_layout(layout_recording, layout_id, cx);
+        self.layout_keys.pop();
+        // A kept layout stands if the view asked for the nodes it had, as they
+        // were, and they were laid out since they last changed: a tree laid
+        // out on its own (a list item) that nothing laid out again this frame
+        // still holds the layout it had then, unless a view nested in it was
+        // given up on and left it elsewhere. A node also stands if, its tree
+        // laid out again, it and everything around it come out as they were.
+        let unchanged = layout_id == kept.root
+            && (self.layout_engine.as_ref().is_some_and(|engine| {
+                engine.layout_writes() == writes_before
+                    && !engine.needs_layout(layout_id)
+                    && !engine.laid_out_elsewhere(layout_id)
+            }) || self.lay_out_again_in_place(layout_id, bounds, cx));
+        KeptLayoutRequest {
+            element,
+            layout_id,
+            layout,
+            dependencies,
+            unchanged,
+        }
     }
 
     /// Lays out again, in the space it was last laid out in, the tree the

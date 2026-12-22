@@ -576,6 +576,271 @@ fn new_texture(
         .with_context(|| format!("allocating {what}"))
 }
 
+/// Whether glyph layers are reused, and whether glyphs are packed.
+fn glyph_layer_settings() -> (bool, bool) {
+    let reuse_glyph_layers = std::env::var("GPUI_GLYPH_LAYERS").as_deref() == Ok("1");
+    (reuse_glyph_layers, reuse_glyph_layers || std::env::var("GPUI_COMPACT_GLYPHS").as_deref() == Ok("1"))
+}
+
+/// Builds the pipelines every window draws with on a thread of its own, so
+/// the first window finds them ready. Called as the app starts, while AppKit
+/// has the main thread; a window that opens sooner waits for the rest.
+///
+/// That is about 7 ms when macOS has the compiled shaders in its cache, and
+/// more when it does not (the first launch, or after a system update).
+#[cfg(target_os = "macos")]
+pub fn prepare_pipelines() {
+    let prepared = std::thread::Builder::new().name("MetalPipelines".into()).spawn(|| {
+        // SAFETY: The call takes no pointers and changes only this thread.
+        // The main thread may wait for this one, which `OnceLock` does not
+        // tell the scheduler, so it runs at the main thread's priority.
+        let status = unsafe { libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE, 0) };
+        if status != 0 {
+            log::debug!("Preparing the Metal pipelines at the default priority: status {status}");
+        }
+        objc2::rc::autoreleasepool(|_| {
+            if let Err(error) = MetalRenderer::create_device().and_then(|device| SharedPipelines::for_device(&device)) {
+                log::warn!("Could not prepare the Metal pipelines ahead of the first window: {error:#}");
+            }
+        });
+    });
+    if let Err(error) = prepared {
+        log::warn!("Could not start the thread that prepares the Metal pipelines: {error}");
+    }
+}
+
+/// The compiled pipeline and depth states, which depend on nothing but the
+/// device. Metal's state objects never change and can be used from any thread,
+/// so every renderer on a device draws with the same ones.
+#[derive(Clone)]
+struct SharedPipelines {
+    device: MetalDevice,
+    path_tiles_pipeline_state: MetalPipelineState,
+    shadows_pipeline_state: MetalPipelineState,
+    quads_pipeline_state: MetalPipelineState,
+    quads_glass_pipeline_state: MetalPipelineState,
+    opaque_quads_pipeline_state: MetalPipelineState,
+    previous_frame_pipeline: Option<MetalPipelineState>,
+    clear_damage_pipeline: MetalPipelineState,
+    seal_undamaged_pipeline: MetalPipelineState,
+    underlines_pipeline_state: MetalPipelineState,
+    monochrome_sprites_pipeline_state: MetalPipelineState,
+    packed_glyph_pipeline: Option<MetalPipelineState>,
+    polychrome_sprites_pipeline_state: MetalPipelineState,
+    surfaces_pipeline_state: MetalPipelineState,
+    native_views_pipeline_state: MetalPipelineState,
+    backdrop_blurs_pipeline_state: Option<MetalPipelineState>,
+    backdrop_blur_downsample_pipeline_state: MetalPipelineState,
+    backdrop_blur_horizontal_pipeline_state: MetalPipelineState,
+    backdrop_blur_vertical_pipeline_state: MetalPipelineState,
+    depth_write_state: MetalDepthStencilState,
+    depth_test_state: MetalDepthStencilState,
+    depth_ignore_state: MetalDepthStencilState,
+}
+
+impl SharedPipelines {
+    /// The pipelines for `device`, built the first time they are asked for.
+    /// A Mac with several GPUs can change which one it picks, so the shared
+    /// ones serve only the device they were built for.
+    fn for_device(device: &MetalDevice) -> Result<Self> {
+        static SHARED: std::sync::OnceLock<Option<SharedPipelines>> = std::sync::OnceLock::new();
+        let shared = SHARED.get_or_init(|| {
+            Self::build(device).inspect_err(|error| log::warn!("Building the shared Metal pipelines failed: {error:#}")).ok()
+        });
+        match shared {
+            Some(shared) if Retained::as_ptr(&shared.device) == Retained::as_ptr(device) => Ok(shared.clone()),
+            _ => Self::build(device),
+        }
+    }
+
+    fn build(device: &MetalDevice) -> Result<Self> {
+        #[cfg(feature = "runtime_shaders")]
+        let library = device
+            .newLibraryWithSource_options_error(
+                &NSString::from_str(SHADERS_SOURCE_FILE),
+                Some(&objc2_metal::MTLCompileOptions::new()),
+            )
+            .context("building Metal library")?;
+        #[cfg(not(feature = "runtime_shaders"))]
+        let library = device
+            .newLibraryWithData_error(&dispatch2::DispatchData::from_static_bytes(
+                SHADERS_METALLIB,
+            ))
+            .context("loading Metal library")?;
+
+        let is_apple_gpu = device.supportsFamily(MTLGPUFamily::Apple1);
+        let path_tiles_pipeline_state = build_pipeline_state(
+            device,
+            &library,
+            "path_tiles",
+            "path_tile_vertex",
+            "path_tile_fragment",
+            MTLPixelFormat::BGRA8Unorm,
+        )?;
+        let shadows_pipeline_state = build_pipeline_state(
+            device,
+            &library,
+            "shadows",
+            "shadow_vertex",
+            "shadow_fragment",
+            MTLPixelFormat::BGRA8Unorm,
+        )?;
+        let quads_pipeline_state = build_pipeline_state(
+            device,
+            &library,
+            "quads",
+            "quad_vertex",
+            "quad_fragment",
+            MTLPixelFormat::BGRA8Unorm,
+        )?;
+        let quads_glass_pipeline_state = build_pipeline_state_with_blend(
+            device,
+            &library,
+            "quads_glass",
+            "quad_vertex",
+            "quad_fragment",
+            MTLPixelFormat::BGRA8Unorm,
+            MTLBlendFactor::Zero,
+            MTLBlendFactor::One,
+        )?;
+        let previous_frame_pipeline = if is_apple_gpu
+            && std::env::var("GPUI_BLIT_UNDAMAGED").as_deref() != Ok("1")
+        {
+            Some(build_opaque_quads_pipeline_state(
+                device,
+                &library,
+                "previous frame",
+                "previous_frame_vertex",
+                "previous_frame_fragment",
+                MTLPixelFormat::BGRA8Unorm,
+            )?)
+        } else {
+            None
+        };
+        let clear_damage_pipeline = build_opaque_quads_pipeline_state(
+            device,
+            &library,
+            "clear damage",
+            "previous_frame_vertex",
+            "clear_damage_fragment",
+            MTLPixelFormat::BGRA8Unorm,
+        )?;
+        let seal_undamaged_pipeline = build_depth_only_pipeline_state(
+            device,
+            &library,
+            "seal undamaged",
+            "previous_frame_vertex",
+            "clear_damage_fragment",
+            MTLPixelFormat::BGRA8Unorm,
+        )?;
+        let opaque_quads_pipeline_state = build_opaque_quads_pipeline_state(
+            device,
+            &library,
+            "opaque_quads",
+            "opaque_quad_vertex",
+            "opaque_quad_fragment",
+            MTLPixelFormat::BGRA8Unorm,
+        )?;
+        let underlines_pipeline_state = build_pipeline_state(
+            device,
+            &library,
+            "underlines",
+            "underline_vertex",
+            "underline_fragment",
+            MTLPixelFormat::BGRA8Unorm,
+        )?;
+        let monochrome_sprites_pipeline_state = build_pipeline_state(
+            device,
+            &library,
+            "monochrome_sprites",
+            "monochrome_sprite_vertex",
+            "monochrome_sprite_fragment",
+            MTLPixelFormat::BGRA8Unorm,
+        )?;
+        let (_, compact_glyphs) = glyph_layer_settings();
+        let packed_glyph_pipeline = (cfg!(test) || compact_glyphs).then(|| build_pipeline_state(
+            device, &library, "packed_glyphs", "packed_glyph_vertex", "packed_glyph_fragment",
+            MTLPixelFormat::BGRA8Unorm,
+        )).transpose()?;
+        let polychrome_sprites_pipeline_state = build_pipeline_state(
+            device,
+            &library,
+            "polychrome_sprites",
+            "polychrome_sprite_vertex",
+            "polychrome_sprite_fragment",
+            MTLPixelFormat::BGRA8Unorm,
+        )?;
+        let surfaces_pipeline_state = build_pipeline_state(
+            device,
+            &library,
+            "surfaces",
+            "surface_vertex",
+            "surface_fragment",
+            MTLPixelFormat::BGRA8Unorm,
+        )?;
+        let native_views_pipeline_state = build_opaque_quads_pipeline_state(
+            device,
+            &library,
+            "native_views",
+            "native_view_vertex",
+            "native_view_fragment",
+            MTLPixelFormat::BGRA8Unorm,
+        )?;
+        let backdrop_blurs_pipeline_state =
+            build_backdrop_blur_pipeline_state(device, &library, MTLPixelFormat::BGRA8Unorm)?;
+        let backdrop_blur_downsample_pipeline_state = build_backdrop_blur_pass_pipeline_state(
+            device,
+            &library,
+            "backdrop_blur_downsample",
+            "backdrop_blur_downsample_fragment",
+            BACKDROP_SCRATCH_FORMAT,
+        )?;
+        let backdrop_blur_horizontal_pipeline_state = build_backdrop_blur_pass_pipeline_state(
+            device,
+            &library,
+            "backdrop_blur_horizontal",
+            "backdrop_blur_horizontal_fragment",
+            BACKDROP_SCRATCH_FORMAT,
+        )?;
+        let backdrop_blur_vertical_pipeline_state = build_backdrop_blur_pass_pipeline_state(
+            device,
+            &library,
+            "backdrop_blur_vertical",
+            "backdrop_blur_vertical_fragment",
+            BACKDROP_SCRATCH_FORMAT,
+        )?;
+
+        let depth_write_state = build_depth_stencil_state(device, MTLCompareFunction::Greater, true)?;
+        let depth_test_state = build_depth_stencil_state(device, MTLCompareFunction::Greater, false)?;
+        let depth_ignore_state = build_depth_stencil_state(device, MTLCompareFunction::Always, false)?;
+
+        Ok(Self {
+            device: device.clone(),
+            path_tiles_pipeline_state,
+            shadows_pipeline_state,
+            quads_pipeline_state,
+            quads_glass_pipeline_state,
+            opaque_quads_pipeline_state,
+            previous_frame_pipeline,
+            clear_damage_pipeline,
+            seal_undamaged_pipeline,
+            underlines_pipeline_state,
+            monochrome_sprites_pipeline_state,
+            packed_glyph_pipeline,
+            polychrome_sprites_pipeline_state,
+            surfaces_pipeline_state,
+            native_views_pipeline_state,
+            backdrop_blurs_pipeline_state,
+            backdrop_blur_downsample_pipeline_state,
+            backdrop_blur_horizontal_pipeline_state,
+            backdrop_blur_vertical_pipeline_state,
+            depth_write_state,
+            depth_test_state,
+            depth_ignore_state,
+        })
+    }
+}
+
 impl MetalRenderer {
     /// Creates a new MetalRenderer with a CAMetalLayer for window-based rendering.
     pub fn new(
@@ -787,20 +1052,6 @@ impl MetalRenderer {
         opaque: bool,
         instance_buffer_pool: Arc<Mutex<InstanceBufferPool>>,
     ) -> Result<Self> {
-        #[cfg(feature = "runtime_shaders")]
-        let library = device
-            .newLibraryWithSource_options_error(
-                &NSString::from_str(SHADERS_SOURCE_FILE),
-                Some(&objc2_metal::MTLCompileOptions::new()),
-            )
-            .context("building Metal library")?;
-        #[cfg(not(feature = "runtime_shaders"))]
-        let library = device
-            .newLibraryWithData_error(&dispatch2::DispatchData::from_static_bytes(
-                SHADERS_METALLIB,
-            ))
-            .context("loading Metal library")?;
-
         // Shared memory can be used only if CPU and GPU share the same memory space.
         // https://developer.apple.com/documentation/metal/setting-resource-storage-modes
         // iOS does not support managed resources. Its simulator may report a
@@ -812,151 +1063,31 @@ impl MetalRenderer {
         // https://developer.apple.com/documentation/metal/mtlgpufamily
         let is_apple_gpu = device.supportsFamily(MTLGPUFamily::Apple1);
 
-        let path_tiles_pipeline_state = build_pipeline_state(
-            &device,
-            &library,
-            "path_tiles",
-            "path_tile_vertex",
-            "path_tile_fragment",
-            MTLPixelFormat::BGRA8Unorm,
-        )?;
-        let shadows_pipeline_state = build_pipeline_state(
-            &device,
-            &library,
-            "shadows",
-            "shadow_vertex",
-            "shadow_fragment",
-            MTLPixelFormat::BGRA8Unorm,
-        )?;
-        let quads_pipeline_state = build_pipeline_state(
-            &device,
-            &library,
-            "quads",
-            "quad_vertex",
-            "quad_fragment",
-            MTLPixelFormat::BGRA8Unorm,
-        )?;
-        let quads_glass_pipeline_state = build_pipeline_state_with_blend(
-            &device,
-            &library,
-            "quads_glass",
-            "quad_vertex",
-            "quad_fragment",
-            MTLPixelFormat::BGRA8Unorm,
-            MTLBlendFactor::Zero,
-            MTLBlendFactor::One,
-        )?;
-        let previous_frame_pipeline = if is_apple_gpu
-            && std::env::var("GPUI_BLIT_UNDAMAGED").as_deref() != Ok("1")
-        {
-            Some(build_opaque_quads_pipeline_state(
-                &device,
-                &library,
-                "previous frame",
-                "previous_frame_vertex",
-                "previous_frame_fragment",
-                MTLPixelFormat::BGRA8Unorm,
-            )?)
-        } else {
-            None
-        };
-        let clear_damage_pipeline = build_opaque_quads_pipeline_state(
-            &device,
-            &library,
-            "clear damage",
-            "previous_frame_vertex",
-            "clear_damage_fragment",
-            MTLPixelFormat::BGRA8Unorm,
-        )?;
-        let seal_undamaged_pipeline = build_depth_only_pipeline_state(
-            &device,
-            &library,
-            "seal undamaged",
-            "previous_frame_vertex",
-            "clear_damage_fragment",
-            MTLPixelFormat::BGRA8Unorm,
-        )?;
-        let opaque_quads_pipeline_state = build_opaque_quads_pipeline_state(
-            &device,
-            &library,
-            "opaque_quads",
-            "opaque_quad_vertex",
-            "opaque_quad_fragment",
-            MTLPixelFormat::BGRA8Unorm,
-        )?;
-        let underlines_pipeline_state = build_pipeline_state(
-            &device,
-            &library,
-            "underlines",
-            "underline_vertex",
-            "underline_fragment",
-            MTLPixelFormat::BGRA8Unorm,
-        )?;
-        let monochrome_sprites_pipeline_state = build_pipeline_state(
-            &device,
-            &library,
-            "monochrome_sprites",
-            "monochrome_sprite_vertex",
-            "monochrome_sprite_fragment",
-            MTLPixelFormat::BGRA8Unorm,
-        )?;
-        let reuse_glyph_layers = std::env::var("GPUI_GLYPH_LAYERS").as_deref() == Ok("1");
-        let compact_glyphs = reuse_glyph_layers || std::env::var("GPUI_COMPACT_GLYPHS").as_deref() == Ok("1");
-        let packed_glyph_pipeline = (cfg!(test) || compact_glyphs).then(|| build_pipeline_state(
-            &device, &library, "packed_glyphs", "packed_glyph_vertex", "packed_glyph_fragment",
-            MTLPixelFormat::BGRA8Unorm,
-        )).transpose()?;
-        let polychrome_sprites_pipeline_state = build_pipeline_state(
-            &device,
-            &library,
-            "polychrome_sprites",
-            "polychrome_sprite_vertex",
-            "polychrome_sprite_fragment",
-            MTLPixelFormat::BGRA8Unorm,
-        )?;
-        let surfaces_pipeline_state = build_pipeline_state(
-            &device,
-            &library,
-            "surfaces",
-            "surface_vertex",
-            "surface_fragment",
-            MTLPixelFormat::BGRA8Unorm,
-        )?;
-        let native_views_pipeline_state = build_opaque_quads_pipeline_state(
-            &device,
-            &library,
-            "native_views",
-            "native_view_vertex",
-            "native_view_fragment",
-            MTLPixelFormat::BGRA8Unorm,
-        )?;
-        let backdrop_blurs_pipeline_state =
-            build_backdrop_blur_pipeline_state(&device, &library, MTLPixelFormat::BGRA8Unorm)?;
-        let backdrop_blur_downsample_pipeline_state = build_backdrop_blur_pass_pipeline_state(
-            &device,
-            &library,
-            "backdrop_blur_downsample",
-            "backdrop_blur_downsample_fragment",
-            BACKDROP_SCRATCH_FORMAT,
-        )?;
-        let backdrop_blur_horizontal_pipeline_state = build_backdrop_blur_pass_pipeline_state(
-            &device,
-            &library,
-            "backdrop_blur_horizontal",
-            "backdrop_blur_horizontal_fragment",
-            BACKDROP_SCRATCH_FORMAT,
-        )?;
-        let backdrop_blur_vertical_pipeline_state = build_backdrop_blur_pass_pipeline_state(
-            &device,
-            &library,
-            "backdrop_blur_vertical",
-            "backdrop_blur_vertical_fragment",
-            BACKDROP_SCRATCH_FORMAT,
-        )?;
-
-        let depth_write_state = build_depth_stencil_state(&device, MTLCompareFunction::Greater, true)?;
-        let depth_test_state = build_depth_stencil_state(&device, MTLCompareFunction::Greater, false)?;
-        let depth_ignore_state = build_depth_stencil_state(&device, MTLCompareFunction::Always, false)?;
+        let (reuse_glyph_layers, compact_glyphs) = glyph_layer_settings();
+        let SharedPipelines {
+            device: _,
+            path_tiles_pipeline_state,
+            shadows_pipeline_state,
+            quads_pipeline_state,
+            quads_glass_pipeline_state,
+            opaque_quads_pipeline_state,
+            previous_frame_pipeline,
+            clear_damage_pipeline,
+            seal_undamaged_pipeline,
+            underlines_pipeline_state,
+            monochrome_sprites_pipeline_state,
+            packed_glyph_pipeline,
+            polychrome_sprites_pipeline_state,
+            surfaces_pipeline_state,
+            native_views_pipeline_state,
+            backdrop_blurs_pipeline_state,
+            backdrop_blur_downsample_pipeline_state,
+            backdrop_blur_horizontal_pipeline_state,
+            backdrop_blur_vertical_pipeline_state,
+            depth_write_state,
+            depth_test_state,
+            depth_ignore_state,
+        } = SharedPipelines::for_device(&device)?;
 
         let command_queue = device.newCommandQueue().context("creating command queue")?;
         let supports_shared_storage = cfg!(target_os = "ios") || is_apple_gpu;
@@ -6189,6 +6320,22 @@ mod tests {
         CVPixelBufferUnlockBaseAddress, kCVPixelBufferIOSurfacePropertiesKey,
         kCVPixelBufferMetalCompatibilityKey,
     };
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn every_renderer_draws_with_the_pipelines_prepared_at_startup() -> Result<()> {
+        prepare_pipelines();
+        // Whichever of these gets there first builds them; the others wait.
+        let on_another_thread = std::thread::spawn(|| {
+            SharedPipelines::for_device(&MetalRenderer::create_device()?).map(|shared| shared.quads_pipeline_state)
+        });
+        let first = MetalRenderer::new(Default::default(), false, false)?;
+        let second = MetalRenderer::new(Default::default(), true, true)?;
+        let prepared = on_another_thread.join().map_err(|_| anyhow::anyhow!("the preparing thread panicked"))??;
+        assert_eq!(Retained::as_ptr(&first.quads_pipeline_state), Retained::as_ptr(&prepared));
+        assert_eq!(Retained::as_ptr(&second.quads_pipeline_state), Retained::as_ptr(&prepared));
+        Ok(())
+    }
 
     #[test]
     fn render_core_video_surface() {

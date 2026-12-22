@@ -277,6 +277,9 @@ fn native_activation_policy(policy: ActivationPolicy) -> NSApplicationActivation
 impl MacPlatform {
     pub fn new(headless: bool) -> Self {
         let marker = main_thread_marker().expect("Mac platform not created on main thread");
+        if !headless {
+            renderer::prepare_pipelines();
+        }
         let foreground_executor = ForegroundExecutor::new(Arc::new(AppleDispatcher::new()));
 
         #[cfg(feature = "font-kit")]

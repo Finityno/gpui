@@ -23,7 +23,8 @@
 //!   asks for the layout it had, or for one that, laid out again in its tree
 //!   (the window's, or a list item's), moves nothing outside the gap;
 //!   otherwise what was built of the splice is rolled back and the view is
-//!   built instead;
+//!   built instead. That is found out for every gap before any of them is
+//!   prepainted, since what a view does as it is prepainted stays done;
 //! - the deferred draws in the stretches it copies (a menu, a popover, a
 //!   toast of its own or of a view copied along) are copied with them and
 //!   drawn again from the last frame, as a view drawn again whole draws its
@@ -36,17 +37,17 @@
 //!   transition of its own.
 
 use super::{
-    HoverRead, PaintStatus, ViewPrepaint, ViewRebuildReason, ViewRecord, ViewSource,
-    dependencies::{DependencyChange, DependencyGenerations},
+    HoverRead, KeptLayoutRequest, PaintStatus, Recorded, RetainedLayout, ViewPrepaint,
+    ViewRebuildReason, ViewRecord, ViewSource, dependencies::{DependencyChange, DependencyGenerations},
 };
 use crate::{
-    App, Bounds, ContentMask, ElementId, EntityId, GlobalElementId, GroupHitboxes, LayoutId, Pixels,
+    AnyElement, App, Bounds, ContentMask, ElementId, EntityId, GlobalElementId, GroupHitboxes, LayoutId, Pixels,
     Point, PrepaintStateIndex, TextStyle, TextStyleRefinement, Window,
     key_dispatch::DispatchNodeId, view::ViewName,
 };
 use gpui_scheduler::Instant;
 use smallvec::SmallVec;
-use std::{mem, ops::Range};
+use std::{mem, ops::Range, rc::Rc};
 
 /// A view laid out as it was last frame, to be drawn again around the nested
 /// views at `gaps`, all records of the last frame.
@@ -67,6 +68,32 @@ pub(crate) struct SplicedPrepaint {
     /// The records copied along with it, in this frame, each with the gap it
     /// was copied before, or the number of gaps for after the last.
     copied: Vec<(usize, usize)>,
+}
+
+/// A splice whose gaps are known to ask for the layout they had, before any
+/// of them is prepainted: what a view does as it is prepainted (it counts a
+/// pass, it notes a height, it notifies) cannot be taken back, so a view is
+/// not prepainted where it would be prepainted again in the same frame.
+pub(super) struct PreparedSplice {
+    splice: Splice,
+    gaps: Vec<PreparedGap>,
+}
+
+/// How a gap is drawn, once what it asks to be laid out as is known.
+enum PreparedGap {
+    /// Drawn again around the views nested in it.
+    Spliced(PreparedSplice),
+    /// Built at the layout it kept, which stands.
+    Built {
+        element: AnyElement,
+        layout: Option<Rc<RetainedLayout>>,
+        dependencies: Recorded,
+        /// What it was built by that is hovered.
+        hovers: Vec<HoverRead>,
+    },
+    /// Built as it is prepainted: laid out on its own at its bounds, it takes
+    /// up what it did whatever it asks for.
+    AtBounds,
 }
 
 struct PrepaintedGap {
@@ -560,10 +587,137 @@ impl Window {
         }
     }
 
-    /// Builds the view of last frame's record `gap` on its own, where it was
-    /// prepainted, as far as its prepaint goes; `None` if it asks for another
-    /// layout than the one it had.
-    fn prepaint_gap(&mut self, gap: usize, cx: &mut App) -> Option<(EntityId, ViewPrepaint)> {
+    /// Puts the window where the view of last frame's record `gap` was
+    /// drawn, and runs `draw` there as that view.
+    fn in_gap<R>(
+        &mut self,
+        gap: usize,
+        cx: &mut App,
+        draw: impl FnOnce(&mut Self, &mut App) -> R,
+    ) -> R {
+        let record = &self.rendered_frame.retained_views.records[gap];
+        let entity = view_entity(&record.id).expect("a gap is a view");
+        let layout_scope = record.layout_scope;
+        let inherited = self.enter_gap(gap, false);
+        let scope = self.layout_keys.enter_prepaint_scope(layout_scope);
+        let untracked = cx.push_untracked_reads(entity);
+        let drawn = self.with_named_view(entity, ViewName::default(), |window| {
+            draw(window, cx)
+        });
+        cx.pop_untracked_reads(untracked);
+        self.layout_keys.exit_prepaint_scope(scope);
+        self.leave_gap(inherited, false);
+        drawn
+    }
+
+    /// Finds out how each gap of `splice` is drawn, building those that are
+    /// built where they were as far as their layout; `None` if one asks for
+    /// another layout than the one it had.
+    fn prepare_splice(&mut self, splice: Splice, cx: &mut App) -> Option<PreparedSplice> {
+        self.keep_copied_layouts(&splice);
+        let mut gaps = Vec::with_capacity(splice.gaps.len());
+        for &gap in &splice.gaps {
+            gaps.push(self.prepare_gap(gap, cx)?);
+        }
+        Some(PreparedSplice { splice, gaps })
+    }
+
+    /// Claims the nodes that the views `splice` copies laid out as they
+    /// prepainted, and their layouts' nodes. The gaps claim theirs as they
+    /// are built.
+    fn keep_copied_layouts(&mut self, splice: &Splice) {
+        let Some(engine) = self.layout_engine.as_mut() else {
+            return;
+        };
+        let records = &self.rendered_frame.retained_views.records;
+        let keys_before = engine.claimed_keys_len();
+        let mut index = splice.previous;
+        while index <= splice.previous + records[splice.previous].nested {
+            let nested = &records[index];
+            if splice.gaps.contains(&index) {
+                index += nested.nested + 1;
+                continue;
+            }
+            engine.keep_retained(&nested.prepaint_layout_keys);
+            if let Some(layout) = nested.layout.as_deref() {
+                engine.keep_retained(&layout.keys);
+            }
+            index += 1;
+        }
+        let keys_after = engine.claimed_keys_len();
+        let retention = &mut self.view_retention;
+        if retention.open_recordings > 0 {
+            retention.nested_keys.push(keys_before..keys_after);
+        }
+    }
+
+    /// Finds out how the view of last frame's record `gap` is drawn on its
+    /// own, where it was; `None` if it asks for another layout than the one
+    /// it had.
+    fn prepare_gap(&mut self, gap: usize, cx: &mut App) -> Option<PreparedGap> {
+        let record = &self.rendered_frame.retained_views.records[gap];
+        let entity = view_entity(&record.id).expect("a gap is a view");
+        let reason = self
+            .own_rebuild_reason(record, cx)
+            .unwrap_or(ViewRebuildReason::Notified);
+        // A gap dirty only because views nested in it are is drawn again
+        // around them in turn; its layout nodes were kept with the view
+        // around it.
+        let nested_only = reason == ViewRebuildReason::Notified
+            && !self.view_retention.notified.contains(&entity)
+            && self.rebuild_reason_besides_dirty(record, entity, cx).is_none();
+        if nested_only && let Some(splice) = self.splice_gaps(gap, cx) {
+            let rebuilds = self.view_retention.rebuilds.len();
+            let prepared = self.in_gap(gap, cx, |window, cx| {
+                window.transact(|window| window.prepare_splice(splice, cx).ok_or(()))
+            });
+            if let Ok(prepared) = prepared {
+                return Some(PreparedGap::Spliced(prepared));
+            }
+            self.view_retention.rebuilds.truncate(rebuilds);
+        }
+        self.note_rebuild(entity, reason);
+        let record = &self.rendered_frame.retained_views.records[gap];
+        let Some(kept) = record.layout.clone().filter(|_| !record.source.cached) else {
+            return Some(PreparedGap::AtBounds);
+        };
+        let id = record.id.clone();
+        let bounds = record.context.bounds;
+        let any_view = record.source.any_view.clone().expect("a gap can be built on its own");
+        self.frame_work.stats.views_rendered += 1;
+        self.take_hover_reads();
+        self.view_retention.view_stack.push(id);
+        let hovers_start = self.view_retention.hovers.len();
+        let request = self.in_gap(gap, cx, |window, cx| {
+            let mut render = |window: &mut Window, cx: &mut App| any_view.render_any(window, cx);
+            window.request_kept_layout(gap, &kept, bounds, &mut render, cx)
+        });
+        self.take_hover_reads();
+        self.view_retention.view_stack.pop();
+        let hovers = self.view_retention.hovers.drain(hovers_start..).collect();
+        let KeptLayoutRequest {
+            element,
+            layout_id: _,
+            layout,
+            dependencies,
+            unchanged,
+        } = request;
+        unchanged.then_some(PreparedGap::Built {
+            element,
+            layout,
+            dependencies,
+            hovers,
+        })
+    }
+
+    /// Prepaints the view of last frame's record `gap` where it was, drawn as
+    /// [`Self::prepare_gap`] found.
+    fn prepaint_gap(
+        &mut self,
+        gap: usize,
+        prepared: PreparedGap,
+        cx: &mut App,
+    ) -> Option<(EntityId, ViewPrepaint)> {
         let record = &self.rendered_frame.retained_views.records[gap];
         let id = record.id.clone();
         let entity = view_entity(&id).expect("a gap is a view");
@@ -574,78 +728,43 @@ impl Window {
             super::dependencies::note_state_read(&self.view_retention.every_frame);
         }
         let bounds = record.context.bounds;
-        let layout_scope = record.layout_scope;
-        let source = &record.source;
-        let cached = source.cached;
-        let any_view = source.any_view.clone().expect("a gap can be built on its own");
-        let reason = self
-            .own_rebuild_reason(record, cx)
-            .unwrap_or(ViewRebuildReason::Notified);
-        // Where its root has to be offset to land where it was, from where
-        // the layout it kept puts it.
-        let root = record.layout.as_ref().map(|layout| layout.root);
-        let offset = root.and_then(|root| {
-            let scale_factor = self.scale_factor();
-            let laid_out = self
-                .layout_engine
-                .as_mut()?
-                .layout_bounds(root, scale_factor);
-            Some(bounds.origin - laid_out.origin.map(Into::into))
-        });
-
-        let inherited = self.enter_gap(gap, false);
-        let scope = self.layout_keys.enter_prepaint_scope(layout_scope);
-        self.set_view_id(entity);
-        let untracked = cx.push_untracked_reads(entity);
-        // A gap dirty only because views nested in it are is drawn again
-        // around them in turn; its layout nodes were kept with the view
-        // around it.
-        let spliced = (reason == ViewRebuildReason::Notified
-            && !self.view_retention.notified.contains(&entity)
-            && self.rebuild_reason_besides_dirty(
-                &self.rendered_frame.retained_views.records[gap],
-                entity,
-                cx,
-            )
-            .is_none())
-        .then(|| self.splice_gaps(gap, cx))
-        .flatten()
-        .and_then(|splice| {
-            self.with_named_view(entity, ViewName::default(), |window| {
-                window.splice_prepaint(splice, cx)
-            })
-        });
-        if let Some(spliced) = spliced {
-            cx.pop_untracked_reads(untracked);
-            self.layout_keys.exit_prepaint_scope(scope);
-            self.leave_gap(inherited, false);
-            return Some((entity, spliced));
-        }
-        self.note_rebuild(entity, reason);
-        let mut render = |window: &mut Window, cx: &mut App| any_view.render_any(window, cx);
+        let any_view = record.source.any_view.clone().expect("a gap can be built on its own");
         let source = ViewSource {
             any_view: Some(any_view.clone()),
-            cached,
+            cached: record.source.cached,
         };
-        let prepaint = self.with_named_view(entity, ViewName::default(), |window| {
-            match (cached, offset) {
-                (false, Some(offset)) => window.with_absolute_element_offset(offset, |window| {
-                    window.try_build_at_kept_layout(
-                        gap,
-                        bounds,
-                        &id,
-                        source,
-                        &mut render,
-                        true,
-                        cx,
-                    )
-                }),
-                _ => Some(window.build_view_at(bounds, &id, source, &mut render, cx)),
+        let root = record.layout.as_ref().map(|layout| layout.root);
+        self.set_view_id(entity);
+        let prepaint = self.in_gap(gap, cx, |window, cx| match prepared {
+            PreparedGap::Spliced(splice) => window.prepaint_prepared_splice(splice, cx),
+            PreparedGap::AtBounds => {
+                let mut render = |window: &mut Window, cx: &mut App| any_view.render_any(window, cx);
+                Some(window.build_view_at(bounds, &id, source, &mut render, cx))
+            }
+            PreparedGap::Built {
+                mut element,
+                layout,
+                dependencies,
+                hovers,
+            } => {
+                // Where its root has to be offset to land where it was, from
+                // where the layout it kept puts it.
+                let scale_factor = window.scale_factor();
+                let laid_out = root
+                    .zip(window.layout_engine.as_mut())
+                    .map(|(root, engine)| engine.layout_bounds(root, scale_factor));
+                let offset = laid_out.map_or(Point::default(), |laid_out| {
+                    bounds.origin - laid_out.origin.map(Into::into)
+                });
+                let record = window.with_absolute_element_offset(offset, |window| {
+                    let recording = window.begin_record_prepaint(&id, source, cx);
+                    window.view_retention.hovers.extend(hovers);
+                    element.prepaint(window, cx);
+                    window.finish_view_prepaint(recording, bounds, layout, Some(dependencies), cx)
+                });
+                Some(ViewPrepaint::Built { element, record })
             }
         });
-        cx.pop_untracked_reads(untracked);
-        self.layout_keys.exit_prepaint_scope(scope);
-        self.leave_gap(inherited, false);
         Some((entity, prepaint?))
     }
 
@@ -656,12 +775,14 @@ impl Window {
     pub(super) fn splice_prepaint(&mut self, splice: Splice, cx: &mut App) -> Option<ViewPrepaint> {
         let focus = self.next_frame.focus;
         let rebuilds = self.view_retention.rebuilds.len();
-        match self.transact(|window| window.splice_prepaint_inner(splice, cx).ok_or(())) {
-            Ok(prepaint) => {
-                self.frame_work.stats.views_reused += 1;
-                self.frame_work.stats.views_spliced += 1;
-                Some(prepaint)
-            }
+        let prepaint = self.transact(|window| {
+            window
+                .prepare_splice(splice, cx)
+                .and_then(|prepared| window.prepaint_prepared_splice(prepared, cx))
+                .ok_or(())
+        });
+        match prepaint {
+            Ok(prepaint) => Some(prepaint),
             Err(()) => {
                 self.next_frame.focus = focus;
                 self.view_retention.rebuilds.truncate(rebuilds);
@@ -675,12 +796,20 @@ impl Window {
         }
     }
 
-    fn splice_prepaint_inner(&mut self, splice: Splice, cx: &mut App) -> Option<ViewPrepaint> {
-        let Splice {
-            previous,
-            gaps,
-            checked,
-        } = splice;
+    fn prepaint_prepared_splice(
+        &mut self,
+        prepared: PreparedSplice,
+        cx: &mut App,
+    ) -> Option<ViewPrepaint> {
+        let PreparedSplice {
+            splice:
+                Splice {
+                    previous,
+                    gaps,
+                    checked,
+                },
+            gaps: prepared_gaps,
+        } = prepared;
         let (prepaint_range, last, dependencies, own_hovers, deadline) = {
             let source = &self.rendered_frame.retained_views;
             let record = &source.records[previous];
@@ -705,29 +834,6 @@ impl Window {
                     deadline = Some(deadline.map_or(at, |earliest| earliest.min(at)));
                 }
                 index += 1;
-            }
-            // The nodes the copied views laid out as they prepainted, and
-            // their layouts' nodes; the gaps claim theirs as they are built.
-            if let Some(engine) = self.layout_engine.as_mut() {
-                let keys_before = engine.claimed_keys_len();
-                let mut index = previous;
-                while index <= previous + record.nested {
-                    if gaps.contains(&index) {
-                        index += source.records[index].nested + 1;
-                        continue;
-                    }
-                    let nested = &source.records[index];
-                    engine.keep_retained(&nested.prepaint_layout_keys);
-                    if let Some(layout) = nested.layout.as_deref() {
-                        engine.keep_retained(&layout.keys);
-                    }
-                    index += 1;
-                }
-                let keys_after = engine.claimed_keys_len();
-                let retention = &mut self.view_retention;
-                if retention.open_recordings > 0 {
-                    retention.nested_keys.push(keys_before..keys_after);
-                }
             }
             let mut dependencies = record.dependencies.clone();
             dependencies.rebuild_at = deadline;
@@ -794,7 +900,7 @@ impl Window {
         let mut prepainted = Vec::with_capacity(gaps.len());
         let mut cursor = prepaint_range.start.clone();
         let mut next_record = previous + 1;
-        for (position, &gap) in gaps.iter().enumerate() {
+        for ((position, &gap), prepared) in gaps.iter().enumerate().zip(prepared_gaps) {
             let (gap_range, gap_nested) = {
                 let gap_record = &self.rendered_frame.retained_views.records[gap];
                 (gap_record.prepaint_range.clone(), gap_record.nested)
@@ -830,7 +936,7 @@ impl Window {
                     node
                 }
             };
-            let Some((entity, prepaint)) = self.prepaint_gap(gap, cx) else {
+            let Some((entity, prepaint)) = self.prepaint_gap(gap, prepared, cx) else {
                 return self.abandon_splice_prepaint(&mut dispatch);
             };
             prepainted.push(PrepaintedGap {
@@ -904,6 +1010,8 @@ impl Window {
         let retention = &mut self.view_retention;
         let hovers_end = retention.hovers.len();
         retention.hover_nested.push(hovers_start..hovers_end);
+        self.frame_work.stats.views_reused += 1;
+        self.frame_work.stats.views_spliced += 1;
         Some(ViewPrepaint::Spliced(SplicedPrepaint {
             previous,
             index,
@@ -927,41 +1035,43 @@ impl Window {
     /// the views `records` there in `prepaint_range` (see
     /// [`Window::drew_one_view_prepaint`]), builds the view where it was if
     /// something in it has to be built, as a gap of a splice is built (or
-    /// spliced in turn). `None`, with nothing done, to draw it again from the
-    /// last frame: nothing in it has to be built, or it cannot be built on
-    /// its own, which then has the frame drawn again from scratch before it
-    /// is presented.
+    /// spliced in turn), and returns it with where its prepaint began. `None`,
+    /// with nothing done, to draw it again from the last frame: nothing in it
+    /// has to be built, or it cannot be built on its own, which then has the
+    /// frame drawn again from scratch before it is presented.
     pub(crate) fn rebuild_deferred_view(
         &mut self,
         records: &Range<usize>,
         prepaint_range: &Range<PrepaintStateIndex>,
         enclosing: &super::EnclosingViews,
         cx: &mut App,
-    ) -> Option<RebuiltDeferredView> {
-        let view = {
+    ) -> Option<(RebuiltDeferredView, PrepaintStateIndex)> {
+        let (view, whole) = {
             let source = &self.rendered_frame.retained_views.records;
             let view = super::one_view(source, records)?;
-            if !super::prepaint_spans(&source[view].prepaint_range, prepaint_range) {
-                return None;
-            }
-            view
+            (view, super::prepaint_spans(&source[view].prepaint_range, prepaint_range))
         };
         let inside_notified = mem::replace(
             &mut self.view_retention.deferred_inside_notified,
             enclosing.inside_notified(),
         );
-        let rebuilt = self.rebuild_deferred_view_at(view, cx);
+        let rebuilt = self.rebuild_deferred_view_at(view, whole, cx);
         self.view_retention.deferred_inside_notified = inside_notified;
         rebuilt
     }
 
-    fn rebuild_deferred_view_at(&mut self, view: usize, cx: &mut App) -> Option<RebuiltDeferredView> {
+    fn rebuild_deferred_view_at(
+        &mut self,
+        view: usize,
+        whole: bool,
+        cx: &mut App,
+    ) -> Option<(RebuiltDeferredView, PrepaintStateIndex)> {
         let (needs_building, buildable) = {
             let records = &self.rendered_frame.retained_views.records;
             let record = &records[view];
             let needs_building = (view..=view + record.nested)
                 .any(|inner| self.own_rebuild_reason(&records[inner], cx).is_some());
-            (needs_building, Self::buildable_on_its_own(record, record))
+            (needs_building, whole && Self::buildable_on_its_own(record, record))
         };
         #[cfg(test)]
         let buildable =
@@ -976,29 +1086,36 @@ impl Window {
             return None;
         }
         let built = self.transact(|window| {
+            let prepared = window.prepare_gap(view, cx).ok_or(())?;
+            // Where the draw begins, as one built with its element does: what
+            // the view did to be laid out comes before, not in it.
+            let start = window.prepaint_index();
             let node = window.next_frame.dispatch_tree.push_node();
-            let built = window.prepaint_gap(view, cx);
+            let built = window.prepaint_gap(view, prepared, cx);
             #[cfg(test)]
             let built = built.filter(|_| {
                 FORCED_REFUSAL.get() != Some(DeferredRebuildRefusal::AnotherLayout)
             });
             window.next_frame.dispatch_tree.pop_node();
-            built.map(|(entity, prepaint)| (node, entity, prepaint)).ok_or(())
+            built.map(|(entity, prepaint)| (start, node, entity, prepaint)).ok_or(())
         });
-        let Ok((node, entity, prepaint)) = built else {
+        let Ok((start, node, entity, prepaint)) = built else {
             // It asked for another layout than the one it had, which only the
             // views around it can lay out: as above, this frame is drawn
             // again from scratch before it is presented.
             self.view_retention.redraw_from_scratch = true;
             return None;
         };
-        Some(RebuiltDeferredView(PrepaintedGap {
-            previous: view,
-            entity,
-            id: self.rendered_frame.retained_views.records[view].id.clone(),
-            node,
-            prepaint,
-        }))
+        Some((
+            RebuiltDeferredView(PrepaintedGap {
+                previous: view,
+                entity,
+                id: self.rendered_frame.retained_views.records[view].id.clone(),
+                node,
+                prepaint,
+            }),
+            start,
+        ))
     }
 
     /// Paints the view [`Window::rebuild_deferred_view`] built, where it was

@@ -147,12 +147,14 @@ impl AppContext for AsyncApp {
 
 impl AsyncApp {
     /// Schedules all windows in the application to be redrawn.
+    #[track_caller]
     pub fn refresh(&self) {
+        let caller = std::panic::Location::caller();
         let app = self.app();
         let mut lock = app.borrow_mut();
         // A direct call would leave the refresh effect queued, which cannot wake
         // a platform render loop that has already parked.
-        lock.update(|cx| cx.refresh_windows());
+        lock.update(|cx| cx.refresh_windows_from(caller));
     }
 
     /// Get an executor which can be used to spawn futures in the background.

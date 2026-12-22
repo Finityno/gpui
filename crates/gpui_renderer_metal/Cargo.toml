@@ -31,6 +31,7 @@ dispatch2 = { workspace = true, features = ["block2"] }
 etagere.workspace = true
 gpui.workspace = true
 gpui_util.workspace = true
+libc.workspace = true
 log.workspace = true
 objc2.workspace = true
 objc2-core-foundation = { workspace = true, features = ["std", "CFBase", "CFCGTypes", "CFDictionary", "CFPropertyList", "CFString"] }
@@ -71,7 +72,6 @@ cbindgen.workspace = true
 [target.'cfg(any(target_os = "macos", target_os = "ios"))'.dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }
 image.workspace = true
-libc.workspace = true
 objc2-core-foundation = { workspace = true, features = ["CFDictionary", "CFNumber"] }
 objc2-core-video = { workspace = true, features = ["CVBase"] }
 

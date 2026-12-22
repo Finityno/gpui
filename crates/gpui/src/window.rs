@@ -64,6 +64,7 @@ use std::{
     marker::PhantomData,
     mem,
     ops::Range,
+    panic::Location,
     rc::Rc,
     sync::{Arc, atomic::AtomicBool},
     thread::AccessError,
@@ -171,6 +172,7 @@ struct WindowInvalidatorInner {
 struct FrameDirtyAccumulator {
     dirty_at: Option<Instant>,
     invalidations: u64,
+    causes: profiler::CausesOfFrame,
 }
 
 #[derive(Clone)]
@@ -195,13 +197,20 @@ impl WindowInvalidator {
         }
     }
 
-    pub(crate) fn invalidate_view(&self, entity: EntityId, cx: &mut App) -> bool {
+    /// `caller` is where the change was reported, which a drawn frame is
+    /// counted under; see [`profiler::FrameCause`].
+    pub(crate) fn invalidate_view(
+        &self,
+        entity: EntityId,
+        #[allow(unused_variables)] caller: &'static Location<'static>,
+        cx: &mut App,
+    ) -> bool {
         let mut inner = self.inner.borrow_mut();
         inner.update_count += 1;
         inner.dirty_views.insert(entity);
         if inner.draw_phase == DrawPhase::None {
             #[cfg(feature = "profiler")]
-            let dirty_at = Self::record_frame_dirty(&mut inner, || cx.background_executor().now());
+            let dirty_at = Self::record_frame_dirty(&mut inner, caller, || cx.background_executor().now());
             let became_dirty = !inner.dirty;
             inner.dirty = true;
             let waker = became_dirty.then(|| inner.platform_waker.clone()).flatten();
@@ -228,9 +237,20 @@ impl WindowInvalidator {
 
     /// Marks the window dirty or clean. `now` reads the clock of the window's
     /// app scheduler, for timestamping when the frame became dirty.
+    #[track_caller]
     pub(crate) fn set_dirty(
         &self,
         dirty: bool,
+        #[cfg(feature = "profiler")] now: impl FnOnce() -> Instant,
+    ) {
+        self.set_dirty_from(dirty, Location::caller(), #[cfg(feature = "profiler")] now);
+    }
+
+    /// [`Self::set_dirty`] on behalf of `caller`.
+    pub(crate) fn set_dirty_from(
+        &self,
+        dirty: bool,
+        #[allow(unused_variables)] caller: &'static Location<'static>,
         #[cfg(feature = "profiler")] now: impl FnOnce() -> Instant,
     ) {
         let mut inner = self.inner.borrow_mut();
@@ -240,7 +260,7 @@ impl WindowInvalidator {
             inner.update_count += 1;
         }
         #[cfg(feature = "profiler")]
-        let dirty_at = dirty.then(|| Self::record_frame_dirty(&mut inner, now));
+        let dirty_at = dirty.then(|| Self::record_frame_dirty(&mut inner, caller, now));
         let waker = became_dirty.then(|| inner.platform_waker.clone()).flatten();
         #[cfg(feature = "profiler")]
         let window_id = inner.window_id;
@@ -285,10 +305,12 @@ impl WindowInvalidator {
     #[cfg(feature = "profiler")]
     fn record_frame_dirty(
         inner: &mut WindowInvalidatorInner,
+        caller: &'static Location<'static>,
         now: impl FnOnce() -> Instant,
     ) -> Instant {
         let dirty_at = *inner.frame_dirty.dirty_at.get_or_insert_with(now);
         inner.frame_dirty.invalidations += 1;
+        inner.frame_dirty.causes.add(caller);
         dirty_at
     }
 
@@ -3404,6 +3426,7 @@ impl Window {
     }
 
     /// Mark the window as dirty, scheduling it to be redrawn on the next frame.
+    #[track_caller]
     pub fn refresh(&mut self) {
         if self.invalidator.not_drawing() {
             self.refreshing = true;
@@ -3653,12 +3676,12 @@ impl Window {
     #[track_caller]
     pub fn request_animation_frame(&self) {
         let entity = self.current_view();
+        let caller = Location::caller();
         if let Some(trace) = &self.present_trace {
-            let caller = std::panic::Location::caller();
             let file = caller.file().rsplit(['/', '\\']).next().unwrap_or("unknown");
             trace.record(format_args!("animation_callback owner={file}:{} entity={entity:?}", caller.line()));
         }
-        self.on_next_frame(move |_, cx| cx.notify(entity));
+        self.on_next_frame(move |_, cx| cx.notify_from(entity, caller));
     }
 
     /// Runs all callbacks scheduled via [`Self::on_next_frame`], returning how many ran.
@@ -4875,6 +4898,8 @@ impl Window {
                 .set_refresh_interval(self.refresh_interval(cx));
             let draw_duration =
                 self.end_draw_profile(frame_dirty.dirty_at, frame_dirty.invalidations, cx);
+            self.window_profiler
+                .record_frame_causes(&frame_dirty.causes, draw_duration);
             self.debug_frame_overlay.record_frame(draw_duration);
         }
 
@@ -5110,6 +5135,22 @@ impl Window {
     #[cfg(feature = "profiler")]
     pub fn frame_duration_snapshot(&self) -> profiler::FrameDurationSnapshot {
         self.window_profiler.frame_duration_snapshot()
+    }
+
+    /// What this window's frames were drawn for since it opened: every place
+    /// in the code that asked for one, with how many it had a part in.
+    ///
+    /// Kept in every build with the profiler, so that an app can report from
+    /// a user's machine what keeps it drawing while nothing seems to happen.
+    #[cfg(feature = "profiler")]
+    pub fn frame_causes(&self) -> Vec<profiler::FrameCause> {
+        self.window_profiler.frame_causes()
+    }
+
+    /// What in the frame on screen moves by itself, and so has the window
+    /// present it again and again with nothing drawn.
+    pub fn scene_animations(&self) -> crate::SceneAnimations {
+        self.rendered_frame.scene.animations()
     }
 
     /// Returns the current mode of the debug frame overlay.
@@ -5431,7 +5472,12 @@ impl Window {
                 let previous_rounded_clip = self.rounded_clip.clone();
                 let previous_gpu_clip = self.next_frame.scene.current_rounded_clip;
                 self.install_rounded_clip(rounded_clip);
-                let prepaint_start = self.prepaint_index();
+                if element.is_none() {
+                    let records =
+                        self.next_frame.deferred_draws[deferred_draw_ix].retained_records.clone();
+                    self.keep_deferred_layout_states(records);
+                }
+                let mut prepaint_start = self.prepaint_index();
                 let records_start = self.retained_records_len();
                 let retained_records = if let Some(mut element) = element {
                     let recording = self.begin_deferred_view(&enclosing_views, cx);
@@ -5474,7 +5520,8 @@ impl Window {
                     } else {
                         None
                     };
-                    if let Some((rebuilt, accessed_entities)) = rebuilt {
+                    if let Some(((rebuilt, start), accessed_entities)) = rebuilt {
+                        prepaint_start = start;
                         let deferred_draw = &mut self.next_frame.deferred_draws[deferred_draw_ix];
                         deferred_draw.rebuilt = Some(rebuilt);
                         deferred_draw.accessed_entities = accessed_entities;
@@ -5722,10 +5769,11 @@ impl Window {
             .is_some()
     }
 
-    pub(crate) fn invalidate_for_refresh(&mut self) {
+    pub(crate) fn invalidate_for_refresh(&mut self, caller: &'static Location<'static>) {
         self.refreshing = true;
-        self.invalidator.set_dirty(
+        self.invalidator.set_dirty_from(
             true,
+            caller,
             #[cfg(feature = "profiler")]
             || self.window_profiler.now(),
         );
@@ -10661,6 +10709,86 @@ mod tests {
                 })
                 .expect("inspect presented frame");
             assert_eq!(callback_ran.get(), schedule_callback);
+        }
+    }
+
+    /// A frame is counted under every line that asked for it, and one that a
+    /// single line asked for as avoidable without it. A helper that notifies
+    /// for its caller is not counted itself.
+    #[cfg(feature = "profiler")]
+    #[gpui::test]
+    fn test_frames_are_counted_under_what_asked_for_them(cx: &mut TestAppContext) {
+        let window = cx.add_window(|_, _| EmptyView);
+        cx.run_until_parked();
+        let entity = window.root(cx).unwrap();
+
+        for _ in 0..3 {
+            entity.update(cx, |_, cx| cx.notify());
+        }
+        let alone = line!() - 2;
+        let caller = std::panic::Location::caller();
+        cx.update(|cx| {
+            cx.notify_from(entity.entity_id(), caller);
+            cx.notify(entity.entity_id());
+            cx.notify(entity.entity_id());
+        });
+        let shared = line!() - 3;
+
+        let causes = window
+            .update(cx, |_, window, _| window.frame_causes())
+            .unwrap();
+        let cause_at = |line| {
+            causes
+                .iter()
+                .find(|cause| cause.location.file() == file!() && cause.location.line() == line)
+                .map(|cause| (cause.frames, cause.only_cause))
+        };
+        assert_eq!(cause_at(alone), Some((3, 3)));
+        assert_eq!(cause_at(shared), Some((1, 0)));
+        assert_eq!(cause_at(shared + 1), Some((1, 0)));
+        assert!(
+            causes
+                .iter()
+                .any(|cause| cause.location == caller && cause.frames == 1 && cause.only_cause == 0),
+            "{causes:?}"
+        );
+    }
+
+    /// Every line is named however many share a frame, and a refresh from an
+    /// async context is counted under the line that made it.
+    #[cfg(feature = "profiler")]
+    #[gpui::test]
+    fn test_no_cause_of_a_frame_is_dropped(cx: &mut TestAppContext) {
+        let window = cx.add_window(|_, _| EmptyView);
+        cx.run_until_parked();
+        let entity = window.root(cx).unwrap().entity_id();
+        let first = line!() + 2;
+        cx.update(|cx| {
+            cx.notify(entity);
+            cx.notify(entity);
+            cx.notify(entity);
+            cx.notify(entity);
+            cx.notify(entity);
+            cx.notify(entity);
+            cx.notify(entity);
+            cx.notify(entity);
+            cx.notify(entity);
+            cx.notify(entity);
+        });
+        cx.to_async().refresh();
+        let refresh = line!() - 1;
+        cx.run_until_parked();
+
+        let causes = window
+            .update(cx, |_, window, _| window.frame_causes())
+            .unwrap();
+        for line in (first..first + 10).chain([refresh]) {
+            assert!(
+                causes
+                    .iter()
+                    .any(|cause| cause.location.file() == file!() && cause.location.line() == line),
+                "line {line} is missing from {causes:?}"
+            );
         }
     }
 
