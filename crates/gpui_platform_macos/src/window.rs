@@ -4514,7 +4514,7 @@ fn trim_idle_surfaces(
     state: &MacWindowState,
 ) -> Option<Task<()>> {
     let mut delay = state.renderer.idle_surface_trim_delay()?;
-    let executor = state.foreground_executor.background_executor().clone();
+    let executor = state.foreground_executor.background_executor();
     let window_state = Arc::downgrade(window_state);
     Some(state.foreground_executor.spawn(async move {
         loop {
