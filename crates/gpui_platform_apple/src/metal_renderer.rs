@@ -2632,7 +2632,7 @@ impl MetalRenderer {
             },
         )?;
         if let (Some(Undamaged::Kept), Some(damage)) = (undamaged, damage.as_deref()) {
-            command_encoder.setDepthStencilState(None);
+            command_encoder.setDepthStencilState(Some(&self.depth_ignore_state));
             set_fragment_value(&command_encoder, 0, &[0f32, 0., 0., alpha as f32]);
             draw_rects(&command_encoder, &self.clear_damage_pipeline, damage, viewport_size);
         }
