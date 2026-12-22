@@ -8162,20 +8162,27 @@ mod rounded_clip_pixel_tests {
     };
     use std::sync::Arc;
 
+    /// Laying out the nested fixtures without optimizations needs more than a
+    /// test thread's 2 MiB of stack, so they get the main thread's 8 MiB.
     #[test]
     fn rounded_clip_fixtures_render_on_metal() -> anyhow::Result<()> {
-        let mut cx = TestAppContext::build_with_platform(
-            TestDispatcher::new(0),
-            None,
-            Arc::new(NoopTextSystem),
-            Some(Box::new(|| {
-                Ok(Some(
-                    Box::new(MetalHeadlessRenderer::new()?) as Box<dyn PlatformHeadlessRenderer>
-                ))
-            })),
-        );
-        let failures = check_rounded_clip_fixtures(&mut cx)?;
-        assert!(failures.is_empty(), "{}", failures.join("\n"));
-        Ok(())
+        std::thread::Builder::new()
+            .stack_size(8 << 20)
+            .spawn(|| {
+                let mut cx = TestAppContext::build_with_platform(
+                    TestDispatcher::new(0),
+                    None,
+                    Arc::new(NoopTextSystem),
+                    Some(Box::new(|| {
+                        Ok(Some(
+                            Box::new(MetalHeadlessRenderer::new()?) as Box<dyn PlatformHeadlessRenderer>
+                        ))
+                    })),
+                );
+                check_rounded_clip_fixtures(&mut cx)
+            })?
+            .join()
+            .map_err(|_| anyhow::anyhow!("the fixtures panicked"))?
+            .map(|failures| assert!(failures.is_empty(), "{}", failures.join("\n")))
     }
 }
