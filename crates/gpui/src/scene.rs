@@ -159,6 +159,10 @@ pub struct Scene {
     /// How many scenes in a row, up to this one, were compared with the one
     /// before for nothing, or not compared because of that.
     fruitless_comparisons: u32,
+    /// Whether everything that animates in this finished scene has bounds.
+    /// Kept because the glyphs that say so are gone once a scene is replaced
+    /// without being compared.
+    bounded_over_time: bool,
     // Ranges into this stream survive cached-view replay. Keep one small
     // entry per operation, with the unsorted originals in append-only arrays.
     paint_operations: Vec<PaintOperation>,
@@ -1369,6 +1373,7 @@ impl Scene {
         self.step_hold = None;
         self.lifted_quads.clear();
         self.loop_damage.take();
+        self.bounded_over_time = self.reached_over_time(|_, _| {}).is_some();
     }
 
     /// Drops every occurrence of a native view but the one painted first,
@@ -2009,7 +2014,9 @@ impl Scene {
     /// carries rather than only fading it.
     fn travels(&self, mut transition: u32) -> bool {
         while let Some(index) = (transition as usize).checked_sub(1) {
-            let SceneTransition { transition: own, parent, .. } = &self.transitions[index];
+            let Some(SceneTransition { transition: own, parent, .. }) = self.transitions.get(index) else {
+                return true;
+            };
             if own.from_offset != Point::default() || own.to_offset != Point::default() {
                 return true;
             }
@@ -2080,7 +2087,7 @@ impl Scene {
         let bounded = |scene: &Self| {
             scene.surfaces.is_empty()
                 && scene.native_views.is_empty()
-                && scene.reached_over_time(|_, _| {}).is_some()
+                && scene.bounded_over_time
         };
         // Transitions are numbered anew in every scene, and none moves a clip.
         let clips = |scene: &Self| {
@@ -3839,8 +3846,29 @@ mod tests {
     /// always, and no scene knows what changed since one before a gap.
     #[test]
     fn scrolling_text_is_compared_one_frame_in_eight() {
+        compares_one_scrolled_frame_in_eight(false);
+    }
+
+    /// Also under a spinner and while words fade in, whose glyphs are gone
+    /// from a scene that was not compared.
+    #[test]
+    fn scrolling_text_that_animates_is_compared_one_frame_in_eight() {
+        compares_one_scrolled_frame_in_eight(true);
+    }
+
+    fn compares_one_scrolled_frame_in_eight(animates: bool) {
         let page = |top: f32, last: u32| {
             let mut scene = Scene::default();
+            if animates {
+                let spinner = turning_sprite(&mut scene, 700);
+                scene.insert_monochrome_sprite(spinner);
+                let fade = TimeTransition::new(gpui_scheduler::Instant::now(), std::time::Duration::from_secs(1));
+                let fade = SceneTransition { transition: fade.opacity(0., 1.), scale_factor: 1., parent: 0 };
+                let fade = scene.push_transition(fade).expect("the first transition");
+                scene.set_current_transition(fade);
+                scene.insert_monochrome_sprite(shimmering_glyph(0));
+                scene.set_current_transition(0);
+            }
             for index in 0..MAX_CHANGED_PRIMITIVES as u32 {
                 let mut glyph = shimmering_glyph(0);
                 glyph.effect = SpriteEffect::default();
