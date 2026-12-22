@@ -1172,6 +1172,9 @@ mod tests {
                 assert!(matches!(second, Ok(Err(HangMonitorError::AlreadyStarted))));
             }
         });
+
+        // Teardown flushes the first monitor, which wakes the scheduler from its OS thread.
+        cx.executor().allow_parking();
     }
 
     #[test]

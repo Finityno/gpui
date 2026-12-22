@@ -29,6 +29,7 @@ version = "0.3.0"
 publish = false
 edition = "2024"
 repository = "https://github.com/Finityno/gpui"
+homepage = "https://gpui.rs"
 
 [workspace.dependencies]
 objc2-pdf-kit = { version = "0.3.2", default-features = false, features = ["std", "PDFDocument", "objc2-app-kit"] }

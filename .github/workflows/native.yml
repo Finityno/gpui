@@ -102,19 +102,29 @@ jobs:
     if: inputs.macos
     name: Tests (macOS)
     runs-on: macos-15
+    env: { GPUI_TEST_WINDOW_MANAGER: '1' }
     timeout-minutes: 60
     steps: &desktop_test_steps
       - *checkout
       - *setup
+      - name: Check the Windows backend without default features
+        if: runner.os == 'Windows'
+        run: cargo check --locked -p gpui_platform --no-default-features
       - *install_nextest
       - *test_packages
       - *workspace_tests
+      - name: Test isolated clipboard round trips
+        env:
+          GPUI_LEAK_DETECTION: *leak_detection
+          GPUI_TEST_RUNNER: ${{ runner.environment }}
+        run: 'cargo test --locked -p gpui_platform --features test-support --test native clipboard::'
       - *cache_stats
 
   windows_tests:
     if: inputs.windows
     name: Tests (Windows)
     runs-on: windows-2022
+    env: { GPUI_TEST_WINDOW_MANAGER: '1' }
     timeout-minutes: 60
     steps: *desktop_test_steps
 

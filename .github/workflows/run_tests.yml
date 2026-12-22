@@ -35,7 +35,6 @@ jobs:
       scripts: ${{ steps.classify.outputs.scripts }}
       platform: ${{ steps.classify.outputs.platform }}
       linux: ${{ steps.classify.outputs.linux }}
-      windows: ${{ steps.classify.outputs.windows }}
       web: ${{ steps.classify.outputs.web }}
       test_crates: ${{ steps.classify.outputs.test_crates }}
     steps:
@@ -92,7 +91,6 @@ jobs:
     uses: ./.github/workflows/platform.yml
     with:
       linux: ${{ needs.changes.outputs.linux == 'true' }}
-      windows: ${{ needs.changes.outputs.windows == 'true' }}
       web: ${{ needs.changes.outputs.web == 'true' }}
     secrets:
       R2_ACCOUNT_ID: ${{ vars.ENABLE_R2_SCCACHE == 'true' && secrets.R2_ACCOUNT_ID || '' }}

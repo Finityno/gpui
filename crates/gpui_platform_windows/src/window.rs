@@ -967,7 +967,7 @@ impl PlatformWindow for WindowsWindow {
                     let mut config = TASKDIALOGCONFIG::default();
                     config.cbSize = std::mem::size_of::<TASKDIALOGCONFIG>() as _;
                     config.hwndParent = handle;
-                    config.dwFlags = TDF_ALLOW_DIALOG_CANCELLATION;
+                    config.dwFlags = TDF_ALLOW_DIALOG_CANCELLATION | TDF_SIZE_TO_CONTENT;
                     let title;
                     let main_icon;
                     match level {

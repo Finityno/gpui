@@ -20,6 +20,7 @@ mod test;
 mod visual_test;
 
 use crate::{
+    AtlasTextureId, AtlasTextureKind, AtlasTile, TileId,
     Action, AnyWindowHandle, App, AsyncWindowContext, BackgroundExecutor, Bounds, Corners,
     DEFAULT_WINDOW_SIZE, DevicePixels, DispatchEventResult, Edges, ExternalDragPayload, Font,
     FontId, FontMetrics, FontRun, ForegroundExecutor, GlyphId, GpuSpecs, Hsla, Image, Keymap,
@@ -1984,7 +1985,8 @@ pub trait PlatformTextSystem: Send + Sync {
     fn prewarm_fonts(&self, _font_ids: &[FontId]) {}
     /// Get metrics for a font.
     fn font_metrics(&self, font_id: FontId) -> FontMetrics;
-    /// Get typographic bounds for a glyph.
+    /// Get the glyph's ink bounds in unscaled font units, with y increasing
+    /// upward from the baseline. The origin is the lower-left corner.
     fn typographic_bounds(&self, font_id: FontId, glyph_id: GlyphId) -> Result<Bounds<f32>>;
     /// Whether the glyph marks any pixels at all, as opposed to a blank such
     /// as a space. Consulted only when a raster came back empty, to tell an
@@ -2772,64 +2774,6 @@ impl<T> AtlasTextureList<T> {
     }
 }
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-#[repr(C)]
-#[expect(missing_docs)]
-pub struct AtlasTile {
-    /// The texture this tile belongs to.
-    pub texture_id: AtlasTextureId,
-    /// The unique ID of this tile within its texture.
-    pub tile_id: TileId,
-    /// Padding around the tile content in pixels.
-    pub padding: u32,
-    /// The bounds of this tile within the texture.
-    pub bounds: Bounds<DevicePixels>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-#[repr(C)]
-#[expect(missing_docs)]
-pub struct AtlasTextureId {
-    // We use u32 instead of usize for Metal Shader Language compatibility
-    /// The index of this texture in the atlas.
-    pub index: u32,
-    /// The kind of content stored in this texture.
-    pub kind: AtlasTextureKind,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-#[repr(C)]
-#[cfg_attr(
-    all(
-        any(target_os = "linux", target_os = "freebsd"),
-        not(any(feature = "x11", feature = "wayland"))
-    ),
-    allow(dead_code)
-)]
-#[expect(missing_docs)]
-pub enum AtlasTextureKind {
-    Monochrome = 0,
-    Polychrome = 1,
-    Subpixel = 2,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[repr(C)]
-#[expect(missing_docs)]
-pub struct TileId(pub u32);
-
-impl From<etagere::AllocId> for TileId {
-    fn from(id: etagere::AllocId) -> Self {
-        Self(id.serialize())
-    }
-}
-
-impl From<TileId> for etagere::AllocId {
-    fn from(id: TileId) -> Self {
-        Self::deserialize(id.0)
-    }
-}
-
 #[expect(missing_docs)]
 pub struct PlatformInputHandler {
     cx: AsyncWindowContext,
@@ -3080,8 +3024,7 @@ impl PlatformInputHandler {
         let focus_id = self.focus_id;
         self.cx
             .update(|window, cx| {
-                focus_id.is_some()
-                    && window.focus == focus_id
+                focus_id.is_some_and(|id| id.is_focused(window))
                     && self.handler.accepts_text_input(window, cx)
             })
             .unwrap_or(false)

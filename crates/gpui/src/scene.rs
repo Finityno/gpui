@@ -8,8 +8,8 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    AtlasTextureId, AtlasTile, Background, Bounds, ContentMask, Corners, DevicePixels, Edges, HitboxId,
-    Hsla, NativeViewId, Path, Pixels, Point, Radians, ScaledPixels, Size, TransformationMatrix, path::{PathCurve, PathTile, PathTiles},
+    AtlasTextureId, AtlasTile, Background, Bounds, Corners, DevicePixels, Edges,
+    Hsla, Path, Pixels, Point, Radians, ScaledPixels, Size, TransformationMatrix, path::{PathCurve, PathTile, PathTiles},
     point, util::CapacityShrink,
 };
 use std::{fmt::Debug, iter::Peekable, ops::Range, rc::Rc, slice, sync::OnceLock};
@@ -92,6 +92,31 @@ fn mask_miss_distances(bounds: &Bounds<ScaledPixels>, mask: &Bounds<ScaledPixels
 
 #[expect(missing_docs)]
 pub type DrawOrder = u32;
+
+/// Indicates which region of the window is visible. Content falling outside of this mask will not be
+/// rendered. Currently, only rectangular content masks are supported, but we give the mask its own type
+/// to leave room to support more complex shapes in the future.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct ContentMask<P: Clone + Debug + Default + PartialEq> {
+    /// The bounds
+    pub bounds: Bounds<P>,
+}
+
+impl ContentMask<Pixels> {
+    /// Scale the content mask's pixel units by the given scaling factor.
+    pub fn scale(&self, factor: f32) -> ContentMask<ScaledPixels> {
+        ContentMask {
+            bounds: self.bounds.scale(factor),
+        }
+    }
+
+    /// Intersect the content mask with the given content mask.
+    pub fn intersect(&self, other: &Self) -> Self {
+        let bounds = self.bounds.intersect(&other.bounds);
+        ContentMask { bounds }
+    }
+}
 
 /// A boolean stored as a `u32` so that GPU-facing structs contain no
 /// compiler-inserted padding bytes, which would be undefined behavior to
@@ -6109,7 +6134,44 @@ impl From<PaintSurface> for Primitive {
     }
 }
 
+/// Identifies a [`crate::Hitbox`] within its window.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+pub struct HitboxId(pub(crate) u64);
+
+impl HitboxId {
+    pub(crate) const FIRST: Self = Self(0);
+
+    pub(crate) fn next(self) -> Self {
+        Self(self.0.wrapping_add(1))
+    }
+
+    /// A placeholder for tests where the identity of the hitbox does not matter.
+    #[cfg(any(test, feature = "test-support"))]
+    pub const fn placeholder() -> Self {
+        Self::FIRST
+    }
+}
+
+/// Identifies a [`crate::NativeView`] within its window.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct NativeViewId(u64);
+
+impl NativeViewId {
+    pub(crate) const FIRST: Self = Self(0);
+
+    pub(crate) fn next(self) -> Self {
+        Self(self.0 + 1)
+    }
+
+    /// Makes an ID for a test that needs one without a window to attach a view to.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn for_test(id: u64) -> Self {
+        Self(id)
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
+#[cfg_attr(test, derive(PartialEq))]
 #[repr(C)]
 #[expect(missing_docs)]
 pub struct PathPaint {
@@ -6123,6 +6185,7 @@ pub struct PathPaint {
 }
 
 #[derive(Clone, Debug)]
+#[cfg_attr(test, derive(PartialEq))]
 #[expect(missing_docs)]
 pub struct PaintedPath {
     pub(crate) order: DrawOrder,

@@ -86,6 +86,11 @@ and `docs/`. For what we merge, read [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Tests and benchmarks
 
+- Prefer [shared platform tests](CONTRIBUTING.md#where-to-put-tests) for
+  behavior implemented by multiple backends, even when fixing only one.
+  Use the same inputs and assertions against each real implementation in
+  `crates/gpui_platform/tests/`, as in `text_system.rs`. Keep only private
+  implementation details and platform-specific guarantees in backend tests.
 - Put `#[cfg(test)]` modules at the end of the file, after all non-test code,
   not between the items they test.
 - When fixing a bug, write the regression test first and confirm it fails, then

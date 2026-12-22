@@ -45,6 +45,62 @@ If you think it's helpful/necessary to **share context from a chat with an LLM**
 
 This policy was adapted from [ripgrep's AI policy](https://github.com/BurntSushi/ripgrep/blob/f0cec341ab95c25c691ad3d5754d4bd9eedde21f/AI_POLICY.md).
 
+## Where to put tests
+
+**Choose the test by the behavior you expect, not where you found the bug.**
+If two backends should behave the same way, write one test in
+[`crates/gpui_platform/tests/`](./crates/gpui_platform/tests/) that runs against
+both real implementations. Do this even if only one backend fails today.
+
+The [text system suite](./crates/gpui_platform/tests/text_system.rs) is a good
+example. Its font fallback test shapes `Ab` with the same bundled fonts on
+CoreText, DirectWrite and cosmic-text. It checks that the primary font supplies
+`A` and the fallback supplies `b`. Each backend resolves its own glyph IDs.
+The inputs and the expected behavior are the same; the IDs don't have to be.
+
+| What the test needs | Where to put it |
+| --- | --- |
+| GPUI logic that doesn't depend on an OS implementation | Next to the code it exercises. Use `#[test]` for pure logic or `#[gpui::test]` for a test app, simulated input or deterministic scheduling. |
+| A real text system or renderer, without a window | Extend [text_system.rs](./crates/gpui_platform/tests/text_system.rs) or [renderer.rs](./crates/gpui_platform/tests/renderer.rs). For another platform feature, add a sibling suite if it doesn't need an event loop. |
+| A real desktop window or event loop | Add a case under [native/](./crates/gpui_platform/tests/native/). Import `crate::test` and use `#[test]`. Async cases can take `&mut AsyncApp`. |
+| A guarantee unique to one OS or a private backend detail | Use a platform-gated [native module](./crates/gpui_platform/tests/native/macos.rs) if it needs the shared runner, or a unit test in the backend crate for private code. |
+| Application startup, frame presentation, quit policies and process exit | Add a scenario to [lifecycle/](./crates/gpui_platform/tests/lifecycle/). Each runs in a fresh process because the native window runner keeps its app alive between cases. |
+
+Split a regression into shared and backend-specific assertions when necessary.
+For example, [test resizing](./crates/gpui_platform/tests/native/bounds.rs) by
+waiting for a bounds observer to see the requested viewport size. Don't assume
+every compositor sends the same sequence of callbacks. Keep the stronger Win32
+check that resizing leaves the native frame origin unchanged in the Windows
+crate.
+
+If only some backends support a capability, run the same case on all that do.
+Gate only the unsupported part and explain why. If a backend violates a shared
+guarantee, treat that as a bug rather than giving it a different expected result.
+
+Use `#[test(window_manager)]` for native cases that need a managed window or
+disrupt the desktop. They are ignored by default. On a dedicated desktop, run
+`GPUI_TEST_WINDOW_MANAGER=1 cargo test -p gpui_platform --test native`
+with `--features x11` or `--features wayland` on Linux. The
+[Linux window script](./.github/scripts/linux-window-tests.sh) runs the ordinary
+X11 cases on bare Xvfb before starting Openbox for the managed cases. On Wayland
+it runs both groups under Sway. Use the [transition helpers](./crates/gpui_platform/tests/native/transition.rs)
+to subscribe before making a request and wait for the state you need, not a
+specific number of callbacks.
+
+Run the [clipboard tests](./crates/gpui_platform/tests/native/clipboard.rs)
+on macOS with `cargo test -p gpui_platform --features test-support --test native clipboard::`.
+Each case uses a private AppKit pasteboard. On Windows only disposable GitHub-hosted
+desktops run clipboard writes. Use the Linux window script for isolated selections.
+Never save and restore the developer's clipboard: another app can replace it
+during the test, and some formats cannot be copied back.
+
+Use the [native input tests](./crates/gpui_platform/tests/native/input.rs)
+to exercise event translation before GPUI dispatch. AppKit events and Win32
+messages target only the test window. Run Linux input tests through the
+window script, never against a personal display. Xvfb uses `xdotool` and
+`xclip`; Sway uses `wtype` and `wl-paste`. Both verify that a second client
+can paste the text GPUI copies in response to a key press.
+
 ## Sending changes
 
 **Build GPUI locally and run an example that exercises your changes, then manually test them before opening a PR.** Follow the [platform setup](./docs/src/installation.md#system-dependencies), [source checkout](./docs/src/quick-start.md#from-source), and [testing](./docs/src/concepts/testing.md) guides.
