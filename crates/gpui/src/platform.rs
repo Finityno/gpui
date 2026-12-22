@@ -228,7 +228,10 @@ impl Default for ActivationPolicy {
 pub(crate) use test::*;
 
 #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
-pub use test::{TestDispatcher, TestWindow};
+pub use test::TestWindow;
+
+#[cfg(any(test, feature = "test-support"))]
+pub use test::TestDispatcher;
 
 #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
 pub use threaded_dispatcher::ThreadedDispatcher;
