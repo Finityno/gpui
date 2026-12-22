@@ -8131,13 +8131,17 @@ mod partial_present_tests {
             if random.below(3) == 0 {
                 widths.left = ScaledPixels(half(random.below(9)));
             }
-            let border = Quad {
+            let mut border = Quad {
                 border_widths: widths,
                 border_color: gpui::hsla(s, h, l, 0.2 + half(random.below(2))),
                 border_style: if random.below(4) == 0 { gpui::BorderStyle::Dashed } else { gpui::BorderStyle::Solid },
                 corner_radii: Corners::all(ScaledPixels(half(random.below(28)))),
                 ..quad(outline, gpui::hsla(l, s, h, 0.))
             };
+            if random.below(5) == 0 {
+                let clear = gpui::linear_color_stop(gpui::white().opacity(0.), 0.);
+                border.background = gpui::linear_gradient(90., clear, clear);
+            }
             let behind = quad(rect(0., 0., 96., 64.), gpui::hsla(l, s, h, 1.));
 
             let mut scene = Scene::default();

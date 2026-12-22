@@ -2723,8 +2723,11 @@ fn core_is_fully_covered(quad: &Quad, rounded_clips: &[RoundedClipNode]) -> bool
 fn leaves_unpainted(quad: &Quad, area: &Bounds<ScaledPixels>) -> bool {
     const PRECISE: f32 = 262144.0;
     const CLEAR_OF_THE_BORDER: f32 = 0.75;
-    // An animated background is only invisible for now.
-    if !quad.background.is_transparent() || quad.background.time_animation() != 0 {
+    // The shaders dither gradients, which can make alpha 0 a faint fill. An
+    // animated background is only invisible for now.
+    let empty = quad.background.as_solid().is_some_and(|fill| fill.is_transparent())
+        && quad.background.time_animation() == 0;
+    if !empty {
         return false;
     }
     let bounds = &quad.bounds;
@@ -4846,11 +4849,15 @@ mod tests {
             quad.corner_radii = Corners::default();
             quad.border_widths = Edges { bottom: ScaledPixels(2.), ..Default::default() };
         })), "only an underline");
-        let covering: [(&str, fn(&mut Quad)); 5] = [
+        let covering: [(&str, fn(&mut Quad)); 6] = [
             ("touching it", |quad| quad.border_widths = Edges::all(ScaledPixels(6.))),
             ("a corner reaching it", |quad| quad.corner_radii = Corners::all(ScaledPixels(40.))),
             ("beside it", |quad| quad.bounds.origin.x = ScaledPixels(12.)),
             ("around a faint fill", |quad| quad.background = Background::from(crate::white().opacity(0.01))),
+            ("around a gradient, which is dithered", |quad| {
+                let clear = || crate::linear_color_stop(crate::transparent_black(), 0.);
+                quad.background = crate::linear_gradient(90., clear(), clear());
+            }),
             ("uneven around corners", |quad| quad.border_widths.top = ScaledPixels(1.)),
         ];
         for (what, change) in covering {
