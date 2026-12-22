@@ -2508,6 +2508,10 @@ impl Interactivity {
                 }
 
                 if style.visibility == Visibility::Hidden {
+                    window
+                        .next_frame
+                        .dispatch_tree
+                        .clear_paint_state_inside_active_node();
                     return ((), element_state);
                 }
 

@@ -5423,7 +5423,7 @@ impl Window {
                         deferred_draw.content_mask,
                     )
                 };
-                self.next_frame.dispatch_tree.set_active_node(parent_node);
+                self.next_frame.dispatch_tree.begin_deferred_draw(parent_node);
 
                 let previous_rounded_clip = self.rounded_clip.clone();
                 let previous_gpu_clip = self.next_frame.scene.current_rounded_clip;

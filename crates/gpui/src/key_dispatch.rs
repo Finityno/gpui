@@ -73,6 +73,8 @@ pub(crate) struct DispatchTree {
     pub(crate) context_stack: Vec<KeyContext>,
     view_stack: Vec<EntityId>,
     nodes: Vec<DispatchNode>,
+    /// How many nodes there were as each deferred draw began to prepaint.
+    deferred_starts: Vec<usize>,
     focusable_node_ids: FxHashMap<FocusId, DispatchNodeId>,
     view_node_ids: FxHashMap<EntityId, DispatchNodeId>,
     keymap: Rc<RefCell<Keymap>>,
@@ -273,6 +275,7 @@ impl DispatchTree {
             context_stack: Vec::new(),
             view_stack: Vec::new(),
             nodes: Vec::new(),
+            deferred_starts: Vec::new(),
             focusable_node_ids: FxHashMap::default(),
             view_node_ids: FxHashMap::default(),
             keymap,
@@ -285,6 +288,7 @@ impl DispatchTree {
         self.node_stack.clear();
         self.context_stack.clear();
         self.view_stack.clear();
+        self.deferred_starts.clear();
         let [nodes, focusable_node_ids, view_node_ids] = &mut self.shrink;
         nodes.clear_vec(&mut self.nodes);
         focusable_node_ids.clear_map(&mut self.focusable_node_ids);
@@ -412,6 +416,36 @@ impl DispatchTree {
         target.key_listeners = mem::take(&mut source.key_listeners);
         target.action_listeners = mem::take(&mut source.action_listeners);
         target.modifiers_changed_listeners = mem::take(&mut source.modifiers_changed_listeners);
+    }
+
+    /// Makes `parent` the active node for a deferred draw to prepaint inside.
+    pub(crate) fn begin_deferred_draw(&mut self, parent: DispatchNodeId) {
+        self.set_active_node(parent);
+        self.deferred_starts.push(self.nodes.len());
+    }
+
+    /// Clears what painting would have set on the nodes inside the active one,
+    /// whose element does not paint its children. Nodes reused in prepaint
+    /// bring the last frame's.
+    pub(crate) fn clear_paint_state_inside_active_node(&mut self) {
+        let Some(active) = self.active_node_id() else {
+            return;
+        };
+        // A deferred draw paints whatever its ancestors do.
+        let next_deferred = self.deferred_starts.partition_point(|&start| start <= active.0);
+        let end = self
+            .deferred_starts
+            .get(next_deferred)
+            .map_or(self.nodes.len(), |&start| start);
+        for node in &mut self.nodes[active.0 + 1..end] {
+            if node.parent.is_none_or(|parent| parent.0 < active.0) {
+                break;
+            }
+            node.context = None;
+            node.key_listeners.clear();
+            node.action_listeners.clear();
+            node.modifiers_changed_listeners.clear();
+        }
     }
 
     pub(crate) fn reuse_subtree(
