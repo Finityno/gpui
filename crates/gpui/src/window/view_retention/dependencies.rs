@@ -815,6 +815,36 @@ impl App {
         }
     }
 
+    /// Takes the reads `view` made of itself since `recording` began, outside
+    /// the views nested in it, as made now: writing itself as it is drawn (a
+    /// list's processor updates the view to build its rows) then does not
+    /// count as a change to it. For a cached view, which is drawn again until
+    /// it is notified whatever it does to itself without saying so.
+    pub(crate) fn settle_own_writes(&mut self, recording: &DependencyRecording, view: EntityId) {
+        let log = &mut self.entities.access_log;
+        let Some(&written_at) = log.written_at.get(&view) else {
+            return;
+        };
+        let nested = &self.dependencies.nested[recording.nested.min(self.dependencies.nested.len())..];
+        let accesses = log.access_log.get_mut();
+        let mut from = recording.entities;
+        let end = accesses.len();
+        for stretch in nested
+            .iter()
+            .map(|stretch| stretch.entities.clone())
+            .chain([end..end])
+        {
+            if stretch.start > from {
+                for (entity, read_at) in &mut accesses[from..stretch.start] {
+                    if *entity == view {
+                        *read_at = (*read_at).max(written_at);
+                    }
+                }
+            }
+            from = from.max(stretch.end);
+        }
+    }
+
     /// Ends `recording`, returning what was read while it was open.
     pub(crate) fn finish_recording_dependencies(
         &mut self,

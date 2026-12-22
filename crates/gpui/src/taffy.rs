@@ -7,6 +7,7 @@ use crate::{
     },
 };
 use gpui_util::collections::{FxHashMap, FxHashSet};
+use smallvec::{SmallVec, smallvec};
 use std::{fmt::Debug, ops::Range};
 use taffy::{
     TaffyTree, TraversePartialTree as _,
@@ -46,6 +47,10 @@ pub(crate) struct TaffyLayoutEngine {
     /// them at the origin, and the element offset they are prepainted at
     /// places them, so their bounds do not add their parents' origins.
     detached_layouts: FxHashSet<LayoutId>,
+    /// Where nodes are drawn that [`Self::lay_out_again_in_place`] left
+    /// somewhere else, until they are laid out where they are drawn or drawn
+    /// where they are laid out.
+    drawn_layouts: FxHashMap<LayoutId, [f32; 4]>,
     layout_bounds_scratch_space: Vec<LayoutId>,
     /// Nodes the last cleared frame held, and the most any frame has held
     /// since the tree was last built. `TaffyTree::clear` empties its node
@@ -70,6 +75,7 @@ impl TaffyLayoutEngine {
             absolute_outer_origins: FxHashMap::default(),
             computed_layouts: FxHashSet::default(),
             detached_layouts: FxHashSet::default(),
+            drawn_layouts: FxHashMap::default(),
             layout_bounds_scratch_space: Vec::new(),
             last_frame_node_count: 0,
             node_high_water: 0,
@@ -89,6 +95,7 @@ impl TaffyLayoutEngine {
         self.absolute_outer_origins.clear();
         self.computed_layouts.clear();
         self.detached_layouts.clear();
+        self.drawn_layouts.clear();
     }
 
     /// Rebuilds the cleared tree at twice the last frame's node count, for a
@@ -143,6 +150,7 @@ impl TaffyLayoutEngine {
         self.absolute_outer_origins.shrink_to(target);
         self.computed_layouts.shrink_to(target);
         self.detached_layouts.shrink_to(target);
+        self.drawn_layouts.shrink_to(target);
         // Emptied by every recompute that fills it, so between draws it holds
         // only the capacity of the largest subtree ever walked.
         self.layout_bounds_scratch_space.shrink_to(target);
@@ -271,6 +279,8 @@ impl TaffyLayoutEngine {
         let detached = self.taffy.parent(id.0).is_some();
         if detached {
             self.detached_layouts.insert(id);
+        } else if self.drawn_layouts.contains_key(&id) {
+            self.drawn_layouts.clear();
         }
         if !self.computed_layouts.insert(id) || detached {
             let stack = &mut self.layout_bounds_scratch_space;
@@ -496,16 +506,82 @@ impl TaffyLayoutEngine {
         self.taffy.dirty(id.into()).unwrap_or(true)
     }
 
-    /// Where Taffy last placed the node, in device pixels and unrounded:
-    /// its location and size.
-    pub(crate) fn laid_out_at(&self, id: LayoutId) -> [f32; 4] {
-        let layout = self.taffy.layout(id.into()).expect(EXPECT_MESSAGE);
-        [
-            layout.location.x,
-            layout.location.y,
-            layout.size.width,
-            layout.size.height,
-        ]
+    /// The root of the tree `id` is in, which is `id` if it has no parent.
+    pub(crate) fn tree_root(&self, id: LayoutId) -> LayoutId {
+        let mut root = id;
+        while let Some(parent) = self.taffy.parent(root.into()) {
+            root = parent.into();
+        }
+        root
+    }
+
+    /// Whether a node was laid out this frame on its own while it is a child
+    /// in another tree.
+    pub(crate) fn has_detached_layouts(&self) -> bool {
+        !self.detached_layouts.is_empty()
+    }
+
+    /// Whether a tree holds layouts it is not drawn at, left by a
+    /// [`Self::lay_out_again_in_place`] that moved something.
+    pub(crate) fn laid_out_elsewhere(&self) -> bool {
+        !self.drawn_layouts.is_empty()
+    }
+
+    /// Lays the tree rooted at `root` out again in `available_space`, after
+    /// what is in its node `inside` was written to, and returns whether every
+    /// node but the descendants of `inside` came out where it is drawn.
+    ///
+    /// Where they are drawn is remembered if they did not: what is built then
+    /// is a node around `inside`, which is compared with that and not with
+    /// the layouts this left.
+    pub(crate) fn lay_out_again_in_place(
+        &mut self,
+        root: LayoutId,
+        inside: LayoutId,
+        available_space: Size<AvailableSpace>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> bool {
+        let mut drawn = self.layouts_around(root, inside);
+        for (id, layout) in &mut drawn {
+            if let Some(drawn) = self.drawn_layouts.get(id) {
+                *layout = *drawn;
+            }
+        }
+        self.lay_out_again(root, available_space, window, cx);
+        let in_place = self.layouts_around(root, inside) == drawn;
+        if in_place {
+            self.drawn_layouts.clear();
+        } else {
+            for (id, layout) in drawn {
+                self.drawn_layouts.entry(id).or_insert(layout);
+            }
+        }
+        in_place
+    }
+
+    /// Where Taffy last placed every node of the tree rooted at `root` but
+    /// the descendants of `inside`, in tree order: each node's location and
+    /// size, in device pixels and unrounded.
+    fn layouts_around(&self, root: LayoutId, inside: LayoutId) -> Vec<(LayoutId, [f32; 4])> {
+        let mut layouts = Vec::new();
+        let mut stack: SmallVec<[NodeId; 32]> = smallvec![root.into()];
+        while let Some(id) = stack.pop() {
+            let layout = self.taffy.layout(id).expect(EXPECT_MESSAGE);
+            layouts.push((
+                id.into(),
+                [
+                    layout.location.x,
+                    layout.location.y,
+                    layout.size.width,
+                    layout.size.height,
+                ],
+            ));
+            if id != inside.into() {
+                stack.extend(self.taffy.child_ids(id));
+            }
+        }
+        layouts
     }
 
     pub(crate) fn layout_bounds(&mut self, id: LayoutId, scale_factor: f32) -> Bounds<Pixels> {

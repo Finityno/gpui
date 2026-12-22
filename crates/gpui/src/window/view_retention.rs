@@ -163,6 +163,26 @@ pub enum ViewRebuildReason {
     OptedOut,
 }
 
+impl ViewRebuildReason {
+    /// Whether the reason may be a view nested in the one to be built rather
+    /// than the view itself, which is then spliced; see [`splice`].
+    fn may_be_nested(self) -> bool {
+        match self {
+            Self::Notified
+            | Self::EntityChanged
+            | Self::GlobalChanged
+            | Self::StateChanged
+            | Self::Deadline
+            | Self::HoverChanged => true,
+            Self::FirstDraw
+            | Self::WindowRefresh
+            | Self::Accessibility
+            | Self::ContextChanged
+            | Self::OptedOut => false,
+        }
+    }
+}
+
 /// A hover a view was drawn by: whether `hitbox` was hovered, as
 /// [`HitboxId::is_hovered`] (or, `ignoring_modality`,
 /// [`HitboxId::is_hovered_ignoring_last_input`]) answered.
@@ -1742,6 +1762,12 @@ impl Window {
         cx: &mut App,
     ) -> Option<usize> {
         let prepaint_layout_keys = self.finish_own_keys(recording.layout_keys, recording.nested_keys);
+        if let Some(view) = recording.view
+            && let Some(index) = recording.index
+            && self.next_frame.retained_views.records[index].source.cached
+        {
+            cx.settle_own_writes(&recording.dependencies, view);
+        }
         let dependencies = cx.finish_recording_dependencies(recording.dependencies);
         self.take_hover_reads();
         self.view_retention.view_stack.pop();
@@ -2480,14 +2506,7 @@ impl Window {
                 // Dirty because a view nested in it was notified, or because
                 // something changed that it or a view nested in it read: it
                 // is spliced when only nested views have to be built.
-                Err(
-                    reason @ (ViewRebuildReason::Notified
-                    | ViewRebuildReason::EntityChanged
-                    | ViewRebuildReason::GlobalChanged
-                    | ViewRebuildReason::StateChanged
-                    | ViewRebuildReason::Deadline
-                    | ViewRebuildReason::HoverChanged),
-                ) => {
+                Err(reason) if reason.may_be_nested() => {
                     if let Some((layout_id, splice)) = window.splice_layout(global_id, entity, cx)
                     {
                         return (layout_id, ViewLayout::Spliced(splice));
@@ -2615,7 +2634,14 @@ impl Window {
                         }
                         window.note_rebuild(entity, ViewRebuildReason::ContextChanged)
                     }
-                    Err(reason) => window.note_rebuild(entity, reason),
+                    Err(reason) => {
+                        if let Some(spliced) =
+                            window.splice_cached_view(global_id, entity, bounds, reason, cx)
+                        {
+                            return spliced;
+                        }
+                        window.note_rebuild(entity, reason)
+                    }
                 }
                 #[cfg(feature = "profiler")]
                 window.record_view_render(entity, view_name);
@@ -2695,11 +2721,14 @@ impl Window {
         // A kept layout stands if the view asked for the nodes it had, as they
         // were, and they were laid out since they last changed: a tree laid
         // out on its own (a list item) that nothing laid out again this frame
-        // still holds the layout it had then. The root of such a tree also
-        // stands if, laid out again, it comes out the size it had.
+        // still holds the layout it had then, unless a view nested in it was
+        // given up on and left it elsewhere. A node also stands if, its tree
+        // laid out again, it and everything around it come out as they were.
         let unchanged = layout_id == kept.root
             && (self.layout_engine.as_ref().is_some_and(|engine| {
-                engine.layout_writes() == writes_before && !engine.needs_layout(layout_id)
+                engine.layout_writes() == writes_before
+                    && !engine.needs_layout(layout_id)
+                    && !engine.laid_out_elsewhere()
             }) || self.lay_out_again_in_place(layout_id, bounds, cx));
         if unchanged {
             element.prepaint(self, cx);
@@ -2736,16 +2765,17 @@ impl Window {
         Some(ViewPrepaint::Built { element, record })
     }
 
-    /// Lays out again, in the space it was last laid out in, the tree rooted
-    /// at `root` (a list item) whose nodes changed, and returns whether it
-    /// came out where it was, filling `bounds` as it did. Whatever laid it
-    /// out last placed it, and nothing else, by its size: what was laid out
-    /// around it stands, and what changed inside is laid out anew.
+    /// Lays out again, in the space it was last laid out in, the tree the
+    /// node `root` is in, some of whose descendants changed, and returns
+    /// whether it came out where it was, filling `bounds` as it did, with
+    /// everything around it where that was too: what was laid out around it
+    /// stands, and what changed inside is laid out anew.
     ///
-    /// Only a root is laid out again: a node inside a tree is placed by the
-    /// layout of the rest of the tree, which is not laid out again during
-    /// prepaint because views built at their bounds this frame were laid out
-    /// there as roots of their own.
+    /// Taffy keeps what it worked out for everything around the node, so this
+    /// costs the change, its ancestors, and a walk of the tree to compare it.
+    /// A tree with nodes laid out as roots of their own this frame (a view
+    /// built at its bounds) holds the layouts they had there, not the ones it
+    /// gives them, and is left alone.
     fn lay_out_again_in_place(
         &mut self,
         root: LayoutId,
@@ -2755,12 +2785,14 @@ impl Window {
         let Some(mut engine) = self.layout_engine.take() else {
             return false;
         };
-        let unchanged = engine.root_space(root).is_some_and(|space| {
-            let before = engine.laid_out_at(root);
-            engine.lay_out_again(root, space, self, cx);
+        let tree = engine.tree_root(root);
+        let space = engine
+            .root_space(tree)
+            .filter(|_| tree == root || !engine.has_detached_layouts());
+        let unchanged = space.is_some_and(|space| {
             self.frame_work.stats.compute_layout_calls += 1;
             let scale_factor = self.scale_factor();
-            engine.laid_out_at(root) == before
+            engine.lay_out_again_in_place(tree, root, space, self, cx)
                 && engine.layout_bounds(root, scale_factor).size == bounds.size
         });
         self.layout_engine = Some(engine);
