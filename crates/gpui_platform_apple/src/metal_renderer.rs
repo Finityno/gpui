@@ -2471,6 +2471,7 @@ impl MetalRenderer {
         // Headless callers do not have a Cocoa event-loop pool to release
         // autoreleased command buffers and render-pass descriptors.
         objc2::rc::autoreleasepool(|_| {
+            check_render_target_size(size)?;
             self.update_intermediate_textures(size)?;
             self.render_offscreen(scene, size)
         })
@@ -2534,9 +2535,7 @@ impl MetalRenderer {
         scene: &Scene,
         size: Size<DevicePixels>,
     ) -> Result<MetalCommandBuffer> {
-        if size.width.0 <= 0 || size.height.0 <= 0 {
-            anyhow::bail!("Invalid size for render_scene: {:?}", size);
-        }
+        check_render_target_size(size)?;
 
         objc2::rc::autoreleasepool(|_| {
             self.update_intermediate_textures(size)?;
