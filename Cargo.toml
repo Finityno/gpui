@@ -72,6 +72,7 @@ async-tungstenite = "0.33"
 backtrace = "0.3"
 bitflags = "2.6.0"
 block2 = "0.6"
+blocking = "1.6.2"
 bytemuck = "1"
 bytes = "1.0"
 cbindgen = { version = "0.29.4", default-features = false }
@@ -92,6 +93,7 @@ flume = { version = "0.12", default-features = false, features = ["async"] }
 foreign-types = "0.5"
 futures = "0.3.34"
 futures-concurrency = "7.7.1"
+hashlink = "0.12.2"
 hdrhistogram = { version = "7", default-features = false }
 heapless = "0.9.2"
 heck = "0.5"
@@ -120,7 +122,9 @@ objc2-ui-kit = { version = "0.3.2", default-features = false, features = ["std",
 objc2-uniform-type-identifiers = { version = "0.3", default-features = false, features = ["std", "UTCoreTypes", "UTType"] }
 objc2-user-notifications = { version = "0.3", default-features = false, features = ["std", "block2", "UNNotification", "UNNotificationAction", "UNNotificationCategory", "UNNotificationContent", "UNNotificationRequest", "UNNotificationResponse", "UNNotificationTrigger", "UNUserNotificationCenter"] }
 oo7 = { version = "0.7.3", default-features = false }
-parking_lot = "0.12.1"
+# Stay on 0.12: 0.13 dropped automatic fairness, so a thread competing with one
+# that releases and immediately retakes a lock can wait for seconds.
+parking_lot = "0.12.5"
 pathfinder_geometry = "0.5"
 perf-event = { package = "perf-event2", version = "0.7.4" }
 pollster = "1.0.3"
