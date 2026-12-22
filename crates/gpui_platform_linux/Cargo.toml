@@ -43,6 +43,7 @@ wayland = [
 ]
 x11 = [
     "dep:tempfile",
+    "gpui/x11",
     "dep:accesskit_unix",
     "gpui_renderer_wgpu",
     "ashpd",

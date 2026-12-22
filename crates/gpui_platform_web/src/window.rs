@@ -11,8 +11,8 @@ use gpui::{
     FrameRequestSource, GpuSpecs, Modifiers, MouseButton, Pixels, PlatformAtlas, PlatformDisplay,
     PlatformInput, PlatformInputHandler, PlatformWindow, Point, PromptButton, PromptLevel,
     RequestFrameOptions, ResizeEdge, Scene, Size, TextInputConfiguration, TextInputStateChange,
-    WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowControls,
-    WindowDecorations, WindowInsets, WindowParams, WindowVisibility, px,
+    WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowControls, WindowInsets,
+    WindowParams, WindowVisibility, px,
 };
 use gpui_renderer_wgpu::{WgpuContext, WgpuRenderer, WgpuSurfaceConfig, wgpu};
 use wasm_bindgen::prelude::*;
@@ -30,7 +30,6 @@ pub(crate) struct WebWindowCallbacks {
     pub(crate) should_close: Option<Box<dyn FnMut() -> bool>>,
     pub(crate) close: Option<Box<dyn FnOnce()>>,
     pub(crate) appearance_changed: Option<Box<dyn FnMut()>>,
-    pub(crate) hit_test_window_control: Option<Box<dyn FnMut() -> Option<WindowControlArea>>>,
 }
 
 pub(crate) struct WebWindowMutableState {
@@ -989,10 +988,6 @@ impl PlatformWindow for WebWindow {
         self.inner.callbacks.borrow_mut().close = Some(callback);
     }
 
-    fn on_hit_test_window_control(&self, callback: Box<dyn FnMut() -> Option<WindowControlArea>>) {
-        self.inner.callbacks.borrow_mut().hit_test_window_control = Some(callback);
-    }
-
     fn on_appearance_changed(&self, callback: Box<dyn FnMut()>) {
         self.inner.callbacks.borrow_mut().appearance_changed = Some(callback);
     }
@@ -1032,8 +1027,6 @@ impl PlatformWindow for WebWindow {
     }
 
     fn update_ime_position(&self, _bounds: Bounds<Pixels>) {}
-
-    fn request_decorations(&self, _decorations: WindowDecorations) {}
 
     fn show_window_menu(&self, _position: Point<Pixels>) {}
 

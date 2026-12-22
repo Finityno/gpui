@@ -350,8 +350,6 @@ impl Platform for WebPlatform {
 
     fn activate(&self, _ignoring_other_apps: bool) {}
 
-    fn hide(&self) {}
-
     fn displays(&self) -> Vec<Rc<dyn PlatformDisplay>> {
         vec![self.active_display.clone()]
     }
