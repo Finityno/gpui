@@ -18,6 +18,7 @@ use crate::{
 use rand::{Rng as _, SeedableRng as _, rngs::StdRng};
 use std::{
     cell::Cell,
+    ops::Range,
     rc::Rc,
     time::{Duration, Instant},
 };
@@ -45,6 +46,7 @@ const PALETTE: [Hsla; 4] = [
 ];
 
 const CARDS: usize = 8;
+const DOCK_CARDS: usize = 3;
 
 /// A model the cards read without observing it.
 struct Model {
@@ -315,8 +317,42 @@ impl Render for Inner {
     }
 }
 
+/// A cached view, as a dock or a pane is, around cards laid out by their
+/// content and a list whose rows it builds by updating itself.
+struct Dock {
+    cards: Vec<Entity<Card>>,
+    rows: usize,
+}
+
+impl Render for Dock {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let rows = crate::uniform_list(
+            "rows",
+            self.rows,
+            cx.processor(|_, range: Range<usize>, _, _| {
+                range
+                    .map(|row| div().h(px(12.)).child(format!("row {row}")))
+                    .collect::<Vec<_>>()
+            }),
+        )
+        .w_full()
+        .h(px(30.));
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .items_start()
+            .gap_1()
+            .child(rows)
+            .children(self.cards.iter().cloned())
+            .child(div().w(px(20.)).h(px(4.)).bg(PALETTE[3]))
+    }
+}
+
 struct Shell {
     cards: Vec<Entity<Card>>,
+    /// Only where a test asks for one.
+    dock: Option<Entity<Dock>>,
     list_cards: Vec<Entity<Card>>,
     list_state: ListState,
     /// Shows where the list is scrolled to, beside it.
@@ -336,6 +372,25 @@ struct Shell {
 }
 
 impl Shell {
+    fn with_dock(shared: &Rc<Shared>, cx: &mut Context<Self>) -> Self {
+        let mut shell = Self::new(shared, cx);
+        let summary = shell.summary.clone();
+        shell.dock = Some(cx.new(|cx| Dock {
+            cards: (0..DOCK_CARDS)
+                .map(|ix| cx.new(|cx| Card::new(ix + 200, shared.clone(), summary.clone(), cx)))
+                .collect(),
+            rows: 5,
+        }));
+        shell
+    }
+
+    /// The cards in the dock, if there is one.
+    fn docked<'a>(&self, cx: &'a App) -> &'a [Entity<Card>] {
+        self.dock
+            .as_ref()
+            .map_or(&[], |dock| dock.read(cx).cards.as_slice())
+    }
+
     fn new(shared: &Rc<Shared>, cx: &mut Context<Self>) -> Self {
         let summary = cx.new(|_| Summary(0));
         let cards = (0..CARDS)
@@ -347,6 +402,7 @@ impl Shell {
         let list_state = ListState::new(list_cards.len(), ListAlignment::Top, px(20.));
         Self {
             cards,
+            dock: None,
             summarizer: cx.new({
                 let model = shared.model.clone();
                 let summary = summary.clone();
@@ -390,6 +446,9 @@ impl Render for Shell {
             .child(div().w_full().h(px(self.header as f32 * 7.5)))
             .child(items)
             .child(self.list_reader.clone())
+            .children(self.dock.clone().map(|dock| {
+                dock.cached(StyleRefinement::default().w(px(150.)).h(px(260.)))
+            }))
             .children(self.cards.iter().enumerate().map(|(ix, card)| {
                 if ix == 1 {
                     card.clone()
@@ -530,11 +589,11 @@ impl Oracle {
         });
         let retaining = cx.add_window({
             let shared = shared.clone();
-            move |_, cx| Shell::new(&shared, cx)
+            move |_, cx| Shell::with_dock(&shared, cx)
         });
         let from_scratch = cx.add_window({
             let shared = shared.clone();
-            move |_, cx| Shell::new(&shared, cx)
+            move |_, cx| Shell::with_dock(&shared, cx)
         });
         if accessibility {
             for window in [retaining, from_scratch] {
@@ -556,10 +615,13 @@ impl Oracle {
 
     fn update_cards(&mut self, ix: usize, update: impl Fn(&mut Card, &mut Context<Card>)) {
         for window in self.windows() {
-            let card = window
-                .read_with(&self.cx, |shell, _| shell.cards.get(ix).cloned())
+            // The card in the cached dock changes along with the one beside it.
+            let cards = window
+                .read_with(&self.cx, |shell, cx| {
+                    [shell.cards.get(ix).cloned(), shell.docked(cx).get(ix).cloned()]
+                })
                 .unwrap();
-            if let Some(card) = card {
+            for card in cards.into_iter().flatten() {
                 card.update(&mut self.cx, |card, cx| update(card, cx));
             }
         }
@@ -570,11 +632,12 @@ impl Oracle {
     fn notify_detached_readers(&mut self, at: usize) {
         for window in self.windows() {
             let cards = window
-                .read_with(&self.cx, |shell, _| {
+                .read_with(&self.cx, |shell, cx| {
                     shell
                         .cards
                         .iter()
                         .chain(&shell.list_cards)
+                        .chain(shell.docked(cx))
                         .cloned()
                         .collect::<Vec<_>>()
                 })
@@ -5882,4 +5945,266 @@ fn a_deferred_view_that_cannot_be_built_where_it_was_has_the_frame_drawn_from_sc
         }
         super::splice::force_deferred_rebuild_refusal(None);
     }
+}
+
+/// An input in a pane: a child comes and goes in it as a caret does, it
+/// defers a mark, and it can grow, inside a box that grows with it or one of
+/// a fixed height.
+struct PaneInput {
+    caret: bool,
+    height: f32,
+}
+
+impl Render for PaneInput {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .relative()
+            .w(px(80.))
+            .h(px(self.height))
+            .bg(PALETTE[0])
+            .child("typed")
+            .children(self.caret.then(|| {
+                div()
+                    .absolute()
+                    .left(px(30.))
+                    .w(px(2.))
+                    .h(px(12.))
+                    .bg(PALETTE[3])
+            }))
+            .child(deferred(div().absolute().w(px(4.)).h(px(4.)).bg(PALETTE[2])))
+    }
+}
+
+struct PaneBox {
+    input: Entity<PaneInput>,
+    fixed: bool,
+}
+
+impl Render for PaneBox {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .p_1()
+            .when(self.fixed, |this| this.h(px(60.)))
+            .bg(PALETTE[1])
+            .child(self.input.clone())
+            .child(div().w(px(10.)).h(px(4.)).bg(PALETTE[3]))
+    }
+}
+
+/// A pane that updates itself to build the rows of its list.
+struct Pane {
+    input_box: Entity<PaneBox>,
+}
+
+impl Render for Pane {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let rows = crate::uniform_list(
+            "rows",
+            20,
+            cx.processor(|_, range: Range<usize>, _, _| {
+                range
+                    .map(|row| div().h(px(12.)).child(format!("row {row}")))
+                    .collect::<Vec<_>>()
+            }),
+        )
+        .w_full()
+        .h(px(60.));
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(rows)
+            .child(self.input_box.clone())
+            .child(div().w(px(20.)).h(px(4.)).bg(PALETTE[2]))
+    }
+}
+
+struct PaneHost {
+    pane: Entity<Pane>,
+}
+
+impl Render for PaneHost {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .size_full()
+            .child(self.pane.clone().cached(StyleRefinement::default().w(px(200.)).h(px(300.))))
+    }
+}
+
+/// Two windows of a [`PaneHost`], the second drawn from scratch every frame.
+fn pane_windows(cx: &mut TestAppContext, fixed: bool) -> [(WindowHandle<PaneHost>, Entity<PaneInput>); 2] {
+    cx.update(|cx| cx.set_view_retention(true));
+    let windows = [(); 2].map(|()| {
+        let input = cx.new(|_| PaneInput {
+            caret: false,
+            height: 20.,
+        });
+        let window = cx.add_window({
+            let input = input.clone();
+            move |_, cx| {
+                let input_box = cx.new(|_| PaneBox { input, fixed });
+                PaneHost {
+                    pane: cx.new(|_| Pane { input_box }),
+                }
+            }
+        });
+        (window, input)
+    });
+    draw_panes(cx, &windows);
+    draw_panes(cx, &windows);
+    windows
+}
+
+/// Draws both windows, unless a change drew the first, checks that their
+/// frames match and returns what the first did.
+fn draw_panes(
+    cx: &mut TestAppContext,
+    windows: &[(WindowHandle<PaneHost>, Entity<PaneInput>); 2],
+) -> crate::FrameWorkStats {
+    let [(retained, work), (from_scratch, _)] = [0, 1].map(|ix| {
+        cx.update_window(windows[ix].0.into(), |_, window, cx| {
+            if ix == 1 {
+                window.refresh();
+                window.draw(cx).clear(cx);
+            } else if window.frame_work_stats().frames == 0 {
+                window.draw(cx).clear(cx);
+            }
+            let frame = (describe_frame(window), window.frame_work_stats());
+            window.reset_frame_work_stats(false);
+            frame
+        })
+        .unwrap()
+    });
+    assert_eq!(first_difference(&retained, &from_scratch), None);
+    work
+}
+
+fn change_inputs(
+    cx: &mut TestAppContext,
+    windows: &[(WindowHandle<PaneHost>, Entity<PaneInput>); 2],
+    change: impl Fn(&mut PaneInput),
+) {
+    for (_, input) in windows {
+        input.update(cx, |input, cx| {
+            change(input);
+            cx.notify();
+        });
+    }
+}
+
+/// A caret blinking in a cached pane builds the input it is in and nothing
+/// around it, though the pane updates itself as it is drawn, the input is
+/// inside a larger tree and it defers something.
+#[test]
+fn a_change_in_a_cached_pane_builds_the_view_it_is_in() {
+    let mut cx = TestAppContext::single();
+    let windows = pane_windows(&mut cx, false);
+    let work = draw_panes(&mut cx, &windows);
+    assert_eq!(work.views_rendered, 0, "the pane's own update is no change: {work:?}");
+    for blink in 0..4 {
+        change_inputs(&mut cx, &windows, |input| input.caret = !input.caret);
+        let work = draw_panes(&mut cx, &windows);
+        assert_eq!(work.views_rendered, 1, "blink {blink}: {work:?}");
+        let work = draw_panes(&mut cx, &windows);
+        assert_eq!(work.views_rendered, 0, "after blink {blink}: {work:?}");
+    }
+}
+
+/// An input growing in a box of a fixed height builds the input and the box,
+/// and one growing its box builds what the box moves too. The box is built
+/// after the input was given up on, which left the layout of the tree they
+/// are in changed: what the box moved must still be found out.
+#[test]
+fn a_view_growing_in_a_cached_pane_builds_what_it_moves() {
+    // The input is built twice, given up on and then in what is around it.
+    for (fixed, rendered) in [(true, 3), (false, 5)] {
+        let mut cx = TestAppContext::single();
+        let windows = pane_windows(&mut cx, fixed);
+        for height in [30., 24., 40.] {
+            change_inputs(&mut cx, &windows, |input| input.height = height);
+            let work = draw_panes(&mut cx, &windows);
+            assert_eq!(work.views_rendered, rendered, "fixed {fixed}: {work:?}");
+        }
+    }
+}
+
+/// A cached view showing a count that a view nested in it writes, without
+/// notifying, after it read it.
+struct CountedPane {
+    count: usize,
+    counter: Entity<PaneCounter>,
+}
+
+struct PaneCounter {
+    pane: crate::WeakEntity<CountedPane>,
+    count: usize,
+}
+
+impl Render for PaneCounter {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let count = self.count;
+        if let Some(pane) = self.pane.upgrade() {
+            pane.update(cx, |pane, _| pane.count = count);
+        }
+        div().w(px(5.)).h(px(5.)).bg(PALETTE[0])
+    }
+}
+
+impl Render for CountedPane {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .size_full()
+            .child(div().w(px(10. + self.count as f32)).h(px(5.)).bg(PALETTE[1]))
+            .child(self.counter.clone())
+    }
+}
+
+struct CountedHost {
+    pane: Entity<CountedPane>,
+}
+
+impl Render for CountedHost {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .size_full()
+            .child(self.pane.clone().cached(StyleRefinement::default().w(px(100.)).h(px(100.))))
+    }
+}
+
+/// A cached view writing itself is no change to it, but a view nested in it
+/// that wrote it after it was read is: it is built with what was written on
+/// the next frame.
+#[test]
+fn a_cached_view_a_nested_view_wrote_is_built() {
+    let mut cx = TestAppContext::single();
+    cx.update(|cx| cx.set_view_retention(true));
+    let window = cx.add_window(|_, cx| CountedHost {
+        pane: cx.new(|cx| {
+            let pane = cx.weak_entity();
+            CountedPane {
+                count: 0,
+                counter: cx.new(|_| PaneCounter { pane, count: 0 }),
+            }
+        }),
+    });
+    let widths = |cx: &mut TestAppContext| {
+        cx.update_window(window.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+            let quads = &window.rendered_frame.scene.quads;
+            quads.iter().map(|quad| quad.bounds.size.width.0 / window.scale_factor()).collect::<Vec<_>>()
+        })
+        .unwrap()
+    };
+    for _ in 0..3 {
+        widths(&mut cx);
+    }
+    let counter = window
+        .read_with(&cx, |host, cx| host.pane.read(cx).counter.clone())
+        .unwrap();
+    counter.update(&mut cx, |counter, cx| {
+        counter.count = 7;
+        cx.notify();
+    });
+    widths(&mut cx);
+    assert!(widths(&mut cx).contains(&17.), "{:?}", widths(&mut cx));
 }
