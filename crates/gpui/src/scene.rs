@@ -1686,7 +1686,8 @@ impl Scene {
     }
 
     /// Works out where this scene draws something else than `old`, the one
-    /// finished before it, for [`Self::rebuilt_damage`]. Compares the final
+    /// finished before it, for [`Self::rebuilt_damage`]: quads, text, images,
+    /// shadows, underlines and paths of static scenes. Compares the final
     /// draw streams before the old frame is recycled: no hashes, atlas
     /// ownership or borrowed scene data survive the comparison.
     pub fn compare_static_quads(&mut self, old: &Self) {
