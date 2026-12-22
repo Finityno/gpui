@@ -4015,6 +4015,74 @@ mod tests {
         }
     }
 
+    /// Changes past those told apart are united per mask, and past as many
+    /// masks as are told apart with those of the first: none goes missing.
+    #[test]
+    fn changes_under_many_masks_are_all_redrawn() {
+        let viewport = device_viewport(800, 600);
+        let page = |hue: f32| {
+            let mut scene = Scene::default();
+            for index in 0..60 {
+                let place = scaled_bounds(20. + (index % 10) as f32 * 30., 20. + (index / 10) as f32 * 30., 10., 10.);
+                let mut quad = opaque_quad();
+                (quad.bounds, quad.content_mask) = (place, ContentMask { bounds: place });
+                quad.background = crate::hsla(hue, 1., 0.5, 1.).into();
+                scene.insert_primitive(quad);
+            }
+            scene.finish();
+            scene.advance_time_animations();
+            scene
+        };
+        let (old, mut new) = (page(0.1), page(0.6));
+        new.compare_static_quads(&old, viewport);
+        let mut damage = Vec::new();
+        assert!(new.rebuilt_damage(old.content_id(), old.last_advanced_at(), viewport, &mut damage));
+        for quad in &new.quads {
+            let drawn = DamageRect::from_scaled(&quad.bounds).to_bounds();
+            assert!(damage.iter().any(|rect| rect.contains(&drawn.origin)
+                && rect.right() >= drawn.right() && rect.bottom() >= drawn.bottom()), "{drawn:?}");
+        }
+    }
+
+    /// What a moving clip cuts out changes in every present, though nothing
+    /// it holds moves by itself.
+    #[test]
+    fn frames_with_a_moving_clip_are_not_compared() {
+        let viewport = device_viewport(800, 600);
+        let page = |transition: Option<TimeTransition>| {
+            let mut scene = Scene::default();
+            let mut quad = opaque_quad();
+            quad.bounds = scaled_bounds(10., 10., 100., 100.);
+            quad.content_mask = ContentMask { bounds: quad.bounds };
+            let transition = transition.map_or(0, |transition| {
+                scene.push_transition(SceneTransition { transition, scale_factor: 1., parent: 0 }).unwrap()
+            });
+            scene.rounded_clips.push(RoundedClipNode {
+                bounds: quad.bounds,
+                corner_radii: Corners::all(ScaledPixels(8.)),
+                parent: 0,
+                transition,
+                base_origin: quad.bounds.origin,
+            });
+            quad.rounded_clip = 1;
+            scene.insert_primitive(quad);
+            scene.finish();
+            scene.advance_time_animations();
+            scene
+        };
+        let now = gpui_scheduler::Instant::now();
+        let fading = TimeTransition::new(now, std::time::Duration::from_secs(9)).opacity(0., 1.);
+        for (transition, compared) in [
+            (None, true),
+            (Some(fading), true),
+            (Some(fading.offset(point(px(0.), px(9.)), Point::default())), false),
+        ] {
+            let mut scene = page(transition);
+            scene.compare_static_quads(&page(None), viewport);
+            assert_eq!(!scene.rebuilds.is_empty(), compared);
+        }
+    }
+
     #[test]
     fn comparisons_put_off_for_ever_still_come_due() {
         let mut previous = Scene::default();
@@ -6282,6 +6350,25 @@ mod tests {
         let mut damage = Vec::new();
         assert!(scene.time_animation_damage(device_viewport(1000, 1000), scene.last_advanced_at(), &mut damage));
         assert_damage_covers(&damage, swept);
+    }
+
+    /// A stretched spinner turns about a pivot that a transition can move, and
+    /// then its sweep moves too. One that only fades leaves it where it is.
+    #[test]
+    fn a_stretched_spinner_has_bounded_damage_unless_it_travels() {
+        let now = gpui_scheduler::Instant::now();
+        let fading = TimeTransition::new(now, std::time::Duration::from_secs(9)).opacity(0., 1.);
+        let sliding = fading.offset(point(px(0.), px(9.)), Point::default());
+        for (transition, bounded) in [(fading, true), (sliding, false)] {
+            let mut scene = Scene::default();
+            let mut spinner = turning_sprite(&mut scene, 700);
+            spinner.transformation = TransformationMatrix::unit().scale(crate::size(1.5, 1.5));
+            let id = scene.push_transition(SceneTransition { transition, scale_factor: 1., parent: 0 }).unwrap();
+            scene.set_current_transition(id);
+            scene.insert_monochrome_sprite(spinner);
+            scene.finish();
+            assert_eq!(scene.swept_by_loops(|_, _| {}).is_some(), bounded);
+        }
     }
 
     #[test]
