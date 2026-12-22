@@ -389,6 +389,12 @@ impl SurfaceSwapchain {
     }
 }
 
+/// What one surface of a window that is `size` large takes.
+#[cfg(test)]
+pub(crate) fn surface_bytes(device: &ProtocolObject<dyn MTLDevice>, size: Size<DevicePixels>) -> Result<u64> {
+    Ok(new_surface(device, size, false)?.surface.alloc_size() as u64)
+}
+
 /// A surface the size of the window and the texture the renderer draws into
 /// it with. It is compressed without loss when the GPU can, as a drawable is;
 /// a plain one costs the GPU and the window server more bandwidth.

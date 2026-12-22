@@ -6062,7 +6062,7 @@ mod present_report_tests {
         renderer.update_transparency(true);
         assert_eq!(renderer.draw(&scene).outcome, PresentOutcome::Presented);
         assert_eq!(renderer.full_presents, full_presents + 1, "a changed clear color is drawn everywhere");
-        renderer.surfaces_damaged.store(true, Ordering::Release);
+        renderer.surfaces_damaged.store(true, std::sync::atomic::Ordering::Release);
         assert_eq!(renderer.draw(&scene).outcome, PresentOutcome::Presented);
         assert_eq!(renderer.full_presents, full_presents + 2, "after a frame the GPU did not finish");
         Ok(())
@@ -8298,6 +8298,140 @@ mod partial_present_tests {
             assert!(frames.get(index) == Some(&expected), "frame {index} is not what was presented");
         }
         assert_eq!(frames.len(), presented.len());
+        Ok(())
+    }
+
+    /// Frames drawn in part land with the bytes of whole ones, whatever comes
+    /// between them: presents that land late, scenes that are never drawn,
+    /// failed work on the GPU, a resize, and a window server that keeps
+    /// surfaces so long that a third is made.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn frames_drawn_in_part_land_whole_whatever_comes_between() -> anyhow::Result<()> {
+        use gpui::PresentOutcome;
+        use objc2_core_foundation::CFRetained;
+        use objc2_io_surface::IOSurfaceRef;
+        use std::time::Duration;
+
+        #[derive(Default)]
+        struct Shown {
+            frames: Vec<image::RgbaImage>,
+            read_on: Option<(CFRetained<IOSurfaceRef>, usize)>,
+        }
+        // SAFETY: The surface is only counted as used, by the thread that holds the lock around this.
+        unsafe impl Send for Shown {}
+
+        let mut renderer = MetalRenderer::new(Arc::new(Mutex::new(InstanceBufferPool::default())), false, false)?;
+        renderer.compare_rebuilds = true;
+        let shown = Arc::new(Mutex::new(Shown::default()));
+        let Some(swapchain) = &renderer.swapchain else { return Ok(()) };
+        swapchain.presenter.record({
+            let shown = shown.clone();
+            let device = renderer.device.clone();
+            move |frame| {
+                if let Some(command_buffer) = &frame.command_buffer {
+                    command_buffer.waitUntilCompleted();
+                }
+                let shown = &mut *shown.lock();
+                let landed = shown.frames.len();
+                std::thread::sleep(Duration::from_micros(landed as u64 % 4 * 500));
+                let texture = crate::surface_swapchain::surface_texture(&device, &frame.surface, frame.placement.size)
+                    .expect("a texture of the surface");
+                shown.frames.push(super::readback::rgba_image(
+                    read_texture_to_image(&texture, true).expect("readback succeeds"),
+                ));
+                // Now and then a surface is read on for three frames more.
+                if let Some((surface, _)) = shown.read_on.take_if(|(_, until)| *until <= landed) {
+                    surface.decrement_use_count();
+                }
+                if shown.read_on.is_none() && landed % 9 == 0 {
+                    frame.surface.increment_use_count();
+                    shown.read_on = Some((frame.surface.clone(), landed + 3));
+                }
+            }
+        });
+
+        let smaller = gpui::size(DevicePixels(80), DevicePixels(48));
+        let mut random = Random(3);
+        let mut size = SIZE;
+        renderer.update_drawable_size(size);
+        let mut colors = [gpui::blue(); 24];
+        let scene_of = |colors: &[Hsla; 24], frosted: bool| {
+            let mut scene = Scene::default();
+            scene.insert_primitive(quad(rect(0., 0., 96., 64.), gpui::white()));
+            for (index, color) in colors.iter().enumerate() {
+                let (x, y) = ((index % 6) as f32 * 16., (index / 6) as f32 * 16.);
+                scene.insert_primitive(quad(rect(x + 2.5, y + 2.25, 9., 10.), *color));
+            }
+            if frosted {
+                scene.insert_backdrop_blur(BackdropBlur {
+                    order: 0, blur_radius: ScaledPixels(3.), saturation: 1.4, opacity: 1., bounds: rect(40., 20., 30., 20.),
+                    content_mask: ContentMask { bounds: rect(0., 0., 96., 64.) }, corner_radii: Corners::all(ScaledPixels(6.)),
+                });
+            }
+            scene.finish();
+            scene
+        };
+        let mut previous = scene_of(&colors, false);
+        let mut presented = Vec::new();
+        let (mut resized, mut failed, mut most_surfaces) = (0, 0, 0);
+        for step in 0..600 {
+            for _ in 0..random.below(3) {
+                colors[random.below(24) as usize] = random.color();
+            }
+            let mut scene = scene_of(&colors, step / 100 % 2 == 1);
+            scene.compare_static_quads(&previous, size);
+            scene.advance_time_animations();
+            let whole = renderer.full_presents;
+            let mut has_to_be_whole = step == 0;
+            match random.below(40) {
+                0 => {
+                    size = if size == SIZE { smaller } else { SIZE };
+                    renderer.update_drawable_size(size);
+                    has_to_be_whole = true;
+                    resized += 1;
+                }
+                1 => {
+                    renderer.surfaces_damaged.store(true, std::sync::atomic::Ordering::Release);
+                    has_to_be_whole = true;
+                    failed += 1;
+                }
+                _ => {}
+            }
+            renderer.set_presents_with_transaction(random.below(6) == 0);
+            // One that finds no surface is drawn again or, like one that a
+            // later scene overtakes, never.
+            let mut outcome = PresentOutcome::Deferred;
+            if has_to_be_whole || random.below(8) > 0 {
+                outcome = renderer.draw(&scene).outcome;
+                while outcome == PresentOutcome::Deferred && (has_to_be_whole || random.below(4) > 0) {
+                    std::thread::sleep(Duration::from_micros(200));
+                    outcome = renderer.draw(&scene).outcome;
+                }
+            }
+            if has_to_be_whole {
+                assert_eq!(renderer.full_presents, whole + 1, "step {step}");
+            }
+            if let Some(swapchain) = &renderer.swapchain {
+                let one = crate::surface_swapchain::surface_bytes(&renderer.device, size)?;
+                most_surfaces = most_surfaces.max(swapchain.allocated_bytes() / one);
+            }
+            if outcome == PresentOutcome::Presented {
+                presented.push((step, size, scene_of(&colors, step / 100 % 2 == 1)));
+            }
+            previous = scene;
+        }
+        let Some(swapchain) = &renderer.swapchain else { return Ok(()) };
+        swapchain.presenter.wait();
+        let (partial, whole) = (renderer.partial_presents, renderer.full_presents);
+        let frames = std::mem::take(&mut shown.lock().frames);
+        assert_eq!(frames.len(), presented.len());
+        for ((step, size, scene), frame) in presented.iter().zip(&frames) {
+            let expected = super::readback::rgba_image(renderer.render_scene_to_image(scene, *size)?);
+            assert!(*frame == expected, "the frame of step {step} is not what a whole one is");
+        }
+        assert!(partial > 150, "{partial} in part, {whole} whole");
+        assert!(resized > 5 && failed > 5 && most_surfaces >= 3, "{resized}, {failed}, {most_surfaces}");
         Ok(())
     }
 
