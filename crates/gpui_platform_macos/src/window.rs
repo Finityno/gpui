@@ -1684,11 +1684,12 @@ impl MacWindow {
                 }
             }
 
-            if focus && show {
-                let _: () =
-                    msg_send![native_window, makeKeyAndOrderFront: ptr::null_mut::<AnyObject>()];
-            } else if show {
-                let _: () = msg_send![native_window, orderFront: ptr::null_mut::<AnyObject>()];
+            if show && !show_when_launch_callback_returns(&window.0, focus) {
+                if focus {
+                    let _: () = msg_send![native_window, makeKeyAndOrderFront: ptr::null_mut::<AnyObject>()];
+                } else {
+                    let _: () = msg_send![native_window, orderFront: ptr::null_mut::<AnyObject>()];
+                }
             }
 
             // Set the initial position of the window to the specified origin.
@@ -2308,6 +2309,9 @@ impl PlatformWindow for MacWindow {
     }
 
     fn activate(&self) {
+        if show_when_launch_callback_returns(&self.0, true) {
+            return;
+        }
         let lock = self.0.lock();
         let window = lock.native_window;
         let view = lock.native_view.as_ptr();
@@ -4550,6 +4554,79 @@ extern "C" fn display_layer(this: &AnyObject, _: Sel, _: *mut AnyObject) {
         lock.start_display_link();
         drop(lock);
         native_views::check_pointer_after_frame(&window_state);
+    }
+}
+
+struct LaunchWindow {
+    state: Weak<Mutex<MacWindowState>>,
+    key: bool,
+}
+
+thread_local! {
+    /// The windows the app's launch callback asked to show, while it runs
+    /// inside `applicationWillFinishLaunching:`.
+    static LAUNCH_WINDOWS: RefCell<Option<Vec<LaunchWindow>>> = const { RefCell::new(None) };
+}
+
+/// Notes that a window is to be shown once the launch callback has returned.
+/// `false` when no launch callback is running.
+fn show_when_launch_callback_returns(state: &Arc<Mutex<MacWindowState>>, key: bool) -> bool {
+    LAUNCH_WINDOWS.with_borrow_mut(|windows| {
+        windows
+            .as_mut()
+            .map(|windows| {
+                windows.push(LaunchWindow {
+                    state: Arc::downgrade(state),
+                    key,
+                })
+            })
+            .is_some()
+    })
+}
+
+/// Runs the app's launch callback, then draws and shows the windows it opened
+/// before returning to AppKit.
+///
+/// AppKit spends tens of milliseconds between `applicationWillFinishLaunching:`
+/// and `applicationDidFinishLaunching:`, most of it on the menu bar. A window
+/// left for a task to show, or for Core Animation to commit at the end of the
+/// run loop's turn, waits for that work.
+pub(crate) fn show_windows_before_launch_finishes(launch: impl FnOnce()) {
+    LAUNCH_WINDOWS.set(Some(Vec::new()));
+    launch();
+    // Taken before any window is shown: showing one calls back into the app,
+    // and what it asks for from there takes the ordinary path.
+    let windows = LAUNCH_WINDOWS.take().unwrap_or_default();
+    if windows.is_empty() {
+        return;
+    }
+    for LaunchWindow { state, key } in windows {
+        let Some(state) = state.upgrade() else {
+            continue;
+        };
+        let (window, view) = {
+            let lock = state.lock();
+            if lock.closed.load(Ordering::Acquire) {
+                continue;
+            }
+            (lock.native_window, lock.native_view.as_ptr())
+        };
+        // SAFETY: both are live until the window closes, which happens on this
+        // thread, and the window has not closed. The state's lock is released,
+        // because AppKit calls back into the window from here.
+        let (window, view) = unsafe { (&*window.cast::<NSWindow>(), &*view.cast::<NSView>()) };
+        view.setNeedsDisplay(true);
+        if key {
+            window.makeKeyAndOrderFront(None);
+        } else {
+            window.orderFront(None);
+        }
+    }
+    // SAFETY: `flush` takes no arguments and may be called at any time on the
+    // main thread. The app is not borrowed here, so the views' `displayLayer:`
+    // can draw.
+    unsafe {
+        let _: () = msg_send![class!(CATransaction), flush];
     }
 }
 

@@ -144,7 +144,7 @@ unsafe impl Sync for TabParagraphStyle {}
 
 struct LoadedFont {
     font: FontKitFont,
-    face_info: FontFaceInfo,
+    face_info: FontFaceInfo<FontTable>,
     weight_axis: Option<WeightAxis>,
 }
 
@@ -1197,6 +1197,24 @@ impl<'a> StringIndexConverter<'a> {
     }
 }
 
+/// A table of a font, as Core Text returns it: a view of the font's own mapping, not a copy.
+#[derive(Clone, Debug)]
+struct FontTable(CFData);
+
+// SAFETY: The data is immutable (`CTFontCopyTable` returns a `CFDataRef`) and is only read. Core
+// Foundation counts references atomically, so any thread may release it, and the table keeps the
+// bytes it views alive.
+unsafe impl Send for FontTable {}
+unsafe impl Sync for FontTable {}
+
+impl std::ops::Deref for FontTable {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        self.0.bytes()
+    }
+}
+
 /// The glyphs Core Text draws in color, which include `COLR` version 1 paint graphs.
 const COLOR_GLYPH_SUPPORT: ColorGlyphSupport = ColorGlyphSupport {
     colr: ColrSupport::LayersAndPaintGraphs,
@@ -1205,10 +1223,10 @@ const COLOR_GLYPH_SUPPORT: ColorGlyphSupport = ColorGlyphSupport {
 
 /// Core Text tells only whether a font has color glyphs, not which ones, so the tables are read
 /// directly.
-fn font_face_info(font: &FontKitFont) -> FontFaceInfo {
+fn font_face_info(font: &FontKitFont) -> FontFaceInfo<FontTable> {
     let font = font.native_font();
-    FontFaceInfo::from_tables(
-        |tag| font.get_font_table(u32::from_be_bytes(tag)),
+    FontFaceInfo::from_kept_tables(
+        |tag| font.get_font_table(u32::from_be_bytes(tag)).map(FontTable),
         COLOR_GLYPH_SUPPORT,
     )
 }
@@ -1366,6 +1384,55 @@ mod tests {
         assert_eq!(fonts.glyph_for_char(primary, 'y'), None);
         assert_eq!(fonts.fallback_font(primary, 'y', &[]), Some(regular));
         assert_eq!(fonts.fallback_font(primary, 'y', &[regular]), Some(bold));
+    }
+
+    /// The emoji font's images are read as they are asked for, from any thread, and the answers
+    /// are those of reading every one up front.
+    #[test]
+    fn emoji_glyphs_looked_up_on_demand_match_a_full_read() -> anyhow::Result<()> {
+        let font = core_text::font::new_from_name("Apple Color Emoji", 16.0)
+            .map_err(|()| anyhow::anyhow!("the system has an emoji font"))?;
+        let count = font.glyph_count() as u32;
+        let full = gpui::FontFaceInfo::from_tables(
+            |tag| font.get_font_table(u32::from_be_bytes(tag)),
+            super::COLOR_GLYPH_SUPPORT,
+        );
+        let face_info =
+            super::font_face_info(&font_kit::font::Font::from_core_graphics_font(font.copy_to_CGFont()));
+        let look_up = || {
+            (0..count + 2)
+                .map(|id| face_info.is_color_glyph(gpui::GlyphId(id)))
+                .collect::<Vec<_>>()
+        };
+        let (here, there) = std::thread::scope(|scope| {
+            let there = scope.spawn(look_up);
+            (look_up(), there.join())
+        });
+        let expected = (0..count + 2)
+            .map(|id| full.is_color_glyph(gpui::GlyphId(id)))
+            .collect::<Vec<_>>();
+        assert!(expected.iter().filter(|is_color| **is_color).count() > 3000);
+        assert_eq!(here, expected);
+        assert_eq!(there.ok(), Some(expected));
+        Ok(())
+    }
+
+    /// A person running or walking to the right is the mirrored image of one facing left.
+    #[test]
+    fn mirrored_emoji_are_color_glyphs() -> anyhow::Result<()> {
+        let fonts = AppleTextSystem::new();
+        let font_id = fonts.font_id(&font("Helvetica"))?;
+        for text in [
+            "\u{1F3C3}",
+            "\u{1F3C3}\u{200D}\u{27A1}\u{FE0F}",
+            "\u{1F6B6}",
+            "\u{1F6B6}\u{200D}\u{27A1}\u{FE0F}",
+        ] {
+            let line = fonts.layout_line(text, px(16.0), &[FontRun { len: text.len(), font_id }]);
+            let glyphs = line.runs.iter().flat_map(|run| &run.glyphs).collect::<Vec<_>>();
+            assert!(!glyphs.is_empty() && glyphs.iter().all(|glyph| glyph.is_emoji), "{text}");
+        }
+        Ok(())
     }
 
     #[test]

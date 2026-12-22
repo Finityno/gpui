@@ -1,4 +1,7 @@
-use std::ops::Deref;
+use std::{
+    ops::Deref,
+    sync::atomic::{AtomicU8, Ordering},
+};
 
 use skrifa::{
     FontRef, Tag,
@@ -53,10 +56,79 @@ pub struct ColorGlyphSupport {
 /// stands in for it when it lacks a glyph.
 ///
 /// A face whose tables can't be read has no color glyphs and is proportional.
-#[derive(Clone, Debug, Default)]
-pub struct FontFaceInfo {
+///
+/// `T` is the kind of table the face keeps to read its images from on demand. Only
+/// [`FontFaceInfo::from_kept_tables`] keeps one.
+#[derive(Clone, Debug)]
+pub struct FontFaceInfo<T = Vec<u8>> {
     color_glyphs: Box<[u16]>,
+    images: Option<GlyphImages<T>>,
     fallback_class: FallbackFontClass,
+}
+
+impl<T> Default for FontFaceInfo<T> {
+    fn default() -> Self {
+        Self {
+            color_glyphs: Box::default(),
+            images: None,
+            fallback_class: FallbackFontClass::default(),
+        }
+    }
+}
+
+/// The `sbix` images of a face, looked at one glyph at a time. A lookup reads the image's own
+/// page of the font file, so looking at every glyph of an emoji font, whose largest images take
+/// 80 MB, would read all of that.
+#[derive(Debug)]
+struct GlyphImages<T> {
+    sbix: T,
+    /// Per glyph: not looked at yet, or whether it has a color image.
+    known: Box<[AtomicU8]>,
+}
+
+impl<T: Clone> Clone for GlyphImages<T> {
+    fn clone(&self) -> Self {
+        let known = self.known.iter().map(|known| AtomicU8::new(known.load(Ordering::Relaxed)));
+        Self {
+            sbix: self.sbix.clone(),
+            known: known.collect(),
+        }
+    }
+}
+
+impl<T: Deref<Target = [u8]>> GlyphImages<T> {
+    const UNKNOWN: u8 = 0;
+    const ABSENT: u8 = 1;
+    const PRESENT: u8 = 2;
+
+    fn new(sbix: T, count: u16) -> Self {
+        Self {
+            sbix,
+            known: (0..count).map(|_| AtomicU8::new(Self::UNKNOWN)).collect(),
+        }
+    }
+
+    fn has_image(&self, glyph: u16) -> bool {
+        let Some(known) = self.known.get(usize::from(glyph)) else {
+            return false;
+        };
+        // Two threads that both find it unknown read the same table and store the same answer.
+        match known.load(Ordering::Relaxed) {
+            Self::UNKNOWN => {
+                let count = self.known.len() as u16;
+                let present = largest_strike(&self.sbix, count)
+                    .is_some_and(|strike| has_sbix_image(&strike, glyph.into()));
+                known.store(if present { Self::PRESENT } else { Self::ABSENT }, Ordering::Relaxed);
+                present
+            }
+            known => known == Self::PRESENT,
+        }
+    }
+}
+
+fn largest_strike(sbix: &[u8], count: u16) -> Option<Strike<'_>> {
+    let sbix = Sbix::read(sbix.into(), count.into()).ok()?;
+    sbix.strikes().iter().flatten().max_by_key(Strike::ppem)
 }
 
 impl FontFaceInfo {
@@ -74,6 +146,38 @@ impl FontFaceInfo {
     /// Reads a face from its individual tables, for text systems that expose tables rather
     /// than font files. `table` returns the table with the given tag, if the face has it.
     pub fn from_tables<T: Deref<Target = [u8]>>(
+        table: impl FnMut([u8; 4]) -> Option<T>,
+        support: ColorGlyphSupport,
+    ) -> Self {
+        let FontFaceInfo {
+            mut color_glyphs,
+            images,
+            fallback_class,
+        } = FontFaceInfo::from_kept_tables(table, support);
+        if let Some(images) = images {
+            let count = images.known.len() as u16;
+            let strike = largest_strike(&images.sbix, count);
+            let has_image = |glyph: u16| {
+                strike
+                    .as_ref()
+                    .is_some_and(|strike| has_sbix_image(strike, glyph.into()))
+            };
+            color_glyphs = (0..count)
+                .filter(|glyph| color_glyphs.binary_search(glyph).is_ok() || has_image(*glyph))
+                .collect();
+        }
+        Self {
+            color_glyphs,
+            images: None,
+            fallback_class,
+        }
+    }
+}
+
+impl<T: Deref<Target = [u8]>> FontFaceInfo<T> {
+    /// Like [`FontFaceInfo::from_tables`], for tables that can be kept: the face's `sbix` table
+    /// stays with it, and a glyph's image is read when [`Self::is_color_glyph`] first asks for it.
+    pub fn from_kept_tables(
         mut table: impl FnMut([u8; 4]) -> Option<T>,
         support: ColorGlyphSupport,
     ) -> Self {
@@ -116,14 +220,16 @@ impl FontFaceInfo {
             ColorBitmapSupport::NotDrawn => (None, None, None),
         };
         let cbdt = read::<Cbdt>(cbdt.as_deref()).zip(read::<Cblc>(cblc.as_deref()));
-        let strike = sbix
-            .as_deref()
-            .and_then(|data| Sbix::read(data.into(), count.into()).ok())
-            .and_then(|sbix| sbix.strikes().iter().flatten().max_by_key(Strike::ppem));
-        if layers.is_none() && strike.is_none() && cbdt.is_none() {
+        let images = sbix
+            .filter(|sbix| largest_strike(sbix, count).is_some())
+            .map(|sbix| GlyphImages::new(sbix, count));
+        // A face with `sbix` images is drawn with those, not with its `CBDT` ones.
+        let cbdt = cbdt.filter(|_| images.is_none());
+        if layers.is_none() && cbdt.is_none() {
             return Self {
-                fallback_class,
                 color_glyphs: Box::default(),
+                images,
+                fallback_class,
             };
         }
 
@@ -136,24 +242,27 @@ impl FontFaceInfo {
                             && layers.v1_base_glyph(glyph).is_some())
                 });
                 in_colr
-                    || if let Some(strike) = &strike {
-                        has_sbix_image(strike, glyph)
-                    } else {
-                        cbdt.as_ref()
-                            .is_some_and(|(data, locations)| has_cbdt_image(data, locations, glyph))
-                    }
+                    || cbdt
+                        .as_ref()
+                        .is_some_and(|(data, locations)| has_cbdt_image(data, locations, glyph))
             })
             .collect();
         Self {
             color_glyphs,
+            images,
             fallback_class,
         }
     }
 
     /// Returns whether the rasterizer draws `glyph_id` in color.
     pub fn is_color_glyph(&self, glyph_id: GlyphId) -> bool {
-        u16::try_from(glyph_id.0)
-            .is_ok_and(|glyph_id| self.color_glyphs.binary_search(&glyph_id).is_ok())
+        u16::try_from(glyph_id.0).is_ok_and(|glyph_id| {
+            self.color_glyphs.binary_search(&glyph_id).is_ok()
+                || self
+                    .images
+                    .as_ref()
+                    .is_some_and(|images| images.has_image(glyph_id))
+        })
     }
 
     /// Returns the class of fallback font that stands in for this face, from the `isFixedPitch`
@@ -184,7 +293,7 @@ fn has_palettes(cpal: Cpal<'_>) -> bool {
 }
 
 fn has_sbix_image(strike: &Strike, mut glyph: skrifa::GlyphId) -> bool {
-    // A duplicate bitmap can itself point to another duplicate. Bound cycles in bad fonts.
+    // A duplicate or mirrored bitmap can itself point to another one. Bound cycles in bad fonts.
     for _ in 0..10 {
         let Ok(Some(image)) = strike.glyph_data(glyph) else {
             return false;
@@ -194,7 +303,7 @@ fn has_sbix_image(strike: &Strike, mut glyph: skrifa::GlyphId) -> bool {
             return image.data().len() >= 24 && image.data().starts_with(b"\x89PNG\r\n\x1a\n");
         }
         let [hi, lo] = image.data() else { return false };
-        if image.graphic_type() != Tag::new(b"dupe") {
+        if ![Tag::new(b"dupe"), Tag::new(b"flip")].contains(&image.graphic_type()) {
             return false;
         }
         glyph = u16::from_be_bytes([*hi, *lo]).into();
@@ -317,20 +426,56 @@ mod tests {
     }
 
     #[test]
-    fn sbix_follows_duplicate_images_but_stops_on_cycles() {
-        // Three glyphs: a PNG header, a duplicate of it and a self-reference.
+    fn sbix_follows_duplicate_and_mirrored_images_but_stops_on_cycles() {
+        // Four glyphs: a PNG header, a duplicate of it, a self-reference and a mirrored duplicate.
         let mut bytes = vec![0, 16, 0, 72];
-        for offset in [20u32, 52, 62, 72] {
+        for offset in [24u32, 56, 66, 76, 86] {
             bytes.extend(offset.to_be_bytes());
         }
         bytes.extend(b"\0\0\0\0png ");
         bytes.extend(PNG_HEADER);
         bytes.extend(b"\0\0\0\0dupe\0\0");
         bytes.extend(b"\0\0\0\0dupe\0\x02");
-        let strike = Strike::read(bytes.as_slice().into(), 3).unwrap();
+        bytes.extend(b"\0\0\0\0flip\0\x01");
+        let strike = Strike::read(bytes.as_slice().into(), 4).unwrap();
         assert!(has_sbix_image(&strike, skrifa::GlyphId::new(0)));
         assert!(has_sbix_image(&strike, skrifa::GlyphId::new(1)));
         assert!(!has_sbix_image(&strike, skrifa::GlyphId::new(2)));
+        assert!(has_sbix_image(&strike, skrifa::GlyphId::new(3)));
+    }
+
+    #[test]
+    fn kept_images_are_read_for_the_glyphs_asked_about_alone() {
+        let face = FontRef::new(LILEX).unwrap();
+        let count = Maxp::read(face.table_data(Tag::new(b"maxp")).unwrap()).unwrap().num_glyphs();
+        // One strike in which glyph 1 alone has an image.
+        let offsets = 4 + 4 * (u32::from(count) + 1);
+        let mut sbix = vec![0, 1, 0, 1, 0, 0, 0, 1, 0, 0, 0, 12, 0, 16, 0, 72];
+        for glyph in 0..=u32::from(count) {
+            let image = if glyph > 1 { 8 + PNG_HEADER.len() as u32 } else { 0 };
+            sbix.extend((offsets + image).to_be_bytes());
+        }
+        sbix.extend(b"\0\0\0\0png ");
+        sbix.extend(PNG_HEADER);
+        let table = |tag: [u8; 4]| match &tag {
+            b"sbix" => Some(sbix.clone()),
+            _ => face.table_data(Tag::new(&tag)).map(|data| data.as_bytes().to_vec()),
+        };
+        let looked_at = |info: &FontFaceInfo| {
+            let known = &info.images.as_ref().unwrap().known;
+            known.iter().filter(|known| known.load(Ordering::Relaxed) != 0).count()
+        };
+        let info = FontFaceInfo::from_kept_tables(table, LAYERS);
+        assert_eq!(looked_at(&info), 0);
+        for _ in 0..2 {
+            assert!(info.is_color_glyph(GlyphId(1)));
+            assert!(!info.is_color_glyph(GlyphId(2)));
+            assert!(!info.is_color_glyph(GlyphId(u32::from(count))));
+            assert_eq!(looked_at(&info), 2);
+        }
+        let listed = FontFaceInfo::from_tables(table, LAYERS);
+        assert!(listed.images.is_none());
+        assert_eq!(*listed.color_glyphs, [1]);
     }
 
     #[test]
