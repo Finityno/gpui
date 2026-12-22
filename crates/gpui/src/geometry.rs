@@ -928,6 +928,7 @@ where
     /// assert_eq!(bounds1.intersects(&bounds2), true); // Overlapping bounds
     /// assert_eq!(bounds1.intersects(&bounds3), false); // Non-overlapping bounds
     /// ```
+    #[inline]
     pub fn intersects(&self, other: &Bounds<T>) -> bool {
         let my_lower_right = self.bottom_right();
         let their_lower_right = other.bottom_right();
@@ -1106,6 +1107,7 @@ impl<T: PartialOrd + Add<T, Output = T> + Sub<Output = T> + Clone + Debug + Defa
     ///     size: Size { width: 5, height: 5 },
     /// });
     /// ```
+    #[inline]
     pub fn intersect(&self, other: &Self) -> Self {
         let upper_left = self.origin.max(&other.origin);
         let bottom_right = self
