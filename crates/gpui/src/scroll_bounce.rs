@@ -158,9 +158,25 @@ impl ScrollBounce {
         window: &mut Window,
         cx: &App,
     ) -> Pixels {
+        let Some(displacement) = self.displacement_at(offset, maximum, window, cx) else {
+            return px(0.);
+        };
+        window.request_animation_frame();
+        displacement
+    }
+
+    /// The displacement [`Self::offset`] draws, or `None` once the feedback is at rest or
+    /// its edge has scrolled away. Schedules nothing, so it can be read outside a draw.
+    pub(crate) fn displacement_at(
+        &self,
+        offset: Pixels,
+        maximum: Pixels,
+        window: &Window,
+        cx: &App,
+    ) -> Option<Pixels> {
         if !ScrollEdgeBounce::enabled(window, cx) || maximum <= px(0.) {
             self.clear();
-            return px(0.);
+            return None;
         }
         let state = self.0.borrow();
         let now = cx.background_executor().now();
@@ -174,10 +190,9 @@ impl ScrollBounce {
             || !active
         {
             self.clear();
-            return px(0.);
+            return None;
         }
-        window.request_animation_frame();
-        px(displacement)
+        Some(px(displacement))
     }
 }
 
