@@ -2804,7 +2804,13 @@ impl PlatformWindow for MacWindow {
     // animation's steps, however far apart.
     fn request_frame_at(&self, at: Instant) -> bool {
         let Some(wait) = deferred_frame_wait(Instant::now(), at) else {
-            return false;
+            // Too near to stop the link for, but the ticks before it still
+            // have nothing to do. The other frame source has no such ticks to
+            // pass over, and GPUI wakes it instead.
+            return self
+                .2
+                .as_ref()
+                .is_some_and(|view_frames| view_frames.frame_due_at(at));
         };
         let mut lock = self.0.lock();
         let frame_demand = lock.frame_demand.clone();
@@ -4632,6 +4638,9 @@ fn display_link_frame(window_state: &Arc<Mutex<MacWindowState>>) {
     let Some(frames) = lock.view_frames.clone() else {
         return;
     };
+    if frames.passes_over_tick() {
+        return;
+    }
     let Some(mut callback) = lock.request_frame_callback.take() else {
         return;
     };
@@ -4663,7 +4672,7 @@ fn display_link_frame(window_state: &Arc<Mutex<MacWindowState>>) {
     {
         let mut state = window_state.lock();
         state.request_frame_callback = Some(callback);
-        state.renderer.prepare_next_frame(frames.has_pending_wake());
+        state.renderer.prepare_next_frame(frames.wants_another_frame());
     }
     frames.end_frame();
     native_views::check_pointer_after_frame(window_state);

@@ -8206,8 +8206,8 @@ mod partial_present_tests {
                 ..quad(outline, gpui::hsla(l, s, h, 0.))
             };
             if random.below(5) == 0 {
-                let clear = gpui::linear_color_stop(gpui::white().opacity(0.), 0.);
-                border.background = gpui::linear_gradient(90., clear, clear);
+                let clear = |at| gpui::linear_color_stop(gpui::white().opacity(0.), at);
+                border.background = gpui::linear_gradient(90., clear(0.), clear(1.));
             }
             let behind = quad(rect(0., 0., 96., 64.), gpui::hsla(l, s, h, 1.));
 
