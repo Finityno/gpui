@@ -81,6 +81,7 @@ renames **Unreleased** to the version and date, and starts a new empty
 
 ### Changed
 
+- gpui: Update `taffy` from 0.16.1 to 0.17, whose flexbox fixes can change some layouts: an item with `flex_grow: 0` no longer adds its growth to the container's max-content size, wrapped stretch items are measured against the definite cross space, and the gap is no longer subtracted twice when flex factors sum to less than one.
 - gpui_platform_macos: Prefetch a Metal drawable when the display link has another frame pending and return it when demand stops.
 - gpui_platform_apple: Generate four vertices per rectangular instance and remove the shared corner buffer.
 - gpui_platform_apple: Upload fewer glyphs on repeated partial presents.

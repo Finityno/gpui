@@ -144,7 +144,7 @@ stacksafe = "1.0"
 strum = { version = "0.28", features = ["derive"] }
 swash = "0.2.6"
 syn = { version = "2.0", default-features = false, features = ["proc-macro"] }
-taffy = { version = "=0.16.1", default-features = false }
+taffy = { version = "=0.17.0", default-features = false }
 thiserror = "2.0.12"
 unicode-bidi = { version = "0.3.18", default-features = false, features = ["hardcoded-data"] }
 unicode-script = "0.5.7"
