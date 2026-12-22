@@ -69,4 +69,3 @@ Pending upstream entries are in [release_notes/](./release_notes/).
 - gpui_renderer_d3d11: Flush references to a closed window's resources even when no other window draws.
 - gpui: A view mounted twice in a window under separate cached parents refreshes every copy when it notifies.
 - gpui_platform_macos: A text caret inside a bordered box is blinked by the system too. The box's border, painted after the caret, no longer keeps the window presenting twice a second.
-- gpui: An element that lays out items of its own can draw them again from the last frame while a scroll only moves them. It keeps a `RecordedItems` in its state, lays each item out with `Window::lay_out_item`, and places and paints it with `Window::prepaint_item` and `Window::paint_item`; `prepaint_item` returns `false` when the item has to be built after all, with `Window::build_item`. Off unless `App::set_item_replay(true)` is called or `GPUI_ITEM_REPLAY=1` is set, and it needs view retention.

@@ -562,6 +562,9 @@ pub(crate) struct ViewRetention {
     /// Whether each thing being built now is built only for being somewhere
     /// else than it was, innermost last; see [`list_rows::RecordedItems`].
     pub(crate) build_scopes: Vec<bool>,
+    /// How many items [`list_rows::RecordedItems`] laid out so far, for a
+    /// list to tell that its rows hold some.
+    pub(crate) items_laid_out: u64,
     /// Whether views dirty only because views nested in them are drawn again
     /// around them (off with `GPUI_RETAINED_VIEW_SPLICES=0`); see [`splice`].
     pub(crate) splices_enabled: bool,
@@ -613,6 +616,7 @@ impl ViewRetention {
             verification_interval: verification_interval(),
             moves_enabled: moves_from_environment(),
             build_scopes: Vec::new(),
+            items_laid_out: 0,
             splices_enabled: splices_from_environment(),
             mask_reads: Default::default(),
             shrinking_moves: false,
@@ -1293,6 +1297,15 @@ impl Window {
         self.image_cache_stack.last().map(|cache| cache.entity_id())
     }
 
+    /// Whether what a layout inherits from around it is what last frame's
+    /// record `previous` was laid out with.
+    fn inherits_as_recorded(&self, previous: usize) -> bool {
+        let context = &self.rendered_frame.retained_views.records[previous].context;
+        context.text_style == self.text_style()
+            && context.rem_size == self.rem_size()
+            && context.image_cache == self.inherited_image_cache()
+    }
+
     fn view_context_matches(&self, previous: usize, bounds: Bounds<Pixels>) -> bool {
         let record = &self.rendered_frame.retained_views.records[previous];
         let context = &record.context;
@@ -1323,12 +1336,9 @@ impl Window {
         let records = &self.rendered_frame.retained_views.records;
         let record = &records[previous];
         let layout = record.layout.as_ref()?;
-        let inherited_matches = record.context.text_style == self.text_style()
-            && record.context.rem_size == self.rem_size()
-            && record.context.image_cache == self.inherited_image_cache();
         if layout.view_key.is_none()
             || layout.view_key != self.layout_keys.current()
-            || !inherited_matches
+            || !self.inherits_as_recorded(previous)
         {
             return None;
         }

@@ -16,7 +16,7 @@ use crate::{
 };
 use rand::{Rng as _, SeedableRng as _, rngs::StdRng};
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     ops::Range,
     rc::Rc,
 };
@@ -596,5 +596,280 @@ fn random_histories_match_frames_drawn_from_scratch() {
             replayed += work.items_replayed;
         }
         assert!(replayed > 0, "seed {seed} drew no item again");
+    }
+}
+
+/// What a [`Column`] is drawn by that no draw reads: nothing tells it when
+/// this changes.
+#[derive(Clone)]
+struct ColumnState {
+    items: RecordedItems,
+    width: Rc<Cell<f32>>,
+    font_size: Rc<Cell<f32>>,
+    forget: Rc<Cell<Option<usize>>>,
+}
+
+/// Items one below the other, each as tall as its text in the column's width
+/// and in the font it inherits.
+struct Column(ColumnState);
+
+const COLUMN_ITEMS: usize = 12;
+
+impl Column {
+    fn lay_out(&self, ix: usize, replay: bool, window: &mut Window, cx: &mut App) -> RecordedItem {
+        let space = size(AvailableSpace::Definite(px(self.0.width.get())), AvailableSpace::MinContent);
+        let mut render = |_: &mut Window, _: &mut App| {
+            div()
+                .w_full()
+                .bg(PALETTE[ix % PALETTE.len()])
+                .child(SharedString::from(format!("{ix}: {}", WORDS[1])))
+                .into_any_element()
+        };
+        if replay {
+            window.lay_out_item(&self.0.items, ix, space, &mut render, cx)
+        } else {
+            window.build_item(&self.0.items, ix, space, &mut render, cx)
+        }
+    }
+}
+
+impl Element for Column {
+    type RequestLayoutState = Vec<RecordedItem>;
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let mut items: Vec<_> = (0..COLUMN_ITEMS).map(|ix| self.lay_out(ix, true, window, cx)).collect();
+        if let Some(ix) = self.0.forget.take() {
+            items[ix].forget();
+        }
+        let mut style = Style::default();
+        style.size = size(px(self.0.width.get()).into(), px(600.).into());
+        (window.request_layout(style, [], cx), items)
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        items: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        // Placed by the sizes they were laid out at, all known by now.
+        let mut top = bounds.origin.y;
+        for (ix, item) in items.iter_mut().enumerate() {
+            let origin = point(bounds.origin.x, top);
+            top += item.size().height;
+            if !window.prepaint_item(item, origin, cx) {
+                *item = self.lay_out(ix, false, window, cx);
+                assert!(window.prepaint_item(item, origin, cx), "a built item prepaints");
+            }
+        }
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        items: &mut Self::RequestLayoutState,
+        _: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        for item in items {
+            window.paint_item(item, cx);
+        }
+    }
+}
+
+struct ColumnView(ColumnState);
+
+impl Render for ColumnView {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div().h(px(600.)).text_size(px(self.0.font_size.get())).child(Column(self.0.clone()))
+    }
+}
+
+struct ColumnHost {
+    column: Entity<ColumnView>,
+    top: f32,
+}
+
+impl Render for ColumnHost {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div().size_full().relative().child(
+            div()
+                .absolute()
+                .top(px(40.))
+                .left(px(10.))
+                .w(px(200.))
+                .h(px(300.))
+                .overflow_hidden()
+                .child(div().absolute().top(px(self.top)).w(px(200.)).child(self.column.clone())),
+        )
+    }
+}
+
+fn column_windows(cx: &mut TestAppContext) -> ([WindowHandle<ColumnHost>; 2], [ColumnState; 2]) {
+    cx.update(|cx| {
+        cx.set_view_retention(true);
+        cx.set_item_replay(true);
+    });
+    let states = [(); 2].map(|()| ColumnState {
+        items: RecordedItems::new(),
+        width: Rc::new(Cell::new(180.)),
+        font_size: Rc::new(Cell::new(12.)),
+        forget: Rc::default(),
+    });
+    let windows = states.clone().map(|state| {
+        cx.add_window(move |_, cx| ColumnHost { column: cx.new(|_| ColumnView(state)), top: 0. })
+    });
+    (windows, states)
+}
+
+/// Draws the column at `top` in both windows, the second from scratch, and
+/// returns the first's work.
+fn draw_columns(windows: &[WindowHandle<ColumnHost>; 2], top: f32, what: &str, cx: &mut TestAppContext) -> FrameWorkStats {
+    let [(replayed, work), (from_scratch, _)] = [0, 1].map(|window| {
+        windows[window]
+            .update(cx, |host, _, cx| {
+                host.top = top;
+                cx.notify();
+            })
+            .unwrap();
+        cx.update_window(windows[window].into(), |_, view, cx| {
+            if window == 1 {
+                view.refresh();
+            }
+            view.draw(cx).clear(cx);
+            let work = view.frame_work_stats();
+            view.reset_frame_work_stats(false);
+            (describe_frame(view), work)
+        })
+        .unwrap()
+    });
+    if let Some(difference) = first_difference(&replayed, &from_scratch) {
+        panic!("{what}: {difference}");
+    }
+    work
+}
+
+/// Laid out in another width, the items are built at their new height
+/// without their owner telling of it.
+#[test]
+fn items_in_another_width_are_built() {
+    let mut cx = context(0);
+    let (windows, states) = column_windows(&mut cx);
+    for top in [0., -10., -20.] {
+        draw_columns(&windows, top, "scrolled", &mut cx);
+    }
+    let work = draw_columns(&windows, -30., "scrolled again", &mut cx);
+    assert!(work.items_replayed > 0, "{work:?}");
+    states.iter().for_each(|state| state.width.set(60.));
+    let work = draw_columns(&windows, -40., "narrower", &mut cx);
+    assert_eq!((work.items_replayed, work.items_built), (0, COLUMN_ITEMS as u64), "{work:?}");
+    let work = draw_columns(&windows, -50., "scrolled while narrow", &mut cx);
+    assert!(work.items_replayed > 0, "{work:?}");
+}
+
+/// Inheriting another font, though nothing told the view of it, the items
+/// are built before the ones below are placed by their height.
+#[test]
+fn items_inheriting_another_font_are_built() {
+    let mut cx = context(0);
+    let (windows, states) = column_windows(&mut cx);
+    for top in [0., -10., -20.] {
+        draw_columns(&windows, top, "scrolled", &mut cx);
+    }
+    states.iter().for_each(|state| state.font_size.set(24.));
+    let work = draw_columns(&windows, -30., "in a larger font", &mut cx);
+    assert_eq!((work.items_replayed, work.items_built), (0, COLUMN_ITEMS as u64), "{work:?}");
+    let work = draw_columns(&windows, -40., "scrolled in it", &mut cx);
+    assert!(work.items_replayed > 0, "{work:?}");
+}
+
+/// An item forgotten once it was to be drawn again is built on that frame,
+/// and the ones around it are not.
+#[test]
+fn a_forgotten_item_is_built_at_once() {
+    let mut cx = context(0);
+    let (windows, states) = column_windows(&mut cx);
+    for top in [0., -10., -20.] {
+        draw_columns(&windows, top, "scrolled", &mut cx);
+    }
+    let before = draw_columns(&windows, -21., "nothing forgotten", &mut cx);
+    states[0].forget.set(Some(4));
+    let work = draw_columns(&windows, -22., "one forgotten", &mut cx);
+    assert_eq!((work.items_replayed, work.items_built), (before.items_replayed - 1, before.items_built + 1), "{work:?}");
+}
+
+/// A list of rows that each hold a [`Column`], or none of them.
+struct ColumnList {
+    list: crate::ListState,
+    column: Option<ColumnState>,
+}
+
+impl Render for ColumnList {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let column = self.column.clone();
+        crate::list(self.list.clone(), move |ix, _, _| match &column {
+            Some(column) if ix == 0 => div().h(px(600.)).child(Column(column.clone())).into_any_element(),
+            _ => div().h(px(600.)).w(px(180.)).bg(PALETTE[ix % PALETTE.len()]).into_any_element(),
+        })
+        .w(px(180.))
+        .h(px(300.))
+    }
+}
+
+/// Only a list with recorded items in its rows scrolls by whole device
+/// pixels for them; any other list keeps the scroll it is given.
+#[test]
+fn only_a_list_holding_items_scrolls_by_device_pixels() {
+    let mut cx = context(0);
+    let (_, [state, _]) = column_windows(&mut cx);
+    for (column, scrolled) in [(Some(state), px(-7.5)), (None, px(-7.3))] {
+        let list = crate::ListState::new(4, crate::ListAlignment::Top, px(100.));
+        let window = cx.add_window({
+            let list = list.clone();
+            move |_, _| ColumnList { list, column }
+        });
+        for frame in 0..3 {
+            cx.update_window(window.into(), |_, window, cx| {
+                window.refresh();
+                window.draw(cx).clear(cx);
+                if frame == 1 {
+                    window.dispatch_event(
+                        crate::PlatformInput::Scroll(crate::ScrollEvent {
+                            position: point(px(60.), px(60.)),
+                            delta: crate::ScrollDelta::Pixels(point(px(0.), px(-7.3))),
+                            modifiers: Modifiers::default(),
+                            touch_phase: crate::TouchPhase::Moved,
+                            is_momentum: false,
+                            source: crate::ScrollSource::Pointer,
+                            wheel_notches: None,
+                        }),
+                        cx,
+                    );
+                }
+            })
+            .unwrap();
+        }
+        assert_eq!(list.scroll_px_offset_for_scrollbar().y, scrolled);
     }
 }

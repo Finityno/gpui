@@ -38,6 +38,7 @@ use crate::{
     Size, Window,
 };
 use std::{
+    cell::Cell,
     rc::Rc,
     sync::{
         OnceLock,
@@ -383,12 +384,14 @@ impl Window {
 ///
 /// Kept by the element's state, across frames. Items are known by their
 /// index: whatever changes which item an index stands for, or what an item is
-/// drawn by besides what drawing it reads (the width it is given), has to be
-/// told with [`Self::changed`].
+/// drawn by besides what drawing it reads, has to be told with
+/// [`Self::changed`]. The space the items are laid out in need not be: all of
+/// them are laid out in the same, and built when it is another than before.
 #[derive(Clone)]
 pub struct RecordedItems {
     serial: u64,
     version: StateVersion,
+    space: Rc<Cell<Option<Size<AvailableSpace>>>>,
 }
 
 impl Default for RecordedItems {
@@ -403,7 +406,13 @@ impl RecordedItems {
         Self {
             serial: next_list_serial(),
             version: StateVersion::default(),
+            space: Rc::default(),
         }
+    }
+
+    fn laid_out_in(&self, space: Size<AvailableSpace>) {
+        let last = self.space.replace(Some(space));
+        self.version.bump_if(last.is_some_and(|last| last != space));
     }
 
     /// Has every item built the next time it is drawn.
@@ -428,8 +437,9 @@ enum ItemDrawing {
         only_moved: bool,
         record: Option<usize>,
     },
-    /// To be drawn again from last frame's record `previous`, into `record`.
-    Replayed { previous: usize, record: Option<usize> },
+    /// To be drawn again from last frame's record `previous`, into `record`;
+    /// built after all without one.
+    Replayed { previous: Option<usize>, record: Option<usize> },
 }
 
 impl RecordedItem {
@@ -444,11 +454,16 @@ impl RecordedItem {
     }
 
     /// Leaves no record of the item, for it to be built on the next frame: it
-    /// is not what it will be, for a reason that drawing it does not read.
+    /// is not what it will be, for a reason that drawing it does not read. An
+    /// item that was to be drawn again is built on this frame already:
+    /// [`Window::prepaint_item`] refuses it.
     pub fn forget(&mut self) {
-        if let ItemDrawing::Built { id, layout, .. } = &mut self.drawing {
-            *id = None;
-            *layout = None;
+        match &mut self.drawing {
+            ItemDrawing::Built { id, layout, .. } => {
+                *id = None;
+                *layout = None;
+            }
+            ItemDrawing::Replayed { previous, .. } => *previous = None,
         }
     }
 }
@@ -522,6 +537,8 @@ impl Window {
                 drawing: ItemDrawing::Built { element, id: None, layout: None, only_moved: false, record: None },
             };
         }
+        self.view_retention.items_laid_out += 1;
+        items.laid_out_in(available_space);
         let id = self.item_id(items.serial, index);
         let only_moved = self.view_retention.build_scopes.last() == Some(&true);
         let previous = only_moved
@@ -529,10 +546,14 @@ impl Window {
             .flatten();
         if let Some(previous) = previous.filter(|_| replay) {
             let size = self.rendered_frame.retained_views.records[previous].context.bounds.size;
-            if let Some(previous) = self.replayable_list_row(&id, size, cx) {
+            // What the item inherits decides its size, and the items below it
+            // are placed by that before it is prepainted.
+            if self.inherits_as_recorded(previous)
+                && let Some(previous) = self.replayable_list_row(&id, size, cx)
+            {
                 return RecordedItem {
                     size,
-                    drawing: ItemDrawing::Replayed { previous, record: None },
+                    drawing: ItemDrawing::Replayed { previous: Some(previous), record: None },
                 };
             }
         }
@@ -591,7 +612,9 @@ impl Window {
                 true
             }
             ItemDrawing::Replayed { previous, record } => {
-                *record = self.prepaint_replayed_record(*previous, Bounds { origin, size }, cx);
+                *record = previous.and_then(|previous| {
+                    self.prepaint_replayed_record(previous, Bounds { origin, size }, cx)
+                });
                 self.frame_work.stats.items_replayed += u64::from(record.is_some());
                 record.is_some()
             }
