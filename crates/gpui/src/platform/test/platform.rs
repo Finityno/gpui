@@ -57,6 +57,16 @@ pub(crate) struct TestPlatform {
     weak: Weak<Self>,
     pub(crate) app_lifecycle_callback: RefCell<Option<Box<dyn FnMut(AppLifecyclePhase)>>>,
     pub(crate) memory_warning_callback: RefCell<Option<Box<dyn FnMut()>>>,
+    #[cfg(test)]
+    draw_resources: RefCell<ScriptedDrawResources>,
+}
+
+/// Draw resource samples a test scripted, and the requests made for them.
+#[cfg(test)]
+#[derive(Default)]
+struct ScriptedDrawResources {
+    samples: VecDeque<crate::ResourceSample>,
+    requests: Vec<bool>,
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -88,6 +98,34 @@ pub(crate) struct TestPrompts {
 }
 
 impl TestPlatform {
+    /// Sets the samples [`Platform::sample_draw_resources`] returns, one per
+    /// call; once they run out it returns `None`. Replaces any samples an
+    /// earlier script left unread, so a draw that took fewer samples than
+    /// scripted cannot shift the next script's readings.
+    #[cfg(test)]
+    pub(crate) fn script_draw_resource_samples(
+        &self,
+        samples: impl IntoIterator<Item = crate::ResourceSample>,
+    ) {
+        let mut draw_resources = self.draw_resources.borrow_mut();
+        draw_resources.samples.clear();
+        draw_resources.samples.extend(samples);
+    }
+
+    /// Takes the scripted samples no call has read yet.
+    #[cfg(test)]
+    pub(crate) fn take_unread_draw_resource_samples(&self) -> Vec<crate::ResourceSample> {
+        self.draw_resources.borrow_mut().samples.drain(..).collect()
+    }
+
+    /// Takes the `process_counters` argument of every
+    /// [`Platform::sample_draw_resources`] call made since the last time
+    /// this was called.
+    #[cfg(test)]
+    pub(crate) fn take_draw_resource_requests(&self) -> Vec<bool> {
+        std::mem::take(&mut self.draw_resources.borrow_mut().requests)
+    }
+
     pub(super) fn restore_cursor_visibility(&self) {
         self.cursor_visible.set(true);
     }
@@ -227,6 +265,8 @@ impl TestPlatform {
             headless_renderer_factory,
             app_lifecycle_callback: Default::default(),
             memory_warning_callback: Default::default(),
+            #[cfg(test)]
+            draw_resources: Default::default(),
         })
     }
 
@@ -448,6 +488,17 @@ impl Platform for TestPlatform {
     }
 
     fn on_keyboard_layout_change(&self, _: Box<dyn FnMut()>) {}
+
+    fn prevent_app_nap(&self, _reason: &str) -> ActivityGuard {
+        ActivityGuard::noop()
+    }
+
+    #[cfg(test)]
+    fn sample_draw_resources(&self, process_counters: bool) -> Option<crate::ResourceSample> {
+        let mut draw_resources = self.draw_resources.borrow_mut();
+        draw_resources.requests.push(process_counters);
+        draw_resources.samples.pop_front()
+    }
 
     fn prevent_idle_sleep(&self, reason: &str) -> Task<Result<ActivityGuard>> {
         let count = self.idle_sleep_prevention_count.clone();

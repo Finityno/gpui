@@ -22,7 +22,7 @@ use gpui::{
     PlatformWindow, PowerMode, Result, Task, ThermalState, WindowAppearance, WindowParams,
 };
 use gpui_platform_apple::{
-    AppleDispatcher, keychain, main_thread_marker,
+    AppleActivity, AppleDispatcher, keychain, main_thread_marker,
     process_info::{self, ProcessInfoObserver},
 };
 use objc2::{MainThreadOnly, rc::Retained, runtime::ProtocolObject};
@@ -340,6 +340,14 @@ impl Platform for IosPlatform {
 
     fn on_reopen(&self, _callback: Box<dyn FnMut()>) {
         // iOS handles app reopening through scene lifecycle
+    }
+
+    fn prevent_app_nap(&self, reason: &str) -> gpui::ActivityGuard {
+        AppleActivity::prevent_app_nap(reason)
+    }
+
+    fn sample_draw_resources(&self, process_counters: bool) -> Option<gpui::ResourceSample> {
+        gpui_platform_apple::sample_resources(process_counters)
     }
 
     fn prevent_idle_sleep(&self, _reason: &str) -> Task<Result<gpui::ActivityGuard>> {

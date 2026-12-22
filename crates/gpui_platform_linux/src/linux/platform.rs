@@ -613,6 +613,14 @@ impl Platform for LinuxPlatform {
         });
     }
 
+    fn prevent_app_nap(&self, _reason: &str) -> ActivityGuard {
+        ActivityGuard::noop()
+    }
+
+    fn sample_draw_resources(&self, _process_counters: bool) -> Option<gpui::ResourceSample> {
+        crate::linux::dispatcher::sample_thread_resources()
+    }
+
     #[cfg(not(any(feature = "wayland", feature = "x11")))]
     fn prevent_idle_sleep(&self, reason: &str) -> Task<Result<ActivityGuard>> {
         Task::ready(Err(anyhow!(

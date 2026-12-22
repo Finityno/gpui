@@ -89,17 +89,6 @@ impl PlatformDispatcher for AppleDispatcher {
         })?;
         Ok(())
     }
-
-    fn prevent_app_nap(&self, reason: &str) -> ActivityGuard {
-        AppleActivity::begin(
-            reason,
-            NSActivityOptions::UserInitiatedAllowingIdleSystemSleep,
-        )
-    }
-
-    fn sample_draw_resources(&self, process_counters: bool) -> Option<ResourceSample> {
-        sample_resources(process_counters)
-    }
 }
 
 thread_local! {
@@ -122,7 +111,7 @@ thread_local! {
 /// The fault counters are the whole task's: macOS has no per-thread fault
 /// count. Decompressing a compressed page runs in the faulting thread, so
 /// it shows up in that thread's system time.
-fn sample_resources(process_counters: bool) -> Option<ResourceSample> {
+pub fn sample_resources(process_counters: bool) -> Option<ResourceSample> {
     let (user, system) = thread_cpu_times()?;
     let mut sample = ResourceSample {
         user,
@@ -220,6 +209,14 @@ pub struct AppleActivity {
 unsafe impl Send for AppleActivity {}
 
 impl AppleActivity {
+    /// Begin user-initiated work while allowing the system to sleep when idle.
+    pub fn prevent_app_nap(reason: &str) -> ActivityGuard {
+        Self::begin(
+            reason,
+            NSActivityOptions::UserInitiatedAllowingIdleSystemSleep,
+        )
+    }
+
     pub fn begin(reason: &str, options: NSActivityOptions) -> ActivityGuard {
         let activity = Self {
             activity: NSProcessInfo::processInfo()

@@ -39,7 +39,7 @@ pub struct TestAppContext {
     pub foreground_executor: ForegroundExecutor,
     #[doc(hidden)]
     pub dispatcher: TestDispatcher,
-    test_platform: Rc<TestPlatform>,
+    pub(crate) test_platform: Rc<TestPlatform>,
     text_system: Arc<TextSystem>,
     fn_name: Option<&'static str>,
     on_quit: Rc<RefCell<Vec<Box<dyn FnOnce() + 'static>>>>,
@@ -185,8 +185,7 @@ impl TestAppContext {
             Box<dyn Fn() -> anyhow::Result<Option<Box<dyn crate::PlatformHeadlessRenderer>>>>,
         >,
     ) -> Self {
-        let arc_dispatcher = Arc::new(dispatcher.clone());
-        let foreground_executor = ForegroundExecutor::new(arc_dispatcher);
+        let foreground_executor = dispatcher.new_session_executor();
         let background_executor = foreground_executor.background_executor();
         let platform = TestPlatform::with_platform(
             foreground_executor.clone(),

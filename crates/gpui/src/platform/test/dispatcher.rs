@@ -1,15 +1,6 @@
-use crate::{PlatformDispatcher, Priority, ResourceSample, RunnableVariant, ThreadPriority};
-use parking_lot::Mutex;
-use gpui_scheduler::Instant;
-use gpui_scheduler::{Clock, Scheduler, SessionId, TestScheduler, TestSchedulerConfig, Yield};
-use std::{
-    collections::VecDeque,
-    sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    },
-    time::Duration,
-};
+use crate::ForegroundExecutor;
+use gpui_scheduler::{SessionId, TestScheduler, TestSchedulerConfig, Yield};
+use std::{sync::Arc, time::Duration};
 
 /// TestDispatcher provides deterministic async execution for tests.
 ///
@@ -19,15 +10,6 @@ use std::{
 pub struct TestDispatcher {
     session_id: SessionId,
     scheduler: Arc<TestScheduler>,
-    num_cpus_override: Arc<AtomicUsize>,
-    draw_resources: Arc<Mutex<ScriptedDrawResources>>,
-}
-
-/// Draw resource samples a test scripted, and the requests made for them.
-#[derive(Default)]
-struct ScriptedDrawResources {
-    samples: VecDeque<ResourceSample>,
-    requests: Vec<bool>,
 }
 
 impl TestDispatcher {
@@ -47,8 +29,6 @@ impl TestDispatcher {
         TestDispatcher {
             session_id: scheduler.allocate_session_id(),
             scheduler,
-            num_cpus_override: Arc::new(AtomicUsize::new(0)),
-            draw_resources: Arc::default(),
         }
     }
 
@@ -58,6 +38,19 @@ impl TestDispatcher {
 
     pub fn session_id(&self) -> SessionId {
         self.session_id
+    }
+
+    /// Bind an executor to this session.
+    pub fn foreground_executor(&self) -> ForegroundExecutor {
+        ForegroundExecutor::for_session(self.scheduler.clone(), self.session_id)
+    }
+
+    /// Create an independent foreground session on the same scheduler.
+    pub fn new_session_executor(&self) -> ForegroundExecutor {
+        ForegroundExecutor::for_session(
+            self.scheduler.clone(),
+            self.scheduler.allocate_session_id(),
+        )
     }
 
     pub fn drain_tasks(&self) {
@@ -99,98 +92,17 @@ impl TestDispatcher {
     /// Override the value returned by `BackgroundExecutor::num_cpus()` in tests.
     /// A value of 0 means no override (the default of 4 is used).
     pub fn set_num_cpus(&self, count: usize) {
-        self.num_cpus_override.store(count, Ordering::SeqCst);
-    }
-
-    /// Sets the samples [`PlatformDispatcher::sample_draw_resources`]
-    /// returns, one per call; once they run out it returns `None`. Replaces
-    /// any samples an earlier script left unread, so a draw that took fewer
-    /// samples than scripted cannot shift the next script's readings.
-    pub fn script_draw_resource_samples(&self, samples: impl IntoIterator<Item = ResourceSample>) {
-        let mut draw_resources = self.draw_resources.lock();
-        draw_resources.samples.clear();
-        draw_resources.samples.extend(samples);
-    }
-
-    /// Takes the scripted samples no call has read yet.
-    pub fn take_unread_draw_resource_samples(&self) -> Vec<ResourceSample> {
-        self.draw_resources.lock().samples.drain(..).collect()
-    }
-
-    /// Takes the `process_counters` argument of every
-    /// [`PlatformDispatcher::sample_draw_resources`] call made since the
-    /// last time this was called.
-    pub fn take_draw_resource_requests(&self) -> Vec<bool> {
-        std::mem::take(&mut self.draw_resources.lock().requests)
+        self.scheduler.set_num_cpus(count);
     }
 
     /// Returns the overridden CPU count, or `None` if no override is set.
     pub fn num_cpus_override(&self) -> Option<usize> {
-        match self.num_cpus_override.load(Ordering::SeqCst) {
-            0 => None,
-            n => Some(n),
-        }
+        self.scheduler.num_cpus_override()
     }
 }
 
 impl Clone for TestDispatcher {
     fn clone(&self) -> Self {
-        let session_id = self.scheduler.allocate_session_id();
-        Self {
-            session_id,
-            scheduler: self.scheduler.clone(),
-            num_cpus_override: self.num_cpus_override.clone(),
-            draw_resources: self.draw_resources.clone(),
-        }
+        Self::from_scheduler(self.scheduler.clone())
     }
-}
-
-impl PlatformDispatcher for TestDispatcher {
-    fn is_main_thread(&self) -> bool {
-        self.scheduler.is_main_thread()
-    }
-
-    fn now(&self) -> Instant {
-        self.scheduler.clock().now()
-    }
-
-    fn dispatch(&self, runnable: RunnableVariant, priority: Priority) {
-        self.scheduler
-            .schedule_background_with_priority(runnable, priority);
-    }
-
-    fn dispatch_blocking(&self, runnable: RunnableVariant) {
-        self.scheduler.schedule_blocking(runnable);
-    }
-
-    fn dispatch_on_main_thread(&self, runnable: RunnableVariant, _priority: Priority) {
-        self.scheduler.schedule_local(self.session_id, runnable);
-    }
-
-    fn dispatch_after(&self, _duration: Duration, _runnable: RunnableVariant) {
-        panic!(
-            "dispatch_after should not be called in tests. \
-            Use BackgroundExecutor::timer() which uses the scheduler's native timer."
-        );
-    }
-
-    fn spawn_dedicated_thread(
-        &self,
-        _name: String,
-        _priority: ThreadPriority,
-        _body: Box<dyn FnOnce() + Send>,
-    ) -> anyhow::Result<()> {
-        anyhow::bail!("dedicated work in tests must run through TestScheduler")
-    }
-
-    fn as_test(&self) -> Option<&TestDispatcher> {
-        Some(self)
-    }
-
-    fn sample_draw_resources(&self, process_counters: bool) -> Option<ResourceSample> {
-        let mut draw_resources = self.draw_resources.lock();
-        draw_resources.requests.push(process_counters);
-        draw_resources.samples.pop_front()
-    }
-
 }

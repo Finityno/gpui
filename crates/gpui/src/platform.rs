@@ -569,6 +569,21 @@ pub trait Platform: 'static {
     }
     /// Registers the callback invoked when the system's thermal state changes.
     fn on_thermal_state_change(&self, _callback: Box<dyn FnMut()>) {}
+    /// Prevents App Nap-style throttling without inhibiting idle sleep.
+    fn prevent_app_nap(&self, reason: &str) -> ActivityGuard;
+    /// Reads the calling thread's CPU time and, when `process_counters` is
+    /// set, the fault counters that cost more to read, for a window draw's
+    /// resource accounting. Platforms that read thread-scoped fault counters
+    /// as cheaply as the CPU time may return them regardless.
+    ///
+    /// Called on the main thread at the start of every draw and at the end
+    /// of a slow one, so it must cost at most a few microseconds. `None`
+    /// means the platform does not measure this; a platform whose thread
+    /// times are too coarse to split one draw (Windows' are 15.6 ms ticks)
+    /// should report `None` rather than mislead.
+    fn sample_draw_resources(&self, _process_counters: bool) -> Option<ResourceSample> {
+        None
+    }
     fn prevent_idle_sleep(&self, reason: &str) -> Task<Result<ActivityGuard>>;
 
     /// Returns the operating system's power mode, or [`PowerMode::Unknown`]
@@ -1352,7 +1367,7 @@ pub enum FaultScope {
 
 /// A reading of the calling thread's CPU time and, where the platform can
 /// read them cheaply, memory-fault counters (see
-/// [`PlatformDispatcher::sample_draw_resources`]). Counters are cumulative;
+/// [`Platform::sample_draw_resources`]). Counters are cumulative;
 /// the difference between two samples is what happened in between.
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Default)]
 pub struct ResourceSample {
@@ -1984,8 +1999,7 @@ pub enum TasksIncluded {
     CompletedAndRunning,
 }
 
-/// This type is public so that our test macro can generate and use it, but it should not
-/// be considered part of our public API.
+/// Native dispatch primitives used by GPUI's platform scheduler.
 #[doc(hidden)]
 pub trait PlatformDispatcher: Send + Sync {
     fn is_main_thread(&self) -> bool;
@@ -2030,36 +2044,6 @@ pub trait PlatformDispatcher: Send + Sync {
 
     fn increase_timer_resolution(&self) -> TimerResolutionGuard {
         gpui_util::defer(Box::new(|| {}))
-    }
-
-    fn prevent_app_nap(&self, _reason: &str) -> ActivityGuard {
-        ActivityGuard::noop()
-    }
-
-    /// Reads the calling thread's CPU time and, when `process_counters` is
-    /// set, the fault counters that cost more to read, for a window draw's
-    /// resource accounting. Platforms that read thread-scoped fault counters
-    /// as cheaply as the CPU time may return them regardless.
-    ///
-    /// Called on the main thread at the start of every draw and at the end
-    /// of a slow one, so it must cost at most a few microseconds. `None`
-    /// means the platform does not measure this; a platform whose thread
-    /// times are too coarse to split one draw (Windows' are 15.6 ms ticks)
-    /// should report `None` rather than mislead.
-    fn sample_draw_resources(&self, _process_counters: bool) -> Option<ResourceSample> {
-        None
-    }
-
-    #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
-    fn as_test(&self) -> Option<&TestDispatcher> {
-        None
-    }
-
-    // This cfg must match the `threaded_dispatcher` module's, which implements
-    // this method whenever it compiles.
-    #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
-    fn as_threaded(&self) -> Option<&ThreadedDispatcher> {
-        None
     }
 }
 

@@ -1,3 +1,4 @@
+#[cfg(any(test, feature = "test-support"))]
 mod dispatcher;
 mod display;
 mod platform;

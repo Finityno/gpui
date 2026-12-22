@@ -14,7 +14,7 @@ use gpui_util::collections::FxHashMap;
 
 use crate::{
     App, DRAW_QUIET_GAP, DrawBreakdown, DrawResourceSampling, DrawResources, EntityId,
-    PlatformDispatcher, ResourceSample, SLOW_DRAW_VIEW_COUNT, SLOW_DRAW_VIEW_MIN, SlowDrawDetail,
+    Platform, ResourceSample, SLOW_DRAW_VIEW_COUNT, SLOW_DRAW_VIEW_MIN, SlowDrawDetail,
     ViewRenderTime, ViewTimingMode, ViewTimingStart, Window, profiler, view::ViewName,
 };
 
@@ -34,7 +34,7 @@ impl Window {
         };
         self.draw_clock.begin(draw_start);
         self.draw_resources
-            .begin(after_quiet_or_slow, cx.background_executor().dispatcher().as_ref());
+            .begin(after_quiet_or_slow, cx.platform.as_ref());
         // Also disarms a timer a draw that unwound part way left armed.
         self.view_timer
             .reset(time_views.then_some(ViewTimingStart::Start));
@@ -109,7 +109,7 @@ impl Window {
         let slow = duration >= profiler::draw_detail_threshold();
         let resources = self
             .draw_resources
-            .finish(slow, cx.background_executor().dispatcher().as_ref());
+            .finish(slow, cx.platform.as_ref());
         let draw_start = self.draw_clock.draw_start;
         let mut breakdown = self.draw_clock.finish(now, slow);
         let views_timed_from = self.view_timer.finish();
@@ -479,7 +479,7 @@ impl DrawResourceSampler {
     /// Takes the start sample under the sampling policy. `after_quiet_or_slow`
     /// says whether the window's last draw ended at least
     /// [`DRAW_QUIET_GAP`] ago or was slow.
-    fn begin(&mut self, after_quiet_or_slow: bool, dispatcher: &dyn PlatformDispatcher) {
+    fn begin(&mut self, after_quiet_or_slow: bool, platform: &dyn Platform) {
         self.process_counters = match profiler::draw_resource_sampling() {
             DrawResourceSampling::Off => {
                 self.start = None;
@@ -489,7 +489,7 @@ impl DrawResourceSampler {
             DrawResourceSampling::AfterQuiet => after_quiet_or_slow,
             DrawResourceSampling::Always => true,
         };
-        self.start = dispatcher.sample_draw_resources(self.process_counters);
+        self.start = platform.sample_draw_resources(self.process_counters);
     }
 
     /// For a slow draw with a start sample, takes the end sample and returns
@@ -497,13 +497,13 @@ impl DrawResourceSampler {
     fn finish(
         &mut self,
         slow: bool,
-        dispatcher: &dyn PlatformDispatcher,
+        platform: &dyn Platform,
     ) -> Option<DrawResources> {
         let start = self.start.take()?;
         if !slow {
             return None;
         }
-        let end = dispatcher.sample_draw_resources(self.process_counters)?;
+        let end = platform.sample_draw_resources(self.process_counters)?;
         Some(DrawResources::between(&start, &end))
     }
 }
@@ -920,13 +920,13 @@ mod tests {
     fn a_slow_draw_records_what_it_cost_the_thread(cx: &mut TestAppContext) {
         let _knobs = Knobs::set(EVERY_DRAW_IS_SLOW, DrawResourceSampling::Always);
         let fixture = open_window(cx);
-        cx.dispatcher.take_draw_resource_requests();
+        cx.test_platform.take_draw_resource_requests();
 
-        cx.dispatcher
+        cx.test_platform
             .script_draw_resource_samples([sample(1, 2, 1000), sample(4, 7, 5100)]);
         let measured = fixture.redraw(&fixture.worker, cx);
         let resources = fixture.resources(&measured);
-        assert_eq!(cx.dispatcher.take_draw_resource_requests(), [true, true]);
+        assert_eq!(cx.test_platform.take_draw_resource_requests(), [true, true]);
         assert_eq!(resources.user_cpu(), Some(Duration::from_millis(3)));
         assert_eq!(resources.system_cpu(), Some(Duration::from_millis(5)));
         assert_eq!(resources.faults(), Some(4100));
@@ -949,18 +949,18 @@ mod tests {
     fn a_fast_draw_takes_no_end_sample(cx: &mut TestAppContext) {
         let _knobs = Knobs::set(NO_DRAW_IS_SLOW, DrawResourceSampling::ThreadCpu);
         let fixture = open_window(cx);
-        cx.dispatcher.take_draw_resource_requests();
+        cx.test_platform.take_draw_resource_requests();
 
-        cx.dispatcher
+        cx.test_platform
             .script_draw_resource_samples([sample(1, 2, 1000), sample(4, 7, 5100)]);
         let fast = fixture.redraw(&fixture.worker, cx);
         assert_eq!(
-            cx.dispatcher.take_draw_resource_requests(),
+            cx.test_platform.take_draw_resource_requests(),
             [false],
             "only the thread-CPU start sample is read"
         );
         assert_eq!(
-            cx.dispatcher.take_unread_draw_resource_samples(),
+            cx.test_platform.take_unread_draw_resource_samples(),
             [sample(4, 7, 5100)],
             "the end sample is left unread"
         );
@@ -971,13 +971,13 @@ mod tests {
     fn after_quiet_reads_process_counters_after_a_gap_or_a_slow_draw(cx: &mut TestAppContext) {
         let knobs = Knobs::set(NO_DRAW_IS_SLOW, DrawResourceSampling::AfterQuiet);
         let fixture = open_window(cx);
-        cx.dispatcher.take_draw_resource_requests();
-        cx.dispatcher
+        cx.test_platform.take_draw_resource_requests();
+        cx.test_platform
             .script_draw_resource_samples(std::iter::repeat_n(sample(1, 1, 1), 16));
 
         fixture.redraw(&fixture.worker, cx);
         assert_eq!(
-            cx.dispatcher.take_draw_resource_requests(),
+            cx.test_platform.take_draw_resource_requests(),
             [false],
             "a draw right after another reads the thread's CPU time only"
         );
@@ -985,7 +985,7 @@ mod tests {
         std::thread::sleep(DRAW_QUIET_GAP + Duration::from_millis(10));
         fixture.redraw(&fixture.worker, cx);
         assert_eq!(
-            cx.dispatcher.take_draw_resource_requests(),
+            cx.test_platform.take_draw_resource_requests(),
             [true],
             "the first draw after a quiet gap reads the process counters"
         );
@@ -993,21 +993,21 @@ mod tests {
         profiler::set_draw_detail_threshold(EVERY_DRAW_IS_SLOW);
         fixture.redraw(&fixture.worker, cx);
         assert_eq!(
-            cx.dispatcher.take_draw_resource_requests(),
+            cx.test_platform.take_draw_resource_requests(),
             [false, false],
             "a slow draw right after another reads its end sample like its start"
         );
         profiler::set_draw_detail_threshold(NO_DRAW_IS_SLOW);
         fixture.redraw(&fixture.worker, cx);
         assert_eq!(
-            cx.dispatcher.take_draw_resource_requests(),
+            cx.test_platform.take_draw_resource_requests(),
             [true],
             "the draw after a slow one reads the process counters"
         );
 
         profiler::set_draw_resource_sampling(DrawResourceSampling::Off);
         fixture.redraw(&fixture.worker, cx);
-        assert_eq!(cx.dispatcher.take_draw_resource_requests(), [false; 0]);
+        assert_eq!(cx.test_platform.take_draw_resource_requests(), [false; 0]);
         drop(knobs);
     }
 

@@ -1032,7 +1032,7 @@ impl DrawBreakdown {
 }
 
 /// What a draw cost the drawing thread, as the difference between two
-/// platform samples (see [`crate::PlatformDispatcher::sample_draw_resources`]).
+/// platform samples (see [`crate::Platform::sample_draw_resources`]).
 ///
 /// Every counter is optional: a platform, or a sampling policy, that did not
 /// measure it reports `None`, never zero.
@@ -2382,6 +2382,9 @@ impl FrameTimingCollector {
     }
 }
 
+#[cfg(all(test, feature = "bench-support"))]
+pub(crate) use tests::TraceTestGuard;
+
 #[cfg(all(test, feature = "profiler"))]
 mod tests {
     use super::*;
@@ -2906,6 +2909,7 @@ mod tests {
     #[cfg(feature = "bench-support")]
     #[test]
     fn benchmark_collector_ignores_draws_from_other_threads() {
+        let _trace_test_guard = TraceTestGuard::new();
         let _scope = trace_scope();
         let window_id = WindowId::from(0xB3AC);
         let mut local = FrameTimingCollector::for_current_thread();
@@ -3169,13 +3173,13 @@ mod tests {
     const FRAME: Duration = Duration::from_millis(16);
     static TRACE_TEST_LOCK: Mutex<()> = Mutex::new(());
 
-    struct TraceTestGuard {
+    pub(crate) struct TraceTestGuard {
         was_enabled: bool,
         _lock: MutexGuard<'static, ()>,
     }
 
     impl TraceTestGuard {
-        fn new() -> Self {
+        pub(crate) fn new() -> Self {
             let lock = TRACE_TEST_LOCK
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());

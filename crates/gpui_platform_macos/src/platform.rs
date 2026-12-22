@@ -1190,6 +1190,14 @@ impl Platform for MacPlatform {
         process_info::thermal_state()
     }
 
+    fn prevent_app_nap(&self, reason: &str) -> ActivityGuard {
+        AppleActivity::prevent_app_nap(reason)
+    }
+
+    fn sample_draw_resources(&self, process_counters: bool) -> Option<gpui::ResourceSample> {
+        gpui_platform_apple::sample_resources(process_counters)
+    }
+
     fn prevent_idle_sleep(&self, reason: &str) -> Task<Result<ActivityGuard>> {
         Task::ready(Ok(AppleActivity::begin(
             reason,

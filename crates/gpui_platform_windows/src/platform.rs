@@ -1128,6 +1128,10 @@ impl Platform for WindowsPlatform {
             .set(Some(callback));
     }
 
+    fn prevent_app_nap(&self, _reason: &str) -> ActivityGuard {
+        ActivityGuard::noop()
+    }
+
     fn prevent_idle_sleep(&self, reason: &str) -> Task<Result<ActivityGuard>> {
         Task::ready(
             PowerRequest::prevent_idle_sleep(reason)

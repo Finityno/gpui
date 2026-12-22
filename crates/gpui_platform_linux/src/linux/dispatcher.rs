@@ -105,6 +105,34 @@ impl LinuxDispatcher {
     }
 }
 
+/// `getrusage(RUSAGE_THREAD)` reads the calling thread's own CPU time
+/// and faults in one call, so the fault counters come with every
+/// sample. Their sum, the thread's total CPU time, is precise; only its
+/// split into user and system time is scaled from tick samples, unless
+/// the kernel does precise (`VIRT_CPU_ACCOUNTING`) accounting.
+pub(crate) fn sample_thread_resources() -> Option<ResourceSample> {
+    let mut usage = MaybeUninit::<libc::rusage>::zeroed();
+    // SAFETY: `usage` is a valid, writable rusage.
+    if unsafe { libc::getrusage(libc::RUSAGE_THREAD, usage.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    // SAFETY: getrusage succeeded, so it filled `usage`.
+    let usage = unsafe { usage.assume_init() };
+    let duration = |time: libc::timeval| {
+        Duration::from_secs(time.tv_sec.max(0) as u64)
+            + Duration::from_micros(time.tv_usec.max(0) as u64)
+    };
+    let major_faults = usage.ru_majflt.max(0) as u64;
+    Some(ResourceSample {
+        user: duration(usage.ru_utime),
+        system: duration(usage.ru_stime),
+        faults: Some(usage.ru_minflt.max(0) as u64 + major_faults),
+        major_faults: Some(major_faults),
+        decompressions: None,
+        fault_scope: FaultScope::Thread,
+    })
+}
+
 impl PlatformDispatcher for LinuxDispatcher {
     fn is_main_thread(&self) -> bool {
         thread::current().id() == self.main_thread_id
@@ -139,34 +167,6 @@ impl PlatformDispatcher for LinuxDispatcher {
             // which is acceptable during shutdown.
             std::mem::forget(err);
         }
-    }
-
-    /// `getrusage(RUSAGE_THREAD)` reads the calling thread's own CPU time
-    /// and faults in one call, so the fault counters come with every
-    /// sample. Their sum, the thread's total CPU time, is precise; only its
-    /// split into user and system time is scaled from tick samples, unless
-    /// the kernel does precise (`VIRT_CPU_ACCOUNTING`) accounting.
-    fn sample_draw_resources(&self, _process_counters: bool) -> Option<ResourceSample> {
-        let mut usage = MaybeUninit::<libc::rusage>::zeroed();
-        // SAFETY: `usage` is a valid, writable rusage.
-        if unsafe { libc::getrusage(libc::RUSAGE_THREAD, usage.as_mut_ptr()) } != 0 {
-            return None;
-        }
-        // SAFETY: getrusage succeeded, so it filled `usage`.
-        let usage = unsafe { usage.assume_init() };
-        let duration = |time: libc::timeval| {
-            Duration::from_secs(time.tv_sec.max(0) as u64)
-                + Duration::from_micros(time.tv_usec.max(0) as u64)
-        };
-        let major_faults = usage.ru_majflt.max(0) as u64;
-        Some(ResourceSample {
-            user: duration(usage.ru_utime),
-            system: duration(usage.ru_stime),
-            faults: Some(usage.ru_minflt.max(0) as u64 + major_faults),
-            major_faults: Some(major_faults),
-            decompressions: None,
-            fault_scope: FaultScope::Thread,
-        })
     }
 
     fn spawn_dedicated_thread(
