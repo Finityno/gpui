@@ -1822,12 +1822,19 @@ impl MetalRenderer {
                 content_id: scene.content_id(),
                 advanced_at: scene.last_advanced_at(),
             };
-            swapchain.present(surface, held, Instant::now());
+            swapchain.present(surface, held, scene.lifted_quads(), Instant::now());
         }
         breakdown.commit = commit_start.elapsed();
         self.maybe_log_gpu_stats();
         self.maybe_attribute_gpu_time(scene, viewport_size);
         report(PresentOutcome::Presented, breakdown)
+    }
+
+    /// Whether presents show [`Scene::lifted_quads`]. A layer whose drawables
+    /// this renderer does not own cannot show them with the frame they belong to.
+    #[cfg(target_os = "macos")]
+    pub fn shows_lifted_quads(&self) -> bool {
+        self.swapchain.as_ref().is_some_and(SurfaceSwapchain::shows_lifted_quads)
     }
 
     /// Whether what `scene` changed since `held` was drawn is known;
@@ -5412,7 +5419,7 @@ mod stripe_pattern_tests {
 /// of rendering through it.
 #[cfg(test)]
 mod stale_texture_healing_tests {
-    use objc2_metal::{MTLBlitCommandEncoder as _, MTLCommandBuffer as _, MTLCommandEncoder as _, MTLDevice as _, MTLResource as _, MTLTexture as _};
+    use objc2_metal::{MTLBlitCommandEncoder as _, MTLCommandBuffer as _, MTLCommandEncoder as _, MTLResource as _, MTLTexture as _};
     use super::{InstanceBufferPool, MetalRenderer, read_texture_to_image};
     use gpui::{
         Background, Bounds, ContentMask, Corners, DevicePixels, Edges, Hsla, Point, Quad,
@@ -5507,8 +5514,8 @@ mod stale_texture_healing_tests {
     /// An occluded window releases its drawable-sized intermediate textures,
     /// keeps them released across drawable-size updates, and rebuilds them on
     /// the next draw — without that rebuild registering as a stale-texture
-    /// heal. Also prints the device-side bytes the release gives back for a
-    /// retina full-screen drawable.
+    /// heal. Also prints the device-side bytes they hold for a retina
+    /// full-screen drawable.
     #[test]
     fn release_intermediate_textures_reclaims_device_memory_until_next_draw() {
         let mut renderer = MetalRenderer::new_headless(Arc::new(Mutex::new(
@@ -5517,27 +5524,22 @@ mod stale_texture_healing_tests {
         const MB: u64 = 1024 * 1024;
 
         let full_screen = gpui::size(DevicePixels(3456), DevicePixels(2168));
-        let baseline = renderer.device.currentAllocatedSize() as u64;
-        renderer.update_drawable_size(full_screen);
-        let with_textures = renderer.device.currentAllocatedSize() as u64;
-        let held = with_textures.saturating_sub(baseline);
-        assert!(renderer.depth_texture.is_some());
-
-        renderer.release_intermediate_textures();
-        let released = renderer.device.currentAllocatedSize() as u64;
+        // The texture's own size and lifetime: what the device has allocated
+        // in all moves with every other test that draws.
+        let (held, texture) = objc2::rc::autoreleasepool(|_| {
+            renderer.update_drawable_size(full_screen);
+            let texture = renderer.depth_texture.as_ref().expect("a depth texture for the drawable");
+            (texture.allocatedSize() as u64, objc2::rc::Weak::from_retained(texture))
+        });
+        objc2::rc::autoreleasepool(|_| renderer.release_intermediate_textures());
         assert!(renderer.depth_texture.is_none());
-        let reclaimed = with_textures.saturating_sub(released);
         println!(
-            "intermediate textures for {}x{}: held {}MB, release reclaimed {}MB",
+            "intermediate textures for {}x{}: held {}MB",
             full_screen.width.0,
             full_screen.height.0,
             held / MB,
-            reclaimed / MB,
         );
-        assert!(
-            reclaimed * 10 >= held * 9,
-            "release must give back the intermediate textures (held {held}, reclaimed {reclaimed})"
-        );
+        assert!(texture.load().is_none(), "release must give back the intermediate textures");
         if renderer.is_apple_gpu {
             assert_eq!(held, 0, "tile-memory depth holds no device memory");
         }
@@ -7926,6 +7928,38 @@ mod partial_present_tests {
                 assert_eq!(pixel, expected.get_pixel(x, y),
                     "round {round} at ({x}, {y}), damaged {changed}, {damage:?}, blurs {blurs:?}");
             }
+        }
+        Ok(())
+    }
+
+    /// A lifted caret leaves the frame as if it had not been painted, and the
+    /// color its layer gets is the one drawing it writes, byte for byte.
+    #[test]
+    fn a_lifted_caret_has_the_bytes_drawing_it_gives() -> anyhow::Result<()> {
+        let mut renderer = MetalRenderer::new_headless(Arc::new(Mutex::new(InstanceBufferPool::default())))?;
+        renderer.update_intermediate_textures(SIZE)?;
+        let texture = target(&renderer);
+        let blink = OpacityCycle::blink(std::time::Duration::from_secs(3600), std::time::Instant::now());
+        let mut random = Random(5);
+        for _ in 0..200 {
+            let [h, s, l] = [(); 3].map(|()| random.below(1001) as f32 / 1000.);
+            let color = gpui::hsla(h, s, l, 1.);
+            let behind = quad(rect(0., 0., 96., 64.), gpui::hsla(l, s, h, 1.));
+            let caret = Quad { corner_radii: Corners::default(), ..quad(rect(40., 20., 3., 18.), color) };
+            let mut scene = Scene::default();
+            scene.insert_primitive(behind);
+            scene.finish();
+            let without = draw(&mut renderer, &scene, &texture, None);
+            let mut scene = Scene::default();
+            scene.insert_primitive(behind);
+            scene.insert_opacity_cycled_quad(caret, blink);
+            scene.finish();
+            scene.advance_time_animations();
+            let drawn = draw(&mut renderer, &scene, &texture, None);
+            assert!(scene.lift_stepped_quads());
+            assert!(draw(&mut renderer, &scene, &texture, None) == without, "{color:?} is still drawn");
+            let shown = crate::blinking_layers::shown_bytes(scene.lifted_quads()[0].color);
+            assert_eq!(drawn.get_pixel(41, 25).0, shown, "{color:?}");
         }
         Ok(())
     }
