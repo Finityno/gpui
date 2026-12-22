@@ -381,7 +381,12 @@ mod tests {
             let due = *self.elapsed.lock() + duration;
             self.pending.lock().push((due, runnable));
         }
-        fn spawn_realtime(&self, _f: Box<dyn FnOnce() + Send>) {
+        fn spawn_dedicated_thread(
+            &self,
+            _name: String,
+            _priority: ThreadPriority,
+            _body: Box<dyn FnOnce() + Send>,
+        ) -> anyhow::Result<()> {
             panic!("a timer should not start a thread");
         }
         fn now(&self) -> Instant {
