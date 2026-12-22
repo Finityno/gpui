@@ -3203,8 +3203,6 @@ impl gpui::PlatformHeadlessRenderer for DirectXHeadlessRenderer {
 }
 
 
-/// The DXGI contract behind every resize: `ResizeBuffers` refuses while any
-/// reference to a back buffer is outstanding, a render target view included.
 #[cfg(test)]
 fn rgba_pixel(image: &gpui::BgraImage, x: u32, y: u32) -> [u8; 4] {
     let width = u32::from(image.size().width);
@@ -3212,6 +3210,8 @@ fn rgba_pixel(image: &gpui::BgraImage, x: u32, y: u32) -> [u8; 4] {
     [red, green, blue, alpha]
 }
 
+/// The DXGI contract behind every resize: `ResizeBuffers` refuses while any
+/// reference to a back buffer is outstanding, a render target view included.
 #[cfg(test)]
 mod swap_chain_tests {
     use super::DirectXRenderer;
