@@ -29,9 +29,7 @@
 //!   drawn again from the last frame, as a view drawn again whole draws its
 //!   own, hung off the dispatch nodes they hung off; a gap's own deferred
 //!   draws are not copied, since its prepaint range is not: a gap spliced
-//!   in turn copies its own, and a gap built would defer them afresh, but
-//!   one that deferred something is not built in a gap (see
-//!   [`Window::splice_gaps`]);
+//!   in turn copies its own, and a gap built defers them afresh;
 //! - each gap can be built on its own: it is an entity or an [`AnyView`],
 //!   was laid out with nodes it kept (or is a cached view, laid out at its
 //!   bounds), is not under an image cache, a text shimmer or a time
@@ -42,7 +40,7 @@ use super::{
     dependencies::{DependencyChange, DependencyGenerations},
 };
 use crate::{
-    App, ContentMask, ElementId, EntityId, GlobalElementId, GroupHitboxes, LayoutId, Pixels,
+    App, Bounds, ContentMask, ElementId, EntityId, GlobalElementId, GroupHitboxes, LayoutId, Pixels,
     Point, PrepaintStateIndex, TextStyle, TextStyleRefinement, Window,
     key_dispatch::DispatchNodeId, view::ViewName,
 };
@@ -221,18 +219,6 @@ impl Window {
         None
     }
 
-    /// Whether the view last frame's `record` stands for has to be built
-    /// itself, and not only drawn again around views nested in it: it was
-    /// notified, or has another reason of its own (see
-    /// [`Window::prepaint_gap`], which splices any other gap in turn).
-    fn builds_itself(&self, record: &ViewRecord, cx: &App) -> bool {
-        let Some(entity) = view_entity(&record.id) else {
-            return true;
-        };
-        self.view_retention.notified.contains(&entity)
-            || self.rebuild_reason_besides_dirty(record, entity, cx).is_some()
-    }
-
     /// Whether a deferred draw the splice of `record` around `gaps` would
     /// copy from the last frame drew a view that has to be built. Its records
     /// come after the view's, not nested in it, so no gap builds it; a
@@ -302,6 +288,15 @@ impl Window {
         entity: EntityId,
         cx: &mut App,
     ) -> Option<(LayoutId, Splice)> {
+        let previous = self.spliceable_record(id, entity, cx)?;
+        let splice = self.splice_gaps(previous, cx)?;
+        let layout_id = self.reuse_view_layout(previous)?;
+        Some((layout_id, splice))
+    }
+
+    /// The record last frame left for the view `id`, if nothing of the
+    /// view's own has it built.
+    fn spliceable_record(&self, id: &GlobalElementId, entity: EntityId, cx: &App) -> Option<usize> {
         if !self.view_retention.splices_enabled || self.view_retention.notified.contains(&entity) {
             return None;
         }
@@ -315,9 +310,31 @@ impl Window {
         {
             return None;
         }
+        Some(previous)
+    }
+
+    /// Draws a cached view that is to be built for `reason` again around the
+    /// views nested in it, as [`Self::splice_layout`] and
+    /// [`Self::splice_prepaint`] do for a view laid out by its content. A
+    /// cached view is laid out by its style, and what it holds in a tree of
+    /// its own at its bounds, so only where it is drawn has to match.
+    pub(super) fn splice_cached_view(
+        &mut self,
+        id: &GlobalElementId,
+        entity: EntityId,
+        bounds: Bounds<Pixels>,
+        reason: ViewRebuildReason,
+        cx: &mut App,
+    ) -> Option<ViewPrepaint> {
+        if !reason.may_be_nested() {
+            return None;
+        }
+        let previous = self.spliceable_record(id, entity, cx)?;
+        if !self.view_context_matches(previous, bounds) {
+            return None;
+        }
         let splice = self.splice_gaps(previous, cx)?;
-        let layout_id = self.reuse_view_layout(previous)?;
-        Some((layout_id, splice))
+        self.splice_prepaint(splice, cx)
     }
 
     /// The views nested in last frame's record `previous` that have to be
@@ -344,20 +361,6 @@ impl Window {
                 continue;
             }
             if !Self::buildable_on_its_own(nested, record) {
-                return None;
-            }
-            // A gap that has to be built itself and deferred something last
-            // frame still has the view built instead. Built in a gap, a view
-            // that then asks for another layout is built a second time, with
-            // the view the splice falls back to; refusing these up front
-            // keeps that second build off views that defer (an entry with a
-            // menu), which were built once before deferred draws could be
-            // copied. A gap spliced in turn copies what it deferred and
-            // builds only what is nested in it.
-            let deferred = &nested.prepaint_range;
-            if deferred.start.deferred_draws_index != deferred.end.deferred_draws_index
-                && self.builds_itself(nested, cx)
-            {
                 return None;
             }
             gaps.push(index);
@@ -1067,8 +1070,10 @@ impl Window {
         // text element) is what this view read too. Its dependencies were
         // put together as it prepainted, before the gaps painted, so without
         // this the next frame would draw it again whole, gaps and all, from a
-        // record that never saw those reads.
+        // record that never saw those reads. The hovers they are painted by
+        // are its own likewise.
         let painted_reads = cx.begin_recording_dependencies();
+        let painted_hovers = self.view_retention.hovers.len();
         let start = self.paint_index();
         let mut stretches: Vec<(crate::window::PaintIndex, crate::window::PaintIndex)> =
             Vec::with_capacity(gaps.len() + 1);
@@ -1165,6 +1170,10 @@ impl Window {
             record.paint_range = start..end;
             record.paint = PaintStatus::Painted { source: None };
             record.dependencies = record.dependencies.union(&painted_reads.all);
+            let painted_hovers = &self.view_retention.hovers[painted_hovers..];
+            if !painted_hovers.is_empty() {
+                record.hovers = record.hovers.iter().chain(painted_hovers).copied().collect();
+            }
             record.paint_context = current.clone();
             record.paint_mask = paint_mask;
             if !new_groups.is_empty() {
