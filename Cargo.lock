@@ -2576,10 +2576,8 @@ dependencies = [
  "blocking",
  "flume",
  "futures",
- "libc",
  "parking_lot",
  "rand 0.9.5",
- "wasm_thread",
  "web-time",
 ]
 

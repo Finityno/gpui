@@ -342,9 +342,17 @@ mod tests {
 
     impl TestPasteboard {
         fn unique() -> Self {
-            // SAFETY: This class method takes no arguments and returns an autoreleased pasteboard.
+            // `pasteboardWithUniqueName` can give two threads the same name.
+            static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let name = NSString::from_str(&format!(
+                "gpui-test-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            ));
+            // SAFETY: The name is a live NSString, and the method returns an autoreleased
+            // pasteboard.
             let board: Option<Retained<NSPasteboard>> =
-                unsafe { msg_send![class!(NSPasteboard), pasteboardWithUniqueName] };
+                unsafe { msg_send![class!(NSPasteboard), pasteboardWithName: &*name] };
             Self(Pasteboard::new(
                 board.expect("private pasteboard unavailable"),
             ))

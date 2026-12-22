@@ -2,6 +2,7 @@ use crate::events::EventListenerHandle;
 use futures::task::AtomicWaker;
 use gpui::{
     PlatformDispatcher, Priority, PriorityQueueReceiver, PriorityQueueSender, RunnableVariant,
+    ThreadPriority,
 };
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -49,8 +50,6 @@ enum MainThreadItem {
         runnable: RunnableVariant,
         timeout: Option<Duration>,
     },
-    // TODO-Wasm: Shouldn't these run on their own dedicated thread?
-    RealtimeFunction(Box<dyn FnOnce() + Send>),
 }
 
 thread_local! {
@@ -271,7 +270,7 @@ impl PlatformDispatcher for WebDispatcher {
 
     fn dispatch_on_main_thread(&self, runnable: RunnableVariant, priority: Priority) {
         if self.on_main_thread() {
-            schedule_runnable(&browser_window(), runnable, priority);
+            schedule_runnable(&browser_window(), runnable);
         } else {
             self.main_thread_mailbox
                 .post(priority, MainThreadItem::Runnable(runnable));
@@ -296,15 +295,22 @@ impl PlatformDispatcher for WebDispatcher {
         }
     }
 
-    fn spawn_realtime(&self, function: Box<dyn FnOnce() + Send>) {
-        if self.on_main_thread() {
-            let callback = Closure::once_into_js(move || {
-                function();
-            });
-            browser_window().queue_microtask(callback.unchecked_ref());
-        } else {
-            self.main_thread_mailbox
-                .post(Priority::High, MainThreadItem::RealtimeFunction(function));
+    fn spawn_dedicated_thread(
+        &self,
+        name: String,
+        _priority: ThreadPriority,
+        body: Box<dyn FnOnce() + Send>,
+    ) -> anyhow::Result<()> {
+        cfg_select! {
+            feature = "multithreaded" => {
+                anyhow::ensure!(self.supports_threads, "dedicated threads require WebAssembly threading support");
+                wasm_thread::Builder::new().name(name).spawn(body)?;
+                Ok(())
+            }
+            _ => {
+                let _ = (name, body);
+                anyhow::bail!("dedicated threads require the `multithreaded` feature")
+            }
         }
     }
 
@@ -361,9 +367,6 @@ fn execute_on_main_thread(window: &web_sys::Window, item: MainThreadItem) {
                 )
                 .ok();
         }
-        MainThreadItem::RealtimeFunction(function) => {
-            function();
-        }
     }
 }
 
@@ -391,7 +394,7 @@ fn schedule_idle_runnable(
         // Safari: run idle work as ordinary macrotasks. With no metered
         // deadline, `idle_time_remaining` stays `None` and idle tasks bound
         // their own slices.
-        schedule_runnable(window, runnable, Priority::Low);
+        schedule_runnable(window, runnable);
         return;
     }
     let callback = Closure::once_into_js(move |deadline: web_sys::IdleDeadline| {
@@ -425,21 +428,13 @@ fn idle_callback_supported(window: &web_sys::Window) -> bool {
     })
 }
 
-fn schedule_runnable(window: &web_sys::Window, runnable: RunnableVariant, priority: Priority) {
+fn schedule_runnable(window: &web_sys::Window, runnable: RunnableVariant) {
     let callback = Closure::once_into_js(move || {
         runnable.run();
     });
     let callback: &js_sys::Function = callback.unchecked_ref();
 
-    match priority {
-        Priority::RealtimeAudio => {
-            window.queue_microtask(callback);
-        }
-        _ => {
-            // TODO-Wasm: this ought to enqueue so we can dequeue with proper priority
-            window
-                .set_timeout_with_callback_and_timeout_and_arguments_0(callback, 0)
-                .ok();
-        }
-    }
+    window
+        .set_timeout_with_callback_and_timeout_and_arguments_0(callback, 0)
+        .ok();
 }

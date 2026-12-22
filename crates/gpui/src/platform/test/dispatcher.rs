@@ -1,4 +1,4 @@
-use crate::{PlatformDispatcher, Priority, ResourceSample, RunnableVariant};
+use crate::{PlatformDispatcher, Priority, ResourceSample, RunnableVariant, ThreadPriority};
 use parking_lot::Mutex;
 use gpui_scheduler::Instant;
 use gpui_scheduler::{Clock, Scheduler, SessionId, TestScheduler, TestSchedulerConfig, Yield};
@@ -174,6 +174,15 @@ impl PlatformDispatcher for TestDispatcher {
         );
     }
 
+    fn spawn_dedicated_thread(
+        &self,
+        _name: String,
+        _priority: ThreadPriority,
+        _body: Box<dyn FnOnce() + Send>,
+    ) -> anyhow::Result<()> {
+        anyhow::bail!("dedicated work in tests must run through TestScheduler")
+    }
+
     fn as_test(&self) -> Option<&TestDispatcher> {
         Some(self)
     }
@@ -184,9 +193,4 @@ impl PlatformDispatcher for TestDispatcher {
         draw_resources.samples.pop_front()
     }
 
-    fn spawn_realtime(&self, f: Box<dyn FnOnce() + Send>) {
-        std::thread::spawn(move || {
-            f();
-        });
-    }
 }

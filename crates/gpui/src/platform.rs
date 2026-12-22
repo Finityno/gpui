@@ -2009,7 +2009,14 @@ pub trait PlatformDispatcher: Send + Sync {
         None
     }
 
-    fn spawn_realtime(&self, f: Box<dyn FnOnce() + Send>);
+    /// Starts `body` on a new named thread without blocking the caller.
+    /// Apply `priority` before running the body where the platform supports it.
+    fn spawn_dedicated_thread(
+        &self,
+        name: String,
+        priority: crate::ThreadPriority,
+        body: Box<dyn FnOnce() + Send>,
+    ) -> Result<()>;
 
     fn now(&self) -> Instant {
         Instant::now()

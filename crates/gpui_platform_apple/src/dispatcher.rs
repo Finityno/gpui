@@ -1,7 +1,7 @@
 use dispatch2::{DispatchQueue, DispatchQueueGlobalPriority, DispatchTime, GlobalQueueIdentifier};
 use gpui::{
     ActivityGuard, FaultScope, PlatformDispatcher, Priority, ResourceSample, RunnableMeta,
-    RunnableVariant,
+    RunnableVariant, ThreadPriority,
 };
 use gpui_util::ResultExt;
 use mach2::{
@@ -37,9 +37,8 @@ impl PlatformDispatcher for AppleDispatcher {
         let context = runnable.into_raw().as_ptr() as *mut c_void;
 
         let queue_priority = match priority {
-            Priority::RealtimeAudio => {
-                panic!("RealtimeAudio priority should use spawn_realtime, not dispatch")
-            }
+            #[allow(deprecated)]
+            Priority::RealtimeAudio => unreachable!("realtime work uses a dedicated thread"),
             Priority::High => DispatchQueueGlobalPriority::High,
             Priority::Medium => DispatchQueueGlobalPriority::Default,
             Priority::Low => DispatchQueueGlobalPriority::Low,
@@ -69,11 +68,26 @@ impl PlatformDispatcher for AppleDispatcher {
         }
     }
 
-    fn spawn_realtime(&self, f: Box<dyn FnOnce() + Send>) {
-        std::thread::spawn(move || {
-            set_audio_thread_priority().log_err();
-            f();
-        });
+    fn spawn_dedicated_thread(
+        &self,
+        name: String,
+        priority: ThreadPriority,
+        body: Box<dyn FnOnce() + Send>,
+    ) -> anyhow::Result<()> {
+        std::thread::Builder::new().name(name).spawn(move || {
+            match priority {
+                ThreadPriority::Normal => {}
+                ThreadPriority::High => {
+                    set_audio_thread_priority().log_err();
+                }
+                ThreadPriority::UserInteractive => {
+                    set_qos(libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE)
+                }
+                ThreadPriority::Utility => set_qos(libc::qos_class_t::QOS_CLASS_UTILITY),
+            }
+            body();
+        })?;
+        Ok(())
     }
 
     fn prevent_app_nap(&self, reason: &str) -> ActivityGuard {
@@ -219,6 +233,11 @@ impl Drop for AppleActivity {
     fn drop(&mut self) {
         unsafe { NSProcessInfo::processInfo().endActivity(&self.activity) };
     }
+}
+
+fn set_qos(qos: libc::qos_class_t) {
+    // SAFETY: This changes only the calling thread's QoS with a valid relative priority.
+    unsafe { libc::pthread_set_qos_class_self_np(qos, 0) };
 }
 
 fn set_audio_thread_priority() -> anyhow::Result<()> {
@@ -398,5 +417,30 @@ mod tests {
             (sample.faults, sample.major_faults, sample.decompressions),
             (None, None, None)
         );
+    }
+}
+
+#[cfg(all(test, not(miri)))]
+mod dedicated_thread_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn dedicated_thread_sets_user_interactive_qos() {
+        let foreground = gpui::ForegroundExecutor::new(Arc::new(AppleDispatcher::new()));
+        let task = foreground
+            .background_executor()
+            .spawn_dedicated_with_priority(ThreadPriority::UserInteractive, |_| async {
+                let mut qos = libc::qos_class_t::QOS_CLASS_UNSPECIFIED;
+                let mut relative = 0;
+                // SAFETY: Queries the current thread's own QoS class into valid locals.
+                let status = unsafe {
+                    libc::pthread_get_qos_class_np(libc::pthread_self(), &mut qos, &mut relative)
+                };
+                assert_eq!(status, 0);
+                qos
+            });
+        let qos = futures::executor::block_on(task);
+        assert!(matches!(qos, libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE));
     }
 }
