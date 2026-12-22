@@ -8,6 +8,7 @@ on:
       - "Cargo.*"
       - "rust-toolchain.toml"
       - ".github/workflows/check_docs.yml"
+      - ".github/scripts/ci-changes.sh"
 
 permissions:
   contents: read
@@ -41,7 +42,17 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
-        with: { persist-credentials: false }
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Classify changed paths
+        id: classify
+        shell: bash
+        run: |
+          git diff --name-only --no-renames -z HEAD^1 HEAD |
+            .github/scripts/ci-changes.sh | grep '^testing_guide=' >> "$GITHUB_OUTPUT"
       - uses: ./.github/actions/linux-deps
+        if: steps.classify.outputs.testing_guide != 'false'
       - name: Run the testing guide example
+        if: steps.classify.outputs.testing_guide != 'false'
         run: cargo test --locked -p gpui --example testing --features test-support

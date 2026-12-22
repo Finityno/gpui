@@ -85,6 +85,7 @@ pub struct WindowsPlatform {
 
 struct WindowsPlatformInner {
     state: WindowsPlatformState,
+    clipboard_image_preferences: RefCell<Option<ClipboardImagePreferences>>,
     raw_window_handles: std::sync::Weak<RwLock<SmallVec<[TrackedWindow; 4]>>>,
     // The below members will never change throughout the entire lifecycle of the app.
     validation_number: usize,
@@ -1580,7 +1581,13 @@ impl Platform for WindowsPlatform {
     }
 
     fn read_from_clipboard(&self) -> Option<ClipboardItem> {
-        read_from_clipboard()
+        self.inner.read_from_clipboard()
+    }
+
+    fn set_clipboard_image_preferences(&self, preferences: ClipboardImagePreferences) {
+        self.inner
+            .clipboard_image_preferences
+            .replace(Some(preferences));
     }
 
     fn write_credentials(&self, url: &str, username: &str, password: &[u8]) -> Task<Result<()>> {
@@ -1702,10 +1709,16 @@ impl Platform for WindowsPlatform {
 }
 
 impl WindowsPlatformInner {
+    pub(crate) fn read_from_clipboard(&self) -> Option<ClipboardItem> {
+        let preferences = self.clipboard_image_preferences.borrow().clone();
+        read_from_clipboard(preferences.as_ref())
+    }
+
     fn new(context: &mut PlatformWindowCreateContext) -> Result<Rc<Self>> {
         let state = WindowsPlatformState::new(context.directx_devices.take());
         Ok(Rc::new(Self {
             state,
+            clipboard_image_preferences: RefCell::default(),
             raw_window_handles: context.raw_window_handles.clone(),
             dispatcher: context
                 .dispatcher
@@ -2579,7 +2592,7 @@ mod tests {
     use std::ffi::{OsStr, OsString};
 
     use crate::clipboard::read_raw_clipboard_text;
-    use crate::{read_from_clipboard, write_to_clipboard};
+    use crate::write_to_clipboard;
     use gpui::ClipboardItem;
     use windows::Win32::Security::Credentials::{
         CRED_PERSIST_SESSION, CRED_TYPE_GENERIC, CREDENTIALW, CredDeleteW, CredFree, CredReadW,
@@ -2660,6 +2673,7 @@ mod tests {
 
     #[test]
     fn test_clipboard() {
+        let read_from_clipboard = || crate::read_from_clipboard(None);
         let item = ClipboardItem::new_string("你好，我是张小白".to_string());
         write_to_clipboard(item.clone());
         assert_eq!(read_from_clipboard(), Some(item));

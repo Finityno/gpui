@@ -532,12 +532,11 @@ impl DirectXRenderer {
         }
     }
 
-    /// Copies the render target back to the CPU as RGBA.
+    /// Copies the render target back to the CPU as BGRA.
     ///
-    /// Must be called after `draw` and before any present. The render target is
-    /// `DXGI_FORMAT_B8G8R8A8_UNORM`, so the channels are swapped on the way out.
+    /// Must be called after `draw` and before any present.
     #[cfg(any(test, feature = "headless-renderer"))]
-    pub fn read_back_render_target(&self) -> Result<image::RgbaImage> {
+    pub fn read_back_render_target(&self) -> Result<gpui::BgraImage> {
         use windows::Win32::Graphics::Direct3D11::{
             D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_USAGE_STAGING,
         };
@@ -578,21 +577,17 @@ impl DirectXRenderer {
                 .context("Mapping staging texture")?;
             for row in 0..desc.Height as usize {
                 let source = (mapped.pData as *const u8).add(row * mapped.RowPitch as usize);
-                let destination = row * desc.Width as usize * 4;
-                for column in 0..desc.Width as usize {
-                    let bgra = source.add(column * 4);
-                    let rgba = &mut pixels[destination + column * 4..][..4];
-                    rgba[0] = *bgra.add(2);
-                    rgba[1] = *bgra.add(1);
-                    rgba[2] = *bgra;
-                    rgba[3] = *bgra.add(3);
-                }
+                let row_bytes = desc.Width as usize * 4;
+                std::ptr::copy_nonoverlapping(
+                    source,
+                    pixels[row * row_bytes..][..row_bytes].as_mut_ptr(),
+                    row_bytes,
+                );
             }
             devices.device_context.Unmap(&staging, 0);
         }
 
-        image::RgbaImage::from_raw(desc.Width, desc.Height, pixels)
-            .context("Rendered pixels did not fit the image dimensions")
+        gpui::BgraImage::from_bgra(desc.Width, desc.Height, pixels)
     }
 
     pub fn sprite_atlas(&self) -> Rc<dyn PlatformAtlas> {
@@ -1071,13 +1066,13 @@ impl DirectXRenderer {
     /// the window need never be shown or visible (the macOS headless path
     /// goes through MetalRenderer; this is the Windows analogue). Draws into
     /// the existing render target, copies it into a `D3D11_USAGE_STAGING`
-    /// texture, maps it, and converts BGRA to RGBA.
+    /// texture, and reads back its BGRA pixels.
     #[cfg(any(test, feature = "test-support"))]
     pub fn render_to_image(
         &mut self,
         scene: &Scene,
         clear_color: [f32; 4],
-    ) -> Result<image::RgbaImage> {
+    ) -> Result<gpui::BgraImage> {
         // A pending device-lost recovery (`skip_draws`) leaves the atlas holding
         // tile references from the previous device; drawing before the forced
         // re-render rebuilds them panics in `DirectXAtlasTextures::texture`.
@@ -1139,12 +1134,11 @@ impl DirectXRenderer {
             }
             context.Unmap(&staging, 0);
         }
-        // The render target is BGRA; image::RgbaImage expects RGBA.
-        for px in pixels.chunks_exact_mut(4) {
-            px.swap(0, 2);
+        if clear_color[3] >= 1.0 {
+            gpui::BgraImage::from_bgra(width, height, pixels)
+        } else {
+            gpui::BgraImage::from_premultiplied_bgra(width, height, pixels)
         }
-        image::RgbaImage::from_raw(width, height, pixels)
-            .context("Failed to build RgbaImage from staging readback")
     }
 
     fn set_viewport_depth_range(&self, minimum_depth: f32, maximum_depth: f32) -> Result<()> {
@@ -3191,7 +3185,7 @@ impl gpui::PlatformHeadlessRenderer for DirectXHeadlessRenderer {
         &mut self,
         scene: &Scene,
         size: Size<DevicePixels>,
-    ) -> Result<image::RgbaImage> {
+    ) -> Result<gpui::BgraImage> {
         self.renderer.resize(size)?;
         // Opaque black, so anti-aliased text has a stable background to be measured against.
         self.renderer.draw(scene, [0.0, 0.0, 0.0, 1.0])?;

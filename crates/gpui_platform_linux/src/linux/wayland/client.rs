@@ -1202,6 +1202,21 @@ impl WaylandConnection {
                             client.cursor.set_size(size);
                         }
                     }
+                    XDPEvent::TextRenderingMode(mode) => {
+                        if let Some(client) = client.0.upgrade() {
+                            let client = client.borrow();
+                            if client
+                                .common
+                                .borrow()
+                                .text_system
+                                .set_system_rendering_mode(mode)
+                            {
+                                for window in client.windows.values() {
+                                    window.request_redraw();
+                                }
+                            }
+                        }
+                    }
                     XDPEvent::TextScaleFactor(scale) => {
                         if let Some(client) = client.0.upgrade() {
                             let common = client.borrow().common.clone();
@@ -1509,12 +1524,22 @@ impl WaylandConnection {
         }
     }
 
-    pub(crate) fn read_from_primary(&self) -> Option<gpui::ClipboardItem> {
-        self.0.borrow_mut().clipboard.read_primary()
+    pub(crate) fn invalidate_clipboard_reads(&self) {
+        self.0.borrow_mut().clipboard.invalidate_reads();
     }
 
-    pub(crate) fn read_from_clipboard(&self) -> Option<gpui::ClipboardItem> {
-        self.0.borrow_mut().clipboard.read()
+    pub(crate) fn read_from_primary(
+        &self,
+        preferences: &gpui::ClipboardImagePreferences,
+    ) -> Option<gpui::ClipboardItem> {
+        self.0.borrow_mut().clipboard.read_primary(preferences)
+    }
+
+    pub(crate) fn read_from_clipboard(
+        &self,
+        preferences: &gpui::ClipboardImagePreferences,
+    ) -> Option<gpui::ClipboardItem> {
+        self.0.borrow_mut().clipboard.read(preferences)
     }
 
     pub(crate) fn active_window(&self) -> Option<AnyWindowHandle> {

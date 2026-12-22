@@ -5,6 +5,8 @@ on:
     branches: [main]
     paths:
       - 'crates/gpui/src/scene.rs'
+      - 'crates/gpui/src/path.rs'
+      - 'crates/gpui/src/transformation.rs'
       - 'crates/gpui/src/geometry.rs'
       - 'crates/gpui/src/color.rs'
       - 'crates/gpui/src/window.rs'

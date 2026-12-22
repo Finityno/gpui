@@ -10,7 +10,7 @@ use ctor::ctor;
 use dispatch2::DispatchQueue;
 use futures::channel::oneshot;
 use gpui::{
-    Action, ActivationPolicy, ActivityGuard, AnyWindowHandle, ClipboardItem,
+    Action, ActivationPolicy, ActivityGuard, AnyWindowHandle, ClipboardImagePreferences, ClipboardItem,
     CursorStyle, ForegroundExecutor, GraphicalEnvironment, KeyContext, KeybindingKeystroke, Keymap,
     Menu, MenuItem,
     OsMenu, PathPromptOptions, Platform, PlatformDisplay, PlatformKeyboardLayout,
@@ -36,7 +36,7 @@ use objc2_app_kit::{
     NSApplicationOcclusionState, NSControlStateValueOn, NSCursor, NSDocumentController,
     NSEventModifierFlags, NSMenu, NSMenuItem, NSModalResponse, NSModalResponseOK, NSOpenPanel,
     NSSavePanel, NSScroller, NSScrollerStyle, NSWorkspace, NSWorkspaceDidWakeNotification,
-    NSWorkspaceWillSleepNotification,
+    NSWorkspaceScreensDidWakeNotification, NSWorkspaceWillSleepNotification,
 };
 use objc2_foundation::{
     NSActivityOptions, NSArray, NSBundle, NSError, NSInteger, NSProcessInfo, NSString, NSURL,
@@ -173,6 +173,7 @@ pub(crate) struct MacPlatformState {
     activation_policy: ActivationPolicy,
     application_created: bool,
     general_pasteboard: Option<Pasteboard>,
+    clipboard_image_preferences: ClipboardImagePreferences,
     find_pasteboard: Option<Pasteboard>,
     reopen: Option<Box<dyn FnMut()>>,
     on_keyboard_layout_change: Option<Box<dyn FnMut()>>,
@@ -238,6 +239,7 @@ impl MacPlatform {
             foreground_executor,
             renderer_context: renderer::Context::default(),
             general_pasteboard: Pasteboard::general(),
+            clipboard_image_preferences: ClipboardImagePreferences::default(),
             find_pasteboard: Pasteboard::find(),
             reopen: None,
             quit: None,
@@ -1218,9 +1220,16 @@ impl Platform for MacPlatform {
         NSScroller::preferredScrollerStyle(self.1) == NSScrollerStyle::Overlay
     }
 
+    fn set_clipboard_image_preferences(&self, preferences: ClipboardImagePreferences) {
+        self.0.lock().clipboard_image_preferences = preferences;
+    }
+
     fn read_from_clipboard(&self) -> Option<ClipboardItem> {
         let state = self.0.lock();
-        state.general_pasteboard.as_ref()?.read()
+        state
+            .general_pasteboard
+            .as_ref()?
+            .read(&state.clipboard_image_preferences)
     }
 
     fn write_to_clipboard(&self, item: ClipboardItem) {
@@ -1232,7 +1241,10 @@ impl Platform for MacPlatform {
 
     fn read_from_find_pasteboard(&self) -> Option<ClipboardItem> {
         let state = self.0.lock();
-        state.find_pasteboard.as_ref()?.read()
+        state
+            .find_pasteboard
+            .as_ref()?
+            .read(&ClipboardImagePreferences::default())
     }
 
     fn write_to_find_pasteboard(&self, item: ClipboardItem) {
@@ -1347,6 +1359,17 @@ extern "C-unwind" fn did_finish_launching(this: &AnyObject, _: Sel, _: *mut AnyO
             name: ns_string("NSApplicationDidChangeScreenParametersNotification"),
             object: ptr::null_mut::<AnyObject>()
         ];
+        // Posted when sleeping displays wake without a full system wake or
+        // display-parameter change. `this` is the app delegate, which declares
+        // `onScreenParametersChange:` and lives for the process lifetime.
+        NSWorkspace::sharedWorkspace()
+            .notificationCenter()
+            .addObserver_selector_name_object(
+                this,
+                sel!(onScreenParametersChange:),
+                Some(NSWorkspaceScreensDidWakeNotification),
+                None,
+            );
         let platform = get_mac_platform(this);
         let callback = {
             let mut state = platform.0.lock();
@@ -1525,10 +1548,16 @@ extern "C-unwind" fn handle_menu_item(this: &AnyObject, _: Sel, item: *mut AnyOb
             } else {
                 msg_send![item, tag]
             };
-            let index = tag as usize;
-            if let Some((action, _)) = lock.menu_actions.get(index) {
-                let action = action.boxed_clone();
-                drop(lock);
+            // Menu items GPUI didn't create, such as ones an application adds to
+            // the menu bar through AppKit, can reach this method with a tag that
+            // has no action. Release the lock on that path too, before taking it
+            // again below.
+            let action = lock
+                .menu_actions
+                .get(tag as usize)
+                .map(|(action, _)| action.boxed_clone());
+            drop(lock);
+            if let Some(action) = action {
                 callback(&*action);
             }
             platform.0.lock().menu_command.get_or_insert(callback);
@@ -1547,10 +1576,13 @@ extern "C-unwind" fn validate_menu_item(this: &AnyObject, _: Sel, item: *mut Any
             } else {
                 msg_send![item, tag]
             };
-            let index = tag as usize;
-            if let Some((action, disabled)) = lock.menu_actions.get(index) {
-                let (action, disabled) = (action.boxed_clone(), *disabled);
-                drop(lock);
+            // As in `handle_menu_item`, the tag may have no action.
+            let action = lock
+                .menu_actions
+                .get(tag as usize)
+                .map(|(action, disabled)| (action.boxed_clone(), *disabled));
+            drop(lock);
+            if let Some((action, disabled)) = action {
                 result = !disabled && callback(action.as_ref());
             }
             platform

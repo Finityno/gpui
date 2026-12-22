@@ -2,13 +2,13 @@ use crate::drawable_acquirer::{Acquired, DrawableAcquirer};
 use crate::metal_atlas::MetalAtlas;
 use anyhow::{Context as _, Result};
 use block2::RcBlock;
+#[cfg(any(test, feature = "headless-renderer"))]
+use gpui::BgraImage;
 use gpui::{
     AtlasTextureId, BackdropBlur, Bounds, ContentMask, DevicePixels, PaintSurface,
     Point, PresentBreakdown, PresentOutcome, PresentReport, PrimitiveBatch,
     RenderMemoryGauge, RenderMemoryLedger, ScaledPixels, Scene, Size, point, quad_depth, size,
 };
-#[cfg(any(test, feature = "headless-renderer"))]
-use image::RgbaImage;
 use objc2::{Message, rc::Retained, runtime::ProtocolObject};
 use objc2_core_foundation::{CFRetained, CGSize};
 use objc2_core_graphics::{CGColorSpace, kCGColorSpaceDisplayP3};
@@ -2157,14 +2157,14 @@ impl MetalRenderer {
         Ok(command_buffer)
     }
 
-    /// Renders the scene to a texture and returns the pixel data as an RGBA image.
+    /// Renders the scene to a texture and returns the pixel data as a BGRA image.
     /// This does not present the frame to screen - useful for visual testing
     /// where we want to capture what would be rendered without displaying it.
     ///
     /// Note: This requires a layer-backed renderer. For headless rendering,
     /// use `render_scene_to_image()` instead.
     #[cfg(any(test, feature = "test-support"))]
-    pub fn render_to_image(&mut self, scene: &Scene) -> Result<RgbaImage> {
+    pub fn render_to_image(&mut self, scene: &Scene) -> Result<BgraImage> {
         let layer = self
             .layer
             .clone()
@@ -2182,13 +2182,13 @@ impl MetalRenderer {
     /// Renders a scene to an image without requiring a window or CAMetalLayer.
     ///
     /// This is the primary method for headless rendering. It creates an offscreen
-    /// texture, renders the scene to it, and returns the pixel data as an RGBA image.
+    /// texture, renders the scene to it, and returns the pixel data as a BGRA image.
     #[cfg(any(test, feature = "headless-renderer"))]
     pub fn render_scene_to_image(
         &mut self,
         scene: &Scene,
         size: Size<DevicePixels>,
-    ) -> Result<RgbaImage> {
+    ) -> Result<BgraImage> {
         // Headless callers do not have a Cocoa event-loop pool to release
         // autoreleased command buffers and render-pass descriptors.
         objc2::rc::autoreleasepool(|_| {
@@ -2200,7 +2200,7 @@ impl MetalRenderer {
     /// Renders a scene into a new offscreen texture of `size` and reads it
     /// back, without presenting anything.
     #[cfg(any(test, feature = "headless-renderer"))]
-    fn render_offscreen(&mut self, scene: &Scene, size: Size<DevicePixels>) -> Result<RgbaImage> {
+    fn render_offscreen(&mut self, scene: &Scene, size: Size<DevicePixels>) -> Result<BgraImage> {
         check_render_target_size(size)?;
 
         // Like the atlas, only Apple GPUs can create shared textures on macOS;
@@ -2239,7 +2239,7 @@ impl MetalRenderer {
         command_buffer.commit();
         command_buffer.waitUntilCompleted();
 
-        read_texture_to_image(&target_texture)
+        read_texture_to_image(&target_texture, self.opaque)
     }
 
     /// Renders a scene to a reused offscreen texture without reading pixels
@@ -3579,7 +3579,7 @@ fn draw_unit_instances(command_encoder: &RenderEncoderRef, instances: Range<usiz
 }
 
 #[cfg(any(test, feature = "headless-renderer"))]
-fn read_texture_to_image(texture: &TextureRef) -> Result<RgbaImage> {
+fn read_texture_to_image(texture: &TextureRef, opaque: bool) -> Result<BgraImage> {
     let width = texture.width() as u32;
     let height = texture.height() as u32;
     let bytes_per_row = width as usize * 4;
@@ -3603,12 +3603,11 @@ fn read_texture_to_image(texture: &TextureRef) -> Result<RgbaImage> {
         );
     }
 
-    // Convert BGRA to RGBA (swap B and R channels)
-    for chunk in pixels.chunks_exact_mut(4) {
-        chunk.swap(0, 2);
+    if opaque {
+        BgraImage::from_bgra(width, height, pixels)
+    } else {
+        BgraImage::from_premultiplied_bgra(width, height, pixels)
     }
-
-    RgbaImage::from_raw(width, height, pixels).context("creating RGBA image from pixel data")
 }
 
 fn pipeline_descriptor(
@@ -4447,7 +4446,7 @@ impl gpui::PlatformHeadlessRenderer for MetalHeadlessRenderer {
         &mut self,
         scene: &Scene,
         size: Size<DevicePixels>,
-    ) -> anyhow::Result<image::RgbaImage> {
+    ) -> anyhow::Result<BgraImage> {
         self.renderer.render_scene_to_image(scene, size)
     }
 
@@ -4521,8 +4520,38 @@ mod gpu_stats_tests {
 /// saturates the alpha of stacked translucent primitives while their colour
 /// still carries only their own share, so the composited pixel reads as the
 /// top surface over black, darker and less see-through than intended.
+/// Reads rendered pixels back in the channel order the tests are written in.
+#[cfg(test)]
+mod readback {
+    use gpui::BgraImage;
+
+    pub(super) trait ReadBack {
+        fn get_pixel(&self, x: u32, y: u32) -> image::Rgba<u8>;
+        fn dimensions(&self) -> (u32, u32);
+    }
+
+    impl ReadBack for BgraImage {
+        fn get_pixel(&self, x: u32, y: u32) -> image::Rgba<u8> {
+            let (width, _) = self.dimensions();
+            let [blue, green, red, alpha] = self.pixels()[(y * width + x) as usize];
+            image::Rgba([red, green, blue, alpha])
+        }
+
+        fn dimensions(&self) -> (u32, u32) {
+            let size = self.size();
+            (size.width.0 as u32, size.height.0 as u32)
+        }
+    }
+
+    pub(super) fn rgba_image(image: BgraImage) -> image::RgbaImage {
+        let (width, height) = image.dimensions();
+        image::RgbaImage::from_fn(width, height, |x, y| image.get_pixel(x, y))
+    }
+}
+
 #[cfg(test)]
 mod alpha_blend_tests {
+    use super::readback::ReadBack as _;
     use super::{InstanceBufferPool, MetalRenderer};
     use gpui::{
         Background, Bounds, ContentMask, Corners, DevicePixels, Edges, Hsla, Point, Quad,
@@ -4584,15 +4613,16 @@ mod alpha_blend_tests {
         // Premultiplied over: colour 0.5 (the white surface's own share), alpha
         // 0.5 + 0.5 * (1 - 0.5) = 0.75. The additive blend produced alpha 1.0
         // for the same colour: white at half strength over black, opaque.
+        // The readback divides the colour by that alpha.
         let expected_alpha = (0.75 * 255.0f32).round() as i32;
-        let expected_color = (0.5 * 255.0f32).round() as i32;
+        let expected_color = (0.5 / 0.75 * 255.0f32).round() as i32;
         assert!(
             (pixel[3] as i32 - expected_alpha).abs() <= 2,
             "alpha must be the over-composite of the two quads, got {pixel:?}"
         );
         assert!(
             (0..3).all(|channel| (pixel[channel] as i32 - expected_color).abs() <= 2),
-            "colour must be the white surface's premultiplied share, got {pixel:?}"
+            "colour must be the white surface's share, unpremultiplied, got {pixel:?}"
         );
     }
 }
@@ -4603,6 +4633,7 @@ mod alpha_blend_tests {
 /// the depth prepass drew before the rect was erased.
 #[cfg(test)]
 mod native_view_tests {
+    use super::readback::ReadBack as _;
     use super::{InstanceBufferPool, MetalRenderer};
     use gpui::{
         Background, Bounds, ContentMask, Corners, DevicePixels, Edges, HitboxId, Hsla,
@@ -4939,6 +4970,7 @@ mod render_memory_tests {
 /// unset colour. Each backend's shader mirrors this branch by hand.
 #[cfg(test)]
 mod stripe_pattern_tests {
+    use super::readback::ReadBack as _;
     use super::{InstanceBufferPool, MetalRenderer};
     use gpui::{
         Bounds, ContentMask, Corners, DevicePixels, Edges, Hsla, Point, Quad, ScaledPixels, Scene,
@@ -5016,6 +5048,7 @@ mod stripe_pattern_tests {
 #[cfg(test)]
 mod stale_texture_healing_tests {
     use objc2_metal::{MTLBlitCommandEncoder as _, MTLCommandBuffer as _, MTLCommandEncoder as _, MTLDevice as _, MTLResource as _, MTLTexture as _};
+    use super::readback::ReadBack as _;
     use super::{InstanceBufferPool, MetalRenderer, read_texture_to_image};
     use gpui::{
         Background, Bounds, ContentMask, Corners, DevicePixels, Edges, Hsla, Point, Quad,
@@ -5099,7 +5132,7 @@ mod stale_texture_healing_tests {
             "healing must resize the depth texture to the drawable"
         );
 
-        let image = read_texture_to_image(&target).expect("read back");
+        let image = read_texture_to_image(&target, false).expect("read back");
         let center = image.get_pixel(64, 64);
         assert!(
             center[0] > 200 && center[1] < 60 && center[2] < 60,
@@ -5689,7 +5722,7 @@ mod present_report_tests {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{*, readback::ReadBack as _};
     use objc2_core_foundation::{CFDictionary, CFType};
     use objc2_core_video::{
         CVPixelBufferCreate, CVPixelBufferGetBaseAddressOfPlane,
@@ -5756,7 +5789,7 @@ mod tests {
         let image = renderer
             .render_scene_to_image(&scene, size(DevicePixels(16), DevicePixels(16)))
             .unwrap();
-        for image::Rgba([red, green, blue, alpha]) in image.pixels() {
+        for [blue, green, red, alpha] in image.pixels() {
             assert!(red.abs_diff(128) <= 2);
             assert!(green.abs_diff(128) <= 2);
             assert!(blue.abs_diff(128) <= 2);
@@ -5797,6 +5830,7 @@ mod tests {
             blit.endEncoding();
         }
         drop(scene);
+        let opaque = renderer.opaque;
         drop(renderer);
         command_buffer.commit();
         command_buffer.waitUntilCompleted();
@@ -5805,7 +5839,7 @@ mod tests {
             objc2_metal::MTLCommandBufferStatus::Completed
         );
         assert_eq!(
-            read_texture_to_image(&target_texture).expect("reading the target back"),
+            read_texture_to_image(&target_texture, opaque).expect("reading the target back"),
             image
         );
     }
@@ -5839,6 +5873,7 @@ mod tests {
 #[cfg(test)]
 mod backdrop_blur_memory_tests {
     use objc2_metal::{MTLDevice as _, MTLTexture as _};
+    use super::readback::ReadBack as _;
     use super::{InstanceBufferPool, MetalRenderer};
     use gpui::{
         BackdropBlur, Background, Bounds, ContentMask, Corners, DevicePixels, Edges, Hsla, Point,
@@ -5997,7 +6032,7 @@ mod backdrop_blur_memory_tests {
     /// on the CPU in double precision: a separable gaussian of `sigma` whose
     /// taps clamp at the region's edges, then the saturation boost.
     fn reference_frost(
-        source: &image::RgbaImage,
+        source: &gpui::BgraImage,
         region: (u32, u32, u32, u32),
         sigma: f64,
         saturation: f64,
@@ -6011,7 +6046,7 @@ mod backdrop_blur_memory_tests {
         let pixel = |x: i64, y: i64| -> [f64; 4] {
             let x = x.clamp(0, width as i64 - 1) as u32 + left;
             let y = y.clamp(0, height as i64 - 1) as u32 + top;
-            let image::Rgba(channels) = *source.get_pixel(x, y);
+            let image::Rgba(channels) = source.get_pixel(x, y);
             channels.map(|channel| channel as f64 / 255.)
         };
         let mut horizontal = vec![[0.; 4]; (width * height) as usize];
@@ -6051,7 +6086,7 @@ mod backdrop_blur_memory_tests {
     /// Per-channel error of `rendered` against `reference` inside `region`,
     /// in 8-bit steps: (largest, mean, share of channels off by more than one).
     fn frost_error(
-        rendered: &image::RgbaImage,
+        rendered: &gpui::BgraImage,
         reference: &[[f64; 4]],
         region: (u32, u32, u32, u32),
     ) -> (f64, f64, f64, (u32, u32)) {
@@ -6064,7 +6099,7 @@ mod backdrop_blur_memory_tests {
         for (index, expected) in reference.iter().enumerate() {
             let x = index as u32 % width + left;
             let y = index as u32 / width + top;
-            let image::Rgba(actual) = *rendered.get_pixel(x, y);
+            let image::Rgba(actual) = rendered.get_pixel(x, y);
             for channel in 0..4 {
                 let error = (actual[channel] as f64 - expected[channel] * 255.).abs();
                 if error > largest {
@@ -6723,7 +6758,7 @@ mod hidden_drawable_tests {
 #[cfg(test)]
 mod partial_present_tests {
     use objc2_metal::{MTLBlitCommandEncoder as _, MTLCommandBuffer as _, MTLCommandEncoder as _, MTLTexture as _};
-    use super::{InstanceBufferPool, MetalRenderer, read_texture_to_image, undamaged_rects};
+    use super::{InstanceBufferPool, MetalRenderer, read_texture_to_image, readback::rgba_image, undamaged_rects};
     use gpui::{
         BackdropBlur, Background, Bounds, ContentMask, Corners, DevicePixels, Edges, Hsla,
         OpacityCycle, Point, Quad, ScaledPixels, Scene, Underline,
@@ -6794,7 +6829,7 @@ mod partial_present_tests {
         }
         command_buffer.commit();
         command_buffer.waitUntilCompleted();
-        read_texture_to_image(texture).expect("readback succeeds")
+        rgba_image(read_texture_to_image(texture, renderer.opaque).expect("readback succeeds"))
     }
 
     #[test]
@@ -6891,7 +6926,7 @@ mod partial_present_tests {
                 blit.endEncoding();
                 buffer.commit();
                 buffer.waitUntilCompleted();
-                let translated = read_texture_to_image(&next)?;
+                let translated = rgba_image(read_texture_to_image(&next, renderer.opaque)?);
                 let reference = target(&renderer);
                 let full = draw(&mut renderer, &scene, &reference, None);
                 assert_eq!(translated == full, !overlay, "shift={shift}, overlay={overlay}");
@@ -7744,9 +7779,9 @@ mod quad_shader_tests {
         let image = renderer
             .render_scene_to_image(&branch_scene(), size)
             .expect("headless render succeeds");
-        assert!(image.pixels().any(|pixel| pixel[3] > 0));
+        assert!(image.pixels().iter().any(|pixel| pixel[3] > 0));
         if let Ok(path) = std::env::var("GPUI_QUAD_REFERENCE_OUT") {
-            std::fs::write(path, image.as_raw()).expect("reference written");
+            std::fs::write(path, image.as_bytes()).expect("reference written");
         }
     }
 

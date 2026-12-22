@@ -9,6 +9,8 @@ pub use canvas_fallback::CanvasFontFallback;
 
 #[cfg(target_family = "wasm")]
 mod canvas_text;
+#[cfg(any(target_family = "wasm", test))]
+mod clipboard_image;
 #[cfg(target_family = "wasm")]
 mod dispatcher;
 #[cfg(target_family = "wasm")]

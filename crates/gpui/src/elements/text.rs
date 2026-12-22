@@ -1644,19 +1644,22 @@ impl Element for InteractiveText {
                     let text_layout = text_layout.clone();
                     let hovered_index = interactive_state.hovered_index.clone();
                     move |event: &MouseMoveEvent, phase, window, cx| {
-                        if phase == DispatchPhase::Bubble && hitbox.is_hovered(window) {
-                            let current = hovered_index.get();
-                            let updated = text_layout.index_for_position(event.position).ok();
-                            if current != updated {
-                                hovered_index.set(updated);
-                                // Only what a hover listener did with the index can
-                                // change what the view renders: the hand is set by
-                                // the clickable hitboxes.
-                                if let Some(hover_listener) = hover_listener.as_ref() {
-                                    hover_listener(updated, event.clone(), window, cx);
-                                    cx.notify(current_view);
-                                }
-                            }
+                        if phase != DispatchPhase::Bubble {
+                            return;
+                        }
+                        let updated = if hitbox.is_hovered(window) {
+                            text_layout.index_for_position(event.position).ok()
+                        } else {
+                            None
+                        };
+                        // Only what a hover listener did with the index can
+                        // change what the view renders: the hand is set by
+                        // the clickable hitboxes.
+                        if hovered_index.replace(updated) != updated
+                            && let Some(hover_listener) = hover_listener.as_ref()
+                        {
+                            hover_listener(updated, event.clone(), window, cx);
+                            cx.notify(current_view);
                         }
                     }
                 });

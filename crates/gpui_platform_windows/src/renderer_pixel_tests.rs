@@ -56,6 +56,15 @@ impl Render for TextView {
     }
 }
 
+fn rgba_image(image: gpui::BgraImage) -> image::RgbaImage {
+    let size = image.size();
+    let (width, height) = (size.width.0 as u32, size.height.0 as u32);
+    image::RgbaImage::from_fn(width, height, |x, y| {
+        let [blue, green, red, alpha] = image.pixels()[(y * width + x) as usize];
+        image::Rgba([red, green, blue, alpha])
+    })
+}
+
 /// Counts runs of columns containing ink. Adjacent glyphs can touch, so this is a lower
 /// bound on the number of characters drawn — but a glyph dropping out removes or splits a
 /// run, which is what a character missing from a word looks like.
@@ -124,7 +133,7 @@ fn sweep_origins(subpixel: bool) -> Option<Vec<String>> {
                     )
                 })
                 .unwrap();
-            let image = image.expect("rendering the scene should succeed");
+            let image = rgba_image(image.expect("rendering the scene should succeed"));
             let runs = lit_column_runs(&image);
             // Eyeballing the actual output is often faster than reading numbers, so allow
             // dumping it: GPUI_DUMP_RENDERED_TEXT=<dir> writes one PNG per origin.
@@ -272,21 +281,23 @@ fn translucent_quads_over_a_transparent_target_composite_as_over() {
             window.render_to_image()
         })
         .unwrap()
+        .map(rgba_image)
         .expect("rendering the scene should succeed");
 
     let pixel = image.get_pixel(image.width() / 2, image.height() / 2);
     // Premultiplied over: colour 0.5 (the white surface's own share), alpha
     // 0.5 + 0.5 * (1 - 0.5) = 0.75. The additive blend produced alpha 1.0
     // for the same colour: white at half strength over black, opaque.
+    // The readback divides the colour by that alpha.
     let expected_alpha = (0.75 * 255.0f32).round() as i32;
-    let expected_color = (0.5 * 255.0f32).round() as i32;
+    let expected_color = (0.5 / 0.75 * 255.0f32).round() as i32;
     assert!(
         (pixel[3] as i32 - expected_alpha).abs() <= 2,
         "alpha must be the over-composite of the two quads, got {pixel:?}"
     );
     assert!(
         (0..3).all(|channel| (pixel[channel] as i32 - expected_color).abs() <= 2),
-        "colour must be the white surface's premultiplied share, got {pixel:?}"
+        "colour must be the white surface's share, unpremultiplied, got {pixel:?}"
     );
 }
 
@@ -341,6 +352,7 @@ fn path_gradient_fills_are_continuous_across_tiles() {
             window.render_to_image()
         })
         .unwrap()
+        .map(rgba_image)
         .expect("rendering the scene should succeed");
 
     if let Ok(directory) = std::env::var("GPUI_DUMP_RENDERED_TEXT") {
@@ -456,6 +468,7 @@ fn filled_paths_cover_their_interior_and_nothing_else() {
             window.render_to_image()
         })
         .unwrap()
+        .map(rgba_image)
         .expect("rendering the scene should succeed");
 
     if let Ok(directory) = std::env::var("GPUI_DUMP_RENDERED_TEXT") {
@@ -554,6 +567,7 @@ fn overlapping_translucent_paths_composite_once_each() {
             window.render_to_image()
         })
         .unwrap()
+        .map(rgba_image)
         .expect("rendering the scene should succeed");
 
     if let Ok(directory) = std::env::var("GPUI_DUMP_RENDERED_TEXT") {

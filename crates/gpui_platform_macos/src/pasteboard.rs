@@ -1,25 +1,36 @@
 use std::ffi::CStr;
+use std::fmt::Write as _;
 use std::path::PathBuf;
 
-use objc2::{Message, class, msg_send, rc::Retained};
+use objc2::{class, msg_send, rc::Retained};
 #[expect(
     deprecated,
     reason = "Preserve the existing file-copy pasteboard format"
 )]
 use objc2_app_kit::NSFilenamesPboardType;
-use objc2_app_kit::{
-    NSPasteboard, NSPasteboardNameFind, NSPasteboardTypePNG, NSPasteboardTypeString,
-    NSPasteboardTypeTIFF,
-};
+use objc2_app_kit::{NSPasteboard, NSPasteboardNameFind, NSPasteboardTypeString};
 use objc2_foundation::{NSArray, NSData, NSString};
+use objc2_uniform_type_identifiers::UTType;
 use smallvec::SmallVec;
-use strum::IntoEnumIterator as _;
-#[cfg(test)]
-use uuid::Uuid;
 
 use gpui::{
-    ClipboardEntry, ClipboardItem, ClipboardString, ExternalPaths, Image, ImageFormat, hash,
+    ClipboardEntry, ClipboardImagePreferences, ClipboardItem, ClipboardString, ExternalPaths,
+    Image, ImageFormat,
 };
+
+const BUILTIN_IMAGE_TYPES: [(ImageFormat, &str); 9] = [
+    (ImageFormat::PNG, "public.png"),
+    (ImageFormat::JPEG, "public.jpeg"),
+    (ImageFormat::WEBP, "org.webmproject.webp"),
+    (ImageFormat::GIF, "com.compuserve.gif"),
+    (ImageFormat::SVG, "public.svg-image"),
+    (ImageFormat::BMP, "com.microsoft.bmp"),
+    (ImageFormat::TIFF, "public.tiff"),
+    (ImageFormat::ICO, "com.microsoft.ico"),
+    (ImageFormat::PNM, "public.pbm"),
+];
+
+const PRIVATE_IMAGE_TYPE_PREFIX: &str = "dev.gpui.image.";
 
 pub(crate) struct Pasteboard {
     inner: Retained<NSPasteboard>,
@@ -40,12 +51,6 @@ impl Pasteboard {
         pasteboard.map(Self::new)
     }
 
-    #[cfg(test)]
-    fn unique() -> Self {
-        let name = NSString::from_str(&format!("zed-test-pasteboard-{}", Uuid::new_v4()));
-        Self::new(NSPasteboard::pasteboardWithName(&name))
-    }
-
     fn new(inner: Retained<NSPasteboard>) -> Self {
         // These constructors return autoreleased objects, but a Pasteboard can
         // outlive the autorelease pool in which it was created.
@@ -56,7 +61,11 @@ impl Pasteboard {
         }
     }
 
-    pub(crate) fn read(&self) -> Option<ClipboardItem> {
+    pub(crate) fn read(
+        &self,
+        image_preferences: &ClipboardImagePreferences,
+    ) -> Option<ClipboardItem> {
+        // SAFETY: The property list and its elements are checked before using their typed APIs.
         unsafe {
             // Check for file paths first
             #[expect(
@@ -98,36 +107,30 @@ impl Pasteboard {
                     entries: vec![string_entry],
                 });
             }
-
-            // Finally, try the various supported image types.
-            for format in ImageFormat::iter() {
-                if let Some(item) = self.read_image(format) {
-                    return Some(match self.read_html() {
-                        Some(html) => item.with_html(html),
-                        None => item,
-                    });
-                }
-            }
         }
 
-        self.read_html().map(|html| ClipboardItem::new_string(String::new()).with_html(html))
+        let html = self.read_html();
+        match (self.read_image(image_preferences), html) {
+            (Some(image), Some(html)) => Some(ClipboardItem::from(image).with_html(html)),
+            (Some(image), None) => Some(ClipboardItem::from(image)),
+            (None, Some(html)) => Some(ClipboardItem::new_string(String::new()).with_html(html)),
+            (None, None) => None,
+        }
     }
 
-    fn read_image(&self, format: ImageFormat) -> Option<ClipboardItem> {
-        let ut_type = UTType::from(format);
-
+    fn read_image(&self, preferences: &ClipboardImagePreferences) -> Option<Image> {
         let types = self.inner.types()?;
-        if types.containsObject(ut_type.inner()) {
-            self.data_for_type(ut_type.inner()).map(|bytes| {
-                let id = hash(&bytes);
-
-                ClipboardItem {
-                    entries: vec![ClipboardEntry::Image(Image { format, bytes, id })],
-                }
-            })
-        } else {
-            None
-        }
+        let mut candidates = types
+            .iter()
+            .filter_map(|kind| Some((image_format_for_type(&kind)?, kind)))
+            .collect::<Vec<_>>();
+        candidates.sort_by_key(|(format, _kind)| preferences.rank(format));
+        candidates.into_iter().find_map(|(format, kind)| {
+            let bytes = self
+                .data_for_type(&kind)
+                .filter(|bytes| !bytes.is_empty())?;
+            Some(Image::from_bytes(format, bytes))
+        })
     }
 
     fn read_string_from_pasteboard(&self) -> Option<ClipboardEntry> {
@@ -262,92 +265,111 @@ impl Pasteboard {
         self.inner.clearContents();
 
         let bytes = NSData::with_bytes(&image.bytes);
+        let kind = pasteboard_type_for_image(&image.format);
 
-        self.inner
-            .setData_forType(Some(&bytes), UTType::from(image.format).inner());
+        self.inner.setData_forType(Some(&bytes), &kind);
     }
 }
 
-impl From<ImageFormat> for UTType {
-    fn from(value: ImageFormat) -> Self {
-        match value {
-            ImageFormat::Png => Self::png(),
-            ImageFormat::Jpeg => Self::jpeg(),
-            ImageFormat::Tiff => Self::tiff(),
-            ImageFormat::Webp => Self::webp(),
-            ImageFormat::Gif => Self::gif(),
-            ImageFormat::Bmp => Self::bmp(),
-            ImageFormat::Svg => Self::svg(),
-            ImageFormat::Ico => Self::ico(),
-            ImageFormat::Pnm => Self::pnm(),
+fn image_format_for_type(kind: &NSString) -> Option<ImageFormat> {
+    let identifier = kind.to_string();
+    for (format, builtin_identifier) in BUILTIN_IMAGE_TYPES {
+        if identifier == builtin_identifier {
+            return Some(format);
         }
     }
+
+    if let Some(encoded) = identifier.strip_prefix(PRIVATE_IMAGE_TYPE_PREFIX) {
+        if !encoded.len().is_multiple_of(2) {
+            return None;
+        }
+        let mime = (0..encoded.len())
+            .step_by(2)
+            .map(|index| u8::from_str_radix(encoded.get(index..index + 2)?, 16).ok())
+            .collect::<Option<Vec<_>>>()?;
+        return ImageFormat::from_mime_type(std::str::from_utf8(&mime).ok()?);
+    }
+
+    let kind = UTType::typeWithIdentifier(kind)?;
+    let mime = kind.preferredMIMEType()?.to_string();
+    ImageFormat::from_mime_type(&mime)
 }
 
-// See https://developer.apple.com/documentation/uniformtypeidentifiers/uttype-swift.struct/
-struct UTType(Retained<NSString>);
-
-impl UTType {
-    fn png() -> Self {
-        // https://developer.apple.com/documentation/uniformtypeidentifiers/uttype-swift.struct/png
-        Self(unsafe { NSPasteboardTypePNG }.retain()) // This is a rare case where there's a built-in NSPasteboardType
+fn pasteboard_type_for_image(format: &ImageFormat) -> Retained<NSString> {
+    for (builtin_format, identifier) in BUILTIN_IMAGE_TYPES {
+        if format == &builtin_format {
+            return NSString::from_str(identifier);
+        }
     }
 
-    fn jpeg() -> Self {
-        // https://developer.apple.com/documentation/uniformtypeidentifiers/uttype-swift.struct/jpeg
-        Self(NSString::from_str("public.jpeg"))
+    let mime = format.mime_type();
+    if let Some(kind) = UTType::typeWithMIMEType(&NSString::from_str(mime))
+        && !kind.isDynamic()
+    {
+        let identifier = kind.identifier();
+        if image_format_for_type(&identifier).as_ref() == Some(format) {
+            return identifier;
+        }
     }
 
-    fn gif() -> Self {
-        // https://developer.apple.com/documentation/uniformtypeidentifiers/uttype-swift.struct/gif
-        Self(NSString::from_str("com.compuserve.gif"))
+    let mut identifier = String::from(PRIVATE_IMAGE_TYPE_PREFIX);
+    for byte in mime.bytes() {
+        write!(&mut identifier, "{byte:02x}").expect("writing to a String cannot fail");
     }
-
-    fn webp() -> Self {
-        // https://developer.apple.com/documentation/uniformtypeidentifiers/uttype-swift.struct/webp
-        Self(NSString::from_str("org.webmproject.webp"))
-    }
-
-    fn bmp() -> Self {
-        // https://developer.apple.com/documentation/uniformtypeidentifiers/uttype-swift.struct/bmp
-        Self(NSString::from_str("com.microsoft.bmp"))
-    }
-
-    fn svg() -> Self {
-        // https://developer.apple.com/documentation/uniformtypeidentifiers/uttype-swift.struct/svg
-        Self(NSString::from_str("public.svg-image"))
-    }
-
-    fn ico() -> Self {
-        // https://developer.apple.com/documentation/uniformtypeidentifiers/uttype-swift.struct/ico
-        Self(NSString::from_str("com.microsoft.ico"))
-    }
-
-    fn tiff() -> Self {
-        // https://developer.apple.com/documentation/uniformtypeidentifiers/uttype-swift.struct/tiff
-        Self(unsafe { NSPasteboardTypeTIFF }.retain()) // This is a rare case where there's a built-in NSPasteboardType
-    }
-
-    fn pnm() -> Self {
-        //https://en.wikipedia.org/w/index.php?title=Netpbm&oldid=1336679433 under Uniform Type Identifier
-        Self(NSString::from_str("public.pbm"))
-    }
-
-    fn inner(&self) -> &NSString {
-        &self.0
-    }
+    NSString::from_str(&identifier)
 }
 
 #[cfg(test)]
 mod tests {
-    use gpui::{ClipboardEntry, ClipboardItem, ClipboardString, ImageFormat};
     use objc2::rc::autoreleasepool;
+    use objc2_app_kit::NSPasteboardTypePNG;
 
     use super::*;
 
+    /// A private named pasteboard for one test, released when dropped.
+    ///
+    /// Named pasteboards are shared system-wide, so the name includes the test
+    /// and the process: concurrent test runs on one machine then never share a
+    /// pasteboard, while names stay predictable within a run.
+    struct TestPasteboard(Pasteboard);
+
+    impl TestPasteboard {
+        fn new(test_name: &str) -> Self {
+            let name = NSString::from_str(&format!(
+                "zed-test-pasteboard-{}-{test_name}",
+                std::process::id()
+            ));
+            let pasteboard = Pasteboard::new(NSPasteboard::pasteboardWithName(&name));
+            // A crashed earlier run whose process ID was reused may have left
+            // contents behind.
+            pasteboard.inner.clearContents();
+            Self(pasteboard)
+        }
+
+        fn read(&self) -> Option<ClipboardItem> {
+            self.0.read(&ClipboardImagePreferences::default())
+        }
+    }
+
+    impl std::ops::Deref for TestPasteboard {
+        type Target = Pasteboard;
+
+        fn deref(&self) -> &Pasteboard {
+            &self.0
+        }
+    }
+
+    impl Drop for TestPasteboard {
+        fn drop(&mut self) {
+            // SAFETY: `releaseGlobally` takes no arguments and returns nothing,
+            // and the pasteboard is not used after this.
+            let _: () = unsafe { msg_send![&*self.0.inner, releaseGlobally] };
+        }
+    }
+
     #[test]
     fn test_string() {
-        let pasteboard = Pasteboard::unique();
+        let pasteboard = TestPasteboard::new("test_string");
         assert_eq!(pasteboard.read(), None);
 
         let item = ClipboardItem::new_string("1".to_string());
@@ -383,7 +405,7 @@ mod tests {
 
     #[test]
     fn test_html_flavor_preserves_text_and_metadata() {
-        let pasteboard = Pasteboard::unique();
+        let pasteboard = TestPasteboard::new("test_html_flavor");
         let item = ClipboardItem::new_string_with_json_metadata("Grüße 東京".into(), vec![1, 2])
             .with_html("<strong>Grüße 東京</strong>");
         pasteboard.write(item.clone());
@@ -392,7 +414,9 @@ mod tests {
 
     #[test]
     fn test_custom_types_survive_creation_autorelease_pool() {
-        let pasteboard = autoreleasepool(|_| Pasteboard::unique());
+        let pasteboard = autoreleasepool(|_| {
+            TestPasteboard::new("test_custom_types_survive_creation_autorelease_pool")
+        });
 
         assert_eq!(pasteboard.text_hash_type.to_string(), "zed-text-hash");
         assert_eq!(pasteboard.metadata_type.to_string(), "zed-metadata");
@@ -409,7 +433,7 @@ mod tests {
 
     #[test]
     fn test_read_external_path() {
-        let pasteboard = Pasteboard::unique();
+        let pasteboard = TestPasteboard::new("test_read_external_path");
 
         unsafe {
             simulate_external_file_copy(&pasteboard, &["/test.txt"]);
@@ -439,7 +463,7 @@ mod tests {
 
     #[test]
     fn test_read_external_paths_with_spaces() {
-        let pasteboard = Pasteboard::unique();
+        let pasteboard = TestPasteboard::new("test_read_external_paths_with_spaces");
         let paths = ["/some file with spaces.txt"];
 
         unsafe {
@@ -458,7 +482,7 @@ mod tests {
 
     #[test]
     fn test_read_multiple_external_paths() {
-        let pasteboard = Pasteboard::unique();
+        let pasteboard = TestPasteboard::new("test_read_multiple_external_paths");
         let paths = ["/file.txt", "/image.png"];
 
         unsafe {
@@ -490,7 +514,7 @@ mod tests {
 
     #[test]
     fn test_read_image() {
-        let pasteboard = Pasteboard::unique();
+        let pasteboard = TestPasteboard::new("test_read_image");
 
         // Smallest valid PNG: 1x1 transparent pixel
         let png_bytes: &[u8] = &[
@@ -501,6 +525,7 @@ mod tests {
             0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
         ];
 
+        // SAFETY: NSPasteboardTypePNG is AppKit's initialized, immutable type constant.
         unsafe {
             let ns_png_type = NSPasteboardTypePNG;
             let types_array = NSArray::from_slice(&[ns_png_type]);
@@ -516,11 +541,94 @@ mod tests {
         assert_eq!(item.entries.len(), 1);
         match &item.entries[0] {
             ClipboardEntry::Image(img) => {
-                assert_eq!(img.format, ImageFormat::Png);
+                assert_eq!(img.format, ImageFormat::PNG);
                 assert_eq!(img.bytes, png_bytes);
             }
             other => panic!("expected Image, got {:?}", other),
         }
+    }
+
+    #[test]
+    fn test_ranked_image_read_preserves_text_precedence() {
+        let pasteboard = TestPasteboard::new("test_ranked_image_read_preserves_text_precedence");
+        let preferences = ClipboardImagePreferences::new(&[ImageFormat::TIFF]);
+        let fallback = Image::from_bytes(ImageFormat::PNG, vec![1]);
+        let preferred = Image::from_bytes(ImageFormat::TIFF, vec![2]);
+        let fallback_type = pasteboard_type_for_image(&fallback.format);
+        let preferred_type = pasteboard_type_for_image(&preferred.format);
+        let types = NSArray::from_slice(&[&*fallback_type, &*preferred_type]);
+        // SAFETY: A nil owner requires no Objective-C callbacks.
+        unsafe { pasteboard.inner.declareTypes_owner(&types, None) };
+        assert!(
+            pasteboard
+                .inner
+                .setData_forType(Some(&NSData::with_bytes(&fallback.bytes)), &fallback_type)
+        );
+        assert_eq!(
+            pasteboard.0.read(&preferences),
+            Some(fallback.clone().into())
+        );
+        assert!(
+            pasteboard
+                .inner
+                .setData_forType(Some(&NSData::with_bytes(&[])), &preferred_type)
+        );
+        assert_eq!(pasteboard.0.read(&preferences), Some(fallback.into()));
+        assert!(
+            pasteboard
+                .inner
+                .setData_forType(Some(&NSData::with_bytes(&preferred.bytes)), &preferred_type)
+        );
+        assert_eq!(pasteboard.0.read(&preferences), Some(preferred.into()));
+
+        // SAFETY: NSPasteboardTypeString is AppKit's initialized, immutable type constant.
+        let text_type = unsafe { NSPasteboardTypeString };
+        let types = NSArray::from_slice(&[text_type]);
+        // SAFETY: A nil owner requires no Objective-C callbacks.
+        unsafe { pasteboard.inner.addTypes_owner(&types, None) };
+        assert!(
+            pasteboard
+                .inner
+                .setData_forType(Some(&NSData::with_bytes(b"keep the text")), text_type)
+        );
+        assert_eq!(
+            pasteboard.read(),
+            Some(ClipboardItem::new_string("keep the text".to_string()))
+        );
+    }
+
+    #[test]
+    fn test_registered_custom_image_type() {
+        let pasteboard = TestPasteboard::new("test_registered_custom_image_type");
+        let image = Image::from_bytes(
+            ImageFormat::from_mime_type("image/heic").unwrap(),
+            vec![1, 2, 3],
+        );
+        pasteboard.write(image.clone().into());
+
+        assert_eq!(
+            pasteboard.data_for_type(&NSString::from_str("public.heic")),
+            Some(image.bytes.clone())
+        );
+        assert_eq!(pasteboard.read(), Some(image.into()));
+    }
+
+    #[test]
+    fn test_unregistered_image_type_round_trip() {
+        let pasteboard = TestPasteboard::new("test_unregistered_image_type_round_trip");
+        let image = Image::from_bytes(
+            ImageFormat::from_mime_type("image/x-gpui-test-raster+binary").unwrap(),
+            vec![1, 2, 3],
+        );
+        pasteboard.write(image.clone().into());
+
+        let types = pasteboard.inner.types().unwrap();
+        assert!(
+            types
+                .iter()
+                .any(|kind| kind.to_string().starts_with(PRIVATE_IMAGE_TYPE_PREFIX))
+        );
+        assert_eq!(pasteboard.read(), Some(image.into()));
     }
 
     unsafe fn simulate_external_file_copy(pasteboard: &Pasteboard, paths: &[&str]) {

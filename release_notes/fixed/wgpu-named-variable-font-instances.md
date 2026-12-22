@@ -1,1 +1,1 @@
-gpui_renderer_wgpu: A variable font is now loaded once per named instance, and glyphs are measured and drawn at the instance's weight, so asking for bold draws bold instead of the default instance. ([#313](https://github.com/zed-industries/gpui/pull/313))
+gpui_renderer_wgpu: Font matching now considers the weights of a variable font's named instances, such as Bold, instead of only its default weight. ([#313](https://github.com/zed-industries/gpui/pull/313))

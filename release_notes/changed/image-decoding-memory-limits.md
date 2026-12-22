@@ -1,1 +1,1 @@
-gpui: Fail to load images that would decode to more than 512 MiB, or to more than 128 MiB per animation frame, instead of allocating memory for them. ([#291](https://github.com/zed-industries/gpui/pull/291))
+gpui: The built-in raster decoder rejects still images that would decode to more than 512 MiB and animations with any frame over 128 MiB. The frame limit applies to each frame separately, not to the whole animation. ([#291](https://github.com/zed-industries/gpui/pull/291))

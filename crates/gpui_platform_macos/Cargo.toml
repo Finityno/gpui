@@ -41,7 +41,6 @@ foreign-types.workspace = true
 futures.workspace = true
 gpui_platform_apple.workspace = true
 gpui_util.workspace = true
-image.workspace = true
 itertools.workspace = true
 libc.workspace = true
 log.workspace = true

@@ -7,7 +7,7 @@ use crate::profiler;
 use crate::subscription::SingleSubscriberSet;
 use crate::taffy::TaffyLayoutEngine;
 use crate::{
-    Action, AnyDrag, AnyElement, AnyImageCache, AnyTooltip, AnyView, App, AppContext, Arena, Asset,
+    Action, AnyElement, AnyImageCache, AnyTooltip, AnyView, App, AppContext, Arena, Asset,
     AsyncWindowContext, AtlasKey, AtlasTextureId, AtlasTile, AvailableSpace, BackdropBlur,
     Background, BorderStyle, Bounds, BoxShadow, Capslock, Context, Corners, CursorHideMode,
     CursorStyle, Decorations, DevicePixels, DispatchActionListener, DispatchNodeId, DispatchTree,
@@ -21,7 +21,7 @@ use crate::{
     Quad, Render, RenderGlyphParams, RenderImage, RenderImageParams, RenderSvgParams, Replay,
     ResizeEdge, Rgba, SMOOTH_SVG_SCALE_FACTOR, SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y,
     ScaledPixels, Scene, Shadow, SharedString, Size, SpriteEffect, StrikethroughStyle, Style,
-    Subscription, SystemWindowTab, SystemWindowTabController, TabStopMap, Task,
+    Subscription, SystemWindowTab, SystemWindowTabController, Task,
     TextInputConfiguration, TextInputStateChange, TextRenderingMode, TextStyle,
     TextStyleRefinement, ThermalState, TimeTransition, TransformationMatrix, Underline,
     UnderlineStyle, WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowControls,
@@ -85,6 +85,7 @@ mod layout_retention_tests;
 mod replay_tests;
 pub(crate) mod view_retention;
 mod prompts;
+mod tab_stop;
 
 pub use a11y::A11ySubtreeBuilder;
 pub use frame_work::{FrameWorkStats, ViewRebuildCounts};
@@ -94,6 +95,7 @@ pub(crate) use glyph_painting::{LineGlyphPainter, LineGlyphsLayout};
 mod native_view;
 use native_view::NativeViewState;
 pub use native_view::{NativeView, NativeViewId};
+use tab_stop::TabStopMap;
 
 use self::a11y::A11y;
 #[cfg(not(target_family = "wasm"))]
@@ -4405,7 +4407,23 @@ impl Window {
         }))
     }
 
-    /// Returns the bounds of the current window in the global coordinate space, which could span across multiple displays.
+    /// Returns the window's bounds as the platform reports them.
+    ///
+    /// What they cover and which coordinate space they use depends on the
+    /// platform:
+    /// - macOS: the outer frame, including a native titlebar, relative to the
+    ///   window's display.
+    /// - Windows: the client area, in the scaled virtual-desktop coordinates
+    ///   that [`PlatformDisplay::bounds`] also uses.
+    /// - X11: the window including client-side decoration insets, in X screen
+    ///   coordinates.
+    /// - Wayland: the surface. Compositors don't report where they place a
+    ///   window, so the origin can be the one requested at creation rather than
+    ///   the actual position.
+    /// - Web: the canvas, with a zero origin.
+    ///
+    /// The size equals [`Self::viewport_size`] except on macOS when the
+    /// window has an opaque native titlebar.
     pub fn bounds(&self) -> Bounds<Pixels> {
         self.platform_window.bounds()
     }
@@ -4415,11 +4433,11 @@ impl Window {
         self.platform_window.insets()
     }
 
-    /// Renders the current frame's scene to a texture and returns the pixel data as an RGBA image.
+    /// Renders the current frame's scene to a texture and returns the pixel data as a BGRA image.
     /// This does not present the frame to screen - useful for visual testing where we want
     /// to capture what would be rendered without displaying it or requiring the window to be visible.
     #[cfg(any(test, feature = "test-support"))]
-    pub fn render_to_image(&self) -> anyhow::Result<image::RgbaImage> {
+    pub fn render_to_image(&self) -> anyhow::Result<crate::BgraImage> {
         self.platform_window
             .render_to_image(&self.rendered_frame.scene)
     }
@@ -4470,9 +4488,38 @@ impl Window {
         )
     }
 
-    /// Set the content size of the window.
+    /// Requests a new size for the window's content area without requesting a
+    /// move.
+    ///
+    /// The size has the same meaning as [`Self::viewport_size`]. The platform
+    /// or window manager may still move the window. To restore geometry read
+    /// from [`Self::bounds`], use [`Self::set_bounds`] instead.
     pub fn resize(&mut self, size: Size<Pixels>) {
         self.platform_window.resize(size);
+    }
+
+    /// Requests new bounds (origin and size) for the window.
+    ///
+    /// `bounds` uses the same terms as [`Self::bounds`], so passing back saved
+    /// bounds restores them. The size can therefore differ from the one
+    /// [`Self::resize`] takes. How `display_id` is used depends on the platform:
+    /// - macOS: `bounds` is relative to that display (the window's current
+    ///   display when `None`), so it chooses where the window goes.
+    /// - Windows: `bounds` is in virtual-desktop coordinates, so its origin
+    ///   chooses where the window goes. `display_id` only selects the scale
+    ///   factor used to convert it (the window's current one when `None`).
+    /// - X11: ignored. The move is best-effort within the window's X screen.
+    ///
+    /// Bounds updates are asynchronous on native desktop backends and subject
+    /// to platform and window-manager constraints. On backends that honor
+    /// `display_id` (macOS, Windows, and `TestWindow`), ignored when an
+    /// explicit `Some(display_id)` is not currently connected. Ignored while
+    /// the window is fullscreen (and while maximized or minimized on Windows,
+    /// or maximized on X11). Platforms that cannot position top-level windows
+    /// (such as Wayland, web, and iOS) delegate to [`Self::resize`] when not
+    /// fullscreen, which may itself be a no-op (for example on iOS).
+    pub fn set_bounds(&mut self, bounds: Bounds<Pixels>, display_id: Option<DisplayId>) {
+        self.platform_window.set_bounds(bounds, display_id);
     }
 
     /// Returns whether or not the window is currently fullscreen
@@ -5442,7 +5489,7 @@ impl Window {
         self.mark_draw_phase(draw_profile::DrawClockPhase::Other);
 
         debug_assert!(self.rendered_entity_stack.is_empty());
-        self.record_entities_accessed(cx);
+        cx.record_frame_entity_accesses(self.handle, self.invalidator.clone());
         self.reset_cursor_style(cx);
         self.refreshing = false;
         self.invalidator.set_phase(DrawPhase::None);
@@ -5548,18 +5595,6 @@ impl Window {
     /// before it the window still holds the capacity of its busiest frames.
     pub fn has_reclaimed_idle_capacity(&self) -> bool {
         self.idle_capacity_reclaimed
-    }
-
-    fn record_entities_accessed(&mut self, cx: &mut App) {
-        let entities = cx.entities.take_accessed();
-        let handle = self.handle;
-        cx.record_entities_accessed(
-            handle,
-            // Try moving window invalidator into the Window
-            self.invalidator.clone(),
-            &entities,
-        );
-        cx.entities.restore_accessed(entities);
     }
 
     fn invalidate_entities(&mut self, cx: &App) {
@@ -5808,12 +5843,8 @@ impl Window {
             element.prepaint_as_root(Point::default(), root_size.into(), self, cx);
             prompt_element = Some(element);
             self.prompt = Some(prompt);
-        } else if let Some(active_drag) = cx.active_drag.take() {
-            let mut element = active_drag.view.clone().into_any_element();
-            let offset = self.mouse_position() - active_drag.cursor_offset;
-            element.prepaint_as_root(offset, AvailableSpace::min_size(), self, cx);
+        } else if let Some(element) = cx.prepaint_drag_preview(self) {
             active_drag_element = Some(element);
-            cx.active_drag = Some(active_drag);
         } else {
             tooltip_element = self.prepaint_tooltip(cx);
         }
@@ -6308,6 +6339,65 @@ impl Window {
         );
     }
 
+    pub(crate) fn was_view_rendered(&self, view_id: EntityId) -> bool {
+        self.rendered_frame
+            .dispatch_tree
+            .view_path_reversed(view_id)
+            .next()
+            .is_some()
+    }
+
+    pub(crate) fn invalidate_for_refresh(&mut self) {
+        self.refreshing = true;
+        self.invalidator.set_dirty(
+            true,
+            #[cfg(feature = "profiler")]
+            || self.window_profiler.now(),
+        );
+    }
+
+    #[inline]
+    pub(crate) fn prepaint_dispatch_node<R>(
+        &mut self,
+        prepaint: impl FnOnce(&mut Self) -> R,
+    ) -> (DispatchNodeId, R) {
+        let node_id = self.next_frame.dispatch_tree.push_node();
+        let result = prepaint(self);
+        self.next_frame.dispatch_tree.pop_node();
+        (node_id, result)
+    }
+
+    #[inline]
+    pub(crate) fn paint_dispatch_node(
+        &mut self,
+        node_id: DispatchNodeId,
+        paint: impl FnOnce(&mut Self),
+    ) {
+        self.next_frame.dispatch_tree.set_active_node(node_id);
+        paint(self);
+    }
+
+    #[inline]
+    pub(crate) fn prepaint_and_find_focus(
+        &mut self,
+        cx: &mut App,
+        prepaint: impl FnOnce(&mut Self, &mut App),
+    ) -> Option<FocusHandle> {
+        let focus_assigned = self.next_frame.focus.is_some();
+        prepaint(self, cx);
+        if focus_assigned {
+            return None;
+        }
+        FocusHandle::for_id(self.next_frame.focus?, &cx.focus_handles)
+    }
+
+    pub(crate) fn resolve_image_cache(
+        &self,
+        explicit: Option<&AnyImageCache>,
+    ) -> Option<AnyImageCache> {
+        explicit.or_else(|| self.image_cache_stack.last()).cloned()
+    }
+
     pub(crate) fn paint_index(&self) -> PaintIndex {
         PaintIndex {
             scene_index: self.next_frame.scene.len(),
@@ -6399,8 +6489,8 @@ impl Window {
                 .map(|(id, type_id)| (id.clone(), *type_id)),
         );
         self.next_frame.tab_stops.replay(
-            &self.rendered_frame.tab_stops.insertion_history
-                [range.start.tab_handle_index..range.end.tab_handle_index],
+            &self.rendered_frame.tab_stops,
+            range.start.tab_handle_index..range.end.tab_handle_index,
         );
         self.replay_a11y_paint(range.start.a11y_actions_index..range.end.a11y_actions_index);
 
@@ -6986,6 +7076,22 @@ impl Window {
             );
             result
         }
+    }
+
+    /// Registers the container before painting its children, inside the optional group,
+    /// so advancing from the container enters its group rather than a sibling group.
+    pub(crate) fn with_element_tab_group<R>(
+        &mut self,
+        index: Option<isize>,
+        focus_handle: Option<FocusHandle>,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        self.with_tab_group(index, |window| {
+            if let Some(focus_handle) = focus_handle {
+                window.next_frame.tab_stops.insert(focus_handle);
+            }
+            f(window)
+        })
     }
 
     /// Executes the given closure within the context of a tab group.
@@ -8564,16 +8670,7 @@ impl Window {
             PlatformInput::FileDrop(file_drop) => match file_drop {
                 FileDropEvent::Entered { position, paths } => {
                     self.mouse_position = position;
-                    let source_window = self.handle.window_id();
-                    if !cx.restore_platform_drag(source_window) && cx.active_drag.is_none() {
-                        cx.active_drag = Some(AnyDrag {
-                            value: Arc::new(paths.clone()),
-                            view: cx.new(|_| paths).into(),
-                            cursor_offset: position,
-                            cursor_style: None,
-                            external_payload_source: None,
-                        });
-                    }
+                    cx.enter_platform_file_drag(self.handle.window_id(), position, paths);
                     PlatformInput::MouseMove(MouseMoveEvent {
                         position,
                         pressed_button: Some(MouseButton::Left),
@@ -8599,9 +8696,7 @@ impl Window {
                     })
                 }
                 FileDropEvent::Exited => {
-                    if !cx.hand_restored_drag_to_platform(self.handle.window_id()) {
-                        cx.active_drag.take();
-                    }
+                    cx.exit_platform_file_drag(self.handle.window_id());
                     self.refresh();
                     PlatformInput::FileDrop(FileDropEvent::Exited)
                 }
@@ -8773,21 +8868,9 @@ impl Window {
         if !self.platform_window.can_start_external_drag() {
             return;
         }
-        let Some(payload_source) = cx
-            .active_drag
-            .as_mut()
-            .and_then(|drag| drag.external_payload_source.take())
-        else {
-            return;
-        };
-        let Some(payload) = payload_source(self, cx) else {
-            return;
-        };
-        if self.platform_window.start_external_drag(&payload)
-            && cx.hand_active_drag_to_platform(self.handle.window_id())
-        {
-            self.refresh();
-        }
+        cx.promote_active_drag(self, |window, payload| {
+            window.platform_window.start_external_drag(payload)
+        });
     }
 
     /// Whether recognized touch pans may use the platform's predicted touch
@@ -8972,17 +9055,10 @@ impl Window {
         self.rendered_frame.mouse_listeners = mouse_listeners;
         self.apply_scroll_bounce(cx);
 
-        if cx.has_active_drag() {
-            if event.is::<MouseMoveEvent>() {
-                // If this was a mouse move event, redraw the window so that the
-                // active drag can follow the mouse cursor.
-                self.refresh();
-            } else if event.is::<MouseUpEvent>() {
-                // If this was a mouse up event, cancel the active drag and redraw
-                // the window.
-                cx.active_drag = None;
-                self.refresh();
-            }
+        if event.is::<MouseUpEvent>() {
+            cx.finish_mouse_drag(self);
+        } else if event.is::<MouseMoveEvent>() && cx.has_active_drag() {
+            self.refresh();
         }
 
         // Auto-release pointer capture on mouse up
@@ -11108,8 +11184,6 @@ mod tests {
         time::Duration,
     };
 
-    use smallvec::SmallVec;
-
     use crate::executor::TaskExt as _;
     use crate::{
         AnyWindowHandle, AppContext as _, AtlasKey, BackGestureEvent, BackGesturePhase, Bounds,
@@ -11768,6 +11842,137 @@ mod tests {
                 Empty
             }
         }
+    }
+
+    #[gpui::test]
+    fn test_window_set_bounds_and_stable_display_uuid(cx: &mut TestAppContext) {
+        use crate::{Bounds, DisplayId, WindowBounds, WindowOptions, point, px, size};
+
+        let second_id = DisplayId::new(2);
+        let display_uuid = |cx: &mut TestAppContext, id| {
+            cx.update(|cx| {
+                cx.displays()
+                    .into_iter()
+                    .find(|display| display.id() == id)
+                    .unwrap()
+                    .uuid()
+                    .unwrap()
+            })
+        };
+
+        // Removing and re-adding the same simulated display keeps its UUID.
+        cx.simulate_display_added(second_id, None);
+        let original_uuid = display_uuid(cx, second_id);
+        cx.simulate_display_removed(second_id);
+        cx.simulate_display_added(second_id, None);
+        assert_eq!(original_uuid, display_uuid(cx, second_id));
+
+        let moved_to = Rc::new(RefCell::new(Vec::new()));
+        let observed_bounds = Rc::new(RefCell::new(Vec::new()));
+        let window = cx.add_window({
+            let observed_bounds = observed_bounds.clone();
+            move |window, cx| {
+                cx.observe_window_bounds(window, move |_, window, _| {
+                    observed_bounds
+                        .borrow_mut()
+                        .push((window.bounds(), window.viewport_size()));
+                })
+                .detach();
+                Empty
+            }
+        });
+        let _display_sub = window
+            .update(cx, {
+                let moved_to = moved_to.clone();
+                move |_, window, _| {
+                    window.observe_window_display(move |window, cx| {
+                        moved_to
+                            .borrow_mut()
+                            .push(window.display(cx).map(|display| display.id()));
+                    })
+                }
+            })
+            .unwrap();
+
+        let apply_bounds = |cx: &mut TestAppContext, bounds, display_id| {
+            window
+                .update(cx, |_, window, _| window.set_bounds(bounds, display_id))
+                .unwrap();
+            cx.run_until_parked();
+            window
+                .update(cx, |_, window, cx| {
+                    (
+                        window.bounds(),
+                        window.viewport_size(),
+                        window.display(cx).map(|display| display.id()),
+                    )
+                })
+                .unwrap()
+        };
+
+        // Cross-display move + resize updates bounds, viewport, and display.
+        let target = Bounds::new(point(px(120.), px(80.)), size(px(1604.), px(1318.)));
+        assert_eq!(
+            apply_bounds(cx, target, Some(second_id)),
+            (target, target.size, Some(second_id))
+        );
+        assert_eq!(*moved_to.borrow(), vec![Some(second_id)]);
+        assert_eq!(observed_bounds.take(), vec![(target, target.size)]);
+
+        // Same-display resize updates viewport_size and notifies bounds observers.
+        let resized = Bounds::new(point(px(120.), px(80.)), size(px(900.), px(700.)));
+        assert_eq!(
+            apply_bounds(cx, resized, None),
+            (resized, resized.size, Some(second_id))
+        );
+        assert_eq!(observed_bounds.take(), vec![(resized, resized.size)]);
+
+        // Move-only update notifies bounds observers without changing viewport_size.
+        let moved = Bounds::new(point(px(240.), px(160.)), resized.size);
+        assert_eq!(
+            apply_bounds(cx, moved, None),
+            (moved, moved.size, Some(second_id))
+        );
+        assert_eq!(observed_bounds.take(), vec![(moved, moved.size)]);
+
+        // Explicit disconnected display ID is a no-op.
+        let missing = Bounds::new(point(px(15.), px(25.)), size(px(500.), px(400.)));
+        assert_eq!(
+            apply_bounds(cx, missing, Some(DisplayId::new(999))),
+            (moved, moved.size, Some(second_id))
+        );
+        assert!(observed_bounds.borrow().is_empty());
+
+        // Fullscreen windows ignore set_bounds rather than desyncing restore state.
+        window
+            .update(cx, |_, window, _| window.toggle_fullscreen())
+            .unwrap();
+        cx.run_until_parked();
+        observed_bounds.borrow_mut().clear();
+        let ignored = Bounds::new(point(px(10.), px(10.)), size(px(400.), px(300.)));
+        assert_eq!(
+            apply_bounds(cx, ignored, None),
+            (moved, moved.size, Some(second_id))
+        );
+        assert!(observed_bounds.borrow().is_empty());
+
+        // Opening a window targeting a specific display binds it to that display.
+        let second_window = cx
+            .update(|cx| {
+                cx.open_window_sync(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(target)),
+                        display_id: Some(second_id),
+                        ..Default::default()
+                    },
+                    |_, cx| cx.new(|_| Empty),
+                )
+            })
+            .unwrap();
+        let opened_display = second_window
+            .update(cx, |_, window, cx| window.display(cx).map(|d| d.id()))
+            .unwrap();
+        assert_eq!(opened_display, Some(second_id));
     }
 
     #[gpui::test]
@@ -13554,8 +13759,12 @@ mod tests {
             div()
                 .id("file-drag")
                 .size_full()
-                .on_drag(self.path.clone(), |_, _, _, cx| cx.new(|_| Empty))
-                .external_drag_payload(|path: &PathBuf, _, _| {
+                .on_drag(self.path.clone(), |_, _, _, cx| {
+                    assert!(!cx.has_active_drag());
+                    cx.new(|_| Empty)
+                })
+                .external_drag_payload(|path: &PathBuf, _, cx| {
+                    assert!(cx.has_active_drag());
                     Some(ExternalDragPayload::Files(FileDragPaths::new([(
                         path.clone(),
                         true,
@@ -13563,13 +13772,21 @@ mod tests {
                 })
                 .on_drag_move({
                     let observed_drag_moves = self.observed_drag_moves.clone();
-                    move |event: &DragMoveEvent<PathBuf>, _, _| {
+                    move |event: &DragMoveEvent<PathBuf>, _, cx| {
+                        assert_eq!(event.dragged_item().downcast_ref(), Some(event.drag(cx)));
                         observed_drag_moves.borrow_mut().push(event.event.position);
                     }
                 })
+                .can_drop(|_, _, cx| {
+                    assert!(!cx.has_active_drag());
+                    true
+                })
                 .on_drop({
                     let observed_drops = self.observed_drops.clone();
-                    move |path: &PathBuf, _, _| observed_drops.borrow_mut().push(path.clone())
+                    move |path: &PathBuf, _, cx| {
+                        assert!(!cx.has_active_drag());
+                        observed_drops.borrow_mut().push(path.clone());
+                    }
                 })
         }
     }
@@ -13619,7 +13836,7 @@ mod tests {
                 .to_platform_input(),
                 cx,
             );
-            assert!(cx.active_drag.is_some());
+            assert!(cx.has_active_drag());
         });
         assert!(
             update_result.is_ok(),
@@ -13679,7 +13896,7 @@ mod tests {
                 .to_platform_input(),
                 cx,
             );
-            assert!(cx.active_drag.is_none());
+            assert!(!cx.has_active_drag());
         });
         assert!(
             update_result.is_ok(),
@@ -13723,12 +13940,11 @@ mod tests {
                 cx,
             );
             assert!(
-                cx.active_drag
-                    .as_ref()
-                    .is_some_and(|drag| drag.value.downcast_ref::<ExternalPaths>().is_some())
+                cx.active_drag_value()
+                    .is_some_and(|value| value.is::<ExternalPaths>())
             );
             window.dispatch_event(FileDropEvent::Exited.to_platform_input(), cx);
-            assert!(cx.active_drag.is_none());
+            assert!(!cx.has_active_drag());
             assert_eq!(first_destination_exit_count.get(), 1);
             assert_eq!(second_destination_exit_count.get(), 0);
         });
@@ -13756,15 +13972,14 @@ mod tests {
                 cx,
             );
             assert!(
-                cx.active_drag
-                    .as_ref()
-                    .is_some_and(|drag| drag.value.downcast_ref::<ExternalPaths>().is_some())
+                cx.active_drag_value()
+                    .is_some_and(|value| value.is::<ExternalPaths>())
             );
             assert_eq!(first_destination_exit_count.get(), 1);
             assert_eq!(second_destination_exit_count.get(), 0);
 
             window.dispatch_event(FileDropEvent::Exited.to_platform_input(), cx);
-            assert!(cx.active_drag.is_none());
+            assert!(!cx.has_active_drag());
             assert_eq!(first_destination_exit_count.get(), 1);
             assert_eq!(second_destination_exit_count.get(), 1);
         });
@@ -13783,9 +13998,8 @@ mod tests {
                 cx,
             );
             assert!(
-                cx.active_drag
-                    .as_ref()
-                    .is_some_and(|drag| drag.value.downcast_ref::<PathBuf>().is_some())
+                cx.active_drag_value()
+                    .is_some_and(|value| value.is::<PathBuf>())
             );
             assert_eq!(
                 successful.observed_drag_moves.borrow().last(),
@@ -13793,7 +14007,7 @@ mod tests {
             );
 
             window.dispatch_event(FileDropEvent::Exited.to_platform_input(), cx);
-            assert!(cx.active_drag.is_none());
+            assert!(!cx.has_active_drag());
 
             window.dispatch_event(
                 FileDropEvent::Entered {
@@ -13804,9 +14018,8 @@ mod tests {
                 cx,
             );
             assert!(
-                cx.active_drag
-                    .as_ref()
-                    .is_some_and(|drag| drag.value.downcast_ref::<PathBuf>().is_some())
+                cx.active_drag_value()
+                    .is_some_and(|value| value.is::<PathBuf>())
             );
 
             window.dispatch_event(
@@ -13820,12 +14033,12 @@ mod tests {
                 successful.observed_drops.borrow().as_slice(),
                 std::slice::from_ref(&successful_path)
             );
-            assert!(cx.active_drag.is_none());
+            assert!(!cx.has_active_drag());
 
             window.dispatch_event(FileDropEvent::Exited.to_platform_input(), cx);
-            assert!(cx.active_drag.is_none());
+            assert!(!cx.has_active_drag());
             window.dispatch_event(FileDropEvent::Ended.to_platform_input(), cx);
-            assert!(cx.active_drag.is_none());
+            assert!(!cx.has_active_drag());
 
             window.dispatch_event(
                 FileDropEvent::Entered {
@@ -13836,9 +14049,8 @@ mod tests {
                 cx,
             );
             assert!(
-                cx.active_drag
-                    .as_ref()
-                    .is_some_and(|drag| drag.value.downcast_ref::<ExternalPaths>().is_some())
+                cx.active_drag_value()
+                    .is_some_and(|value| value.is::<ExternalPaths>())
             );
             window.dispatch_event(FileDropEvent::Exited.to_platform_input(), cx);
         });
@@ -13859,7 +14071,7 @@ mod tests {
                 .to_platform_input(),
                 cx,
             );
-            assert!(cx.active_drag.is_none());
+            assert!(!cx.has_active_drag());
 
             window.dispatch_event(
                 FileDropEvent::Entered {
@@ -13870,12 +14082,11 @@ mod tests {
                 cx,
             );
             assert!(
-                cx.active_drag
-                    .as_ref()
-                    .is_some_and(|drag| drag.value.downcast_ref::<PathBuf>().is_some())
+                cx.active_drag_value()
+                    .is_some_and(|value| value.is::<PathBuf>())
             );
             assert!(cx.stop_active_drag(window));
-            assert!(cx.active_drag.is_none());
+            assert!(!cx.has_active_drag());
         });
         assert!(
             update_result.is_ok(),
@@ -13896,7 +14107,7 @@ mod tests {
                 .to_platform_input(),
                 cx,
             );
-            assert!(cx.active_drag.is_none());
+            assert!(!cx.has_active_drag());
             window.remove_window();
         });
         assert!(
@@ -13919,7 +14130,7 @@ mod tests {
                     cx,
                 );
             }
-            assert!(cx.active_drag.is_some());
+            assert!(cx.has_active_drag());
         });
         assert!(
             update_result.is_ok(),
@@ -16028,10 +16239,7 @@ mod tests {
     }
 
     fn make_test_render_image(frame_count: usize, width: u32, height: u32) -> Arc<RenderImage> {
-        let frames = (0..frame_count)
-            .map(|_| image::Frame::new(image::RgbaImage::new(width, height)))
-            .collect::<SmallVec<[image::Frame; 1]>>();
-        Arc::new(RenderImage::new(frames))
+        Arc::new(RenderImage::for_test(frame_count, width, height))
     }
 }
 

@@ -6,12 +6,11 @@ use std::{
 
 use calloop::{LoopHandle, PostAction};
 use filedescriptor::Pipe;
-use strum::IntoEnumIterator;
 use wayland_client::{Connection, protocol::wl_data_offer::WlDataOffer};
 use wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_offer_v1::ZwpPrimarySelectionOfferV1;
 
 use crate::linux::platform::{PIPE_READ_TIMEOUT, read_fd_with_timeout};
-use gpui::{ClipboardEntry, ClipboardItem, Image, ImageFormat, hash};
+use gpui::{ClipboardImagePreferences, ClipboardItem, Image, ImageFormat};
 
 /// Text mime types that we'll offer to other programs.
 pub(crate) const TEXT_MIME_TYPES: [&str; 3] =
@@ -22,6 +21,8 @@ pub(crate) const HTML_MIME_TYPES: [&str; 3] =
 
 /// Text mime types that we'll accept from other programs.
 pub(crate) const ALLOWED_TEXT_MIME_TYPES: [&str; 2] = ["text/plain;charset=utf-8", "UTF8_STRING"];
+
+const MAX_IMAGE_READ_ATTEMPTS: usize = 9;
 
 pub(crate) struct Clipboard {
     connection: Connection,
@@ -79,14 +80,15 @@ impl<T: ReceiveData> DataOffer<T> {
     }
 
     fn read_bytes(&self, connection: &Connection, mime_type: &str) -> Option<Vec<u8>> {
-        let pipe = Pipe::new().unwrap();
+        let pipe = Pipe::new().ok()?;
         self.inner.receive_data(mime_type.to_string(), unsafe {
+            // SAFETY: The write end stays open through the receive request.
             BorrowedFd::borrow_raw(pipe.write.as_raw_fd())
         });
         let fd = pipe.read;
         drop(pipe.write);
 
-        connection.flush().unwrap();
+        connection.flush().ok()?;
 
         match read_fd_with_timeout(fd, PIPE_READ_TIMEOUT) {
             Ok(bytes) => Some(bytes),
@@ -135,29 +137,38 @@ impl<T: ReceiveData> DataOffer<T> {
         }
     }
 
-    fn read_item(&self, connection: &Connection) -> Option<ClipboardItem> {
-        let item = self.read_text(connection).or_else(|| self.read_image(connection));
+    fn read_item(
+        &self,
+        connection: &Connection,
+        preferences: &ClipboardImagePreferences,
+    ) -> Option<ClipboardItem> {
+        let item = self.read_text(connection).or_else(|| self.read_image(connection, preferences));
         match self.read_html(connection) {
             Some(html) => Some(item.unwrap_or_else(|| ClipboardItem::new_string(String::new())).with_html(html)),
             None => item,
         }
     }
 
-    fn read_image(&self, connection: &Connection) -> Option<ClipboardItem> {
-        for format in ImageFormat::iter() {
-            let mime_type = format.mime_type();
-            if !self.has_mime_type(mime_type) {
-                continue;
-            }
-
-            if let Some(bytes) = self.read_bytes(connection, mime_type) {
-                let id = hash(&bytes);
-                return Some(ClipboardItem {
-                    entries: vec![ClipboardEntry::Image(Image { format, bytes, id })],
-                });
-            }
-        }
-        None
+    fn read_image(
+        &self,
+        connection: &Connection,
+        preferences: &ClipboardImagePreferences,
+    ) -> Option<ClipboardItem> {
+        let mut candidates = self
+            .mime_types
+            .iter()
+            .filter_map(|mime| Some((ImageFormat::from_mime_type(mime)?, mime)))
+            .collect::<Vec<_>>();
+        candidates.sort_by_key(|(format, _)| preferences.rank(format));
+        candidates
+            .into_iter()
+            .take(MAX_IMAGE_READ_ATTEMPTS)
+            .find_map(|(format, mime)| {
+                let bytes = self
+                    .read_bytes(connection, mime)
+                    .filter(|bytes| !bytes.is_empty())?;
+                Some(Image::from_bytes(format, bytes).into())
+            })
     }
 }
 
@@ -215,7 +226,15 @@ impl Clipboard {
         }
     }
 
-    pub(super) fn read(&mut self) -> Option<ClipboardItem> {
+    pub(super) fn invalidate_reads(&mut self) {
+        self.cached_read = None;
+        self.cached_primary_read = None;
+    }
+
+    pub(super) fn read(
+        &mut self,
+        preferences: &ClipboardImagePreferences,
+    ) -> Option<ClipboardItem> {
         let offer = self.current_offer.as_ref()?;
         if let Some(cached) = self.cached_read.clone() {
             return Some(cached);
@@ -225,13 +244,16 @@ impl Clipboard {
             return self.contents.clone();
         }
 
-        let item = offer.read_item(&self.connection)?;
+        let item = offer.read_item(&self.connection, preferences)?;
 
         self.cached_read = Some(item.clone());
         Some(item)
     }
 
-    pub(super) fn read_primary(&mut self) -> Option<ClipboardItem> {
+    pub(super) fn read_primary(
+        &mut self,
+        preferences: &ClipboardImagePreferences,
+    ) -> Option<ClipboardItem> {
         let offer = self.current_primary_offer.as_ref()?;
         if let Some(cached) = self.cached_primary_read.clone() {
             return Some(cached);
@@ -241,7 +263,7 @@ impl Clipboard {
             return self.primary_contents.clone();
         }
 
-        let item = offer.read_item(&self.connection)?;
+        let item = offer.read_item(&self.connection, preferences)?;
 
         self.cached_primary_read = Some(item.clone());
         Some(item)
@@ -288,6 +310,7 @@ fn clipboard_payload(item: &ClipboardItem, mime_type: &str) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::net::UnixStream;
 
     #[test]
     fn html_clipboard_mime_requests_keep_plain_text_distinct() {
@@ -299,5 +322,32 @@ mod tests {
             assert_eq!(clipboard_payload(&item, mime_type), Some("plain 東京".as_bytes().to_vec()));
         }
         assert!(clipboard_payload(&ClipboardItem::new_string("plain".into()), "text/html").is_none());
+    }
+
+    #[test]
+    fn empty_image_transfer_falls_back_to_next_offer() {
+        struct Source;
+
+        impl ReceiveData for Source {
+            fn receive_data(&self, mime_type: String, fd: BorrowedFd<'_>) {
+                if mime_type == "image/png" {
+                    File::from(fd.try_clone_to_owned().unwrap())
+                        .write_all(b"png")
+                        .unwrap();
+                }
+            }
+        }
+
+        let (client, _server) = UnixStream::pair().unwrap();
+        let connection = Connection::from_socket(client).unwrap();
+        let mut offer = DataOffer::new(Source);
+        offer.add_mime_type("image/png".into());
+        offer.add_mime_type("image/jxl".into());
+        let jxl = ImageFormat::from_mime_type("image/jxl").unwrap();
+        let preferences = ClipboardImagePreferences::new(&[jxl]);
+        assert_eq!(
+            offer.read_image(&connection, &preferences),
+            Some(Image::from_bytes(ImageFormat::PNG, b"png".to_vec()).into())
+        );
     }
 }

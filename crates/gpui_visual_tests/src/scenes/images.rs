@@ -1,10 +1,11 @@
 //! Images scenes draw, generated or decoded from bytes so they load without waiting.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context as _, Result};
-use gpui::RenderImage;
-use image::{Frame, ImageBuffer, Rgba, RgbaImage};
+use gpui::{ImageFrame, RenderImage};
+use image::{ImageBuffer, Rgba, RgbaImage};
 
 /// A monochrome icon drawn with strokes.
 pub(crate) const ARROW_SVG: &[u8] = include_bytes!("../../../gpui/examples/image/arrow_circle.svg");
@@ -117,9 +118,9 @@ pub(crate) fn noise(side: u32, seed: u32) -> Arc<RenderImage> {
 }
 
 /// Converts RGBA pixels to the BGRA order [`RenderImage`] holds.
-fn render_image(mut image: RgbaImage) -> Arc<RenderImage> {
-    for pixel in image.pixels_mut() {
-        pixel.0.swap(0, 2);
-    }
-    Arc::new(RenderImage::new([Frame::new(image)]))
+fn render_image(image: RgbaImage) -> Arc<RenderImage> {
+    let (width, height) = image.dimensions();
+    let frame = ImageFrame::from_bgra(width, height, image.into_raw_bgra(), Duration::ZERO)
+        .expect("scene images contain exactly four bytes per pixel");
+    Arc::new(RenderImage::from_frames([frame]))
 }

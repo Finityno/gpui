@@ -105,6 +105,7 @@ web-sys = { workspace = true, features = [
 
 [dev-dependencies]
 anyhow.workspace = true
+futures.workspace = true
 gpui.workspace = true
 gpui_util.workspace = true
 smallvec.workspace = true

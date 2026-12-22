@@ -78,15 +78,17 @@ jobs:
         # can't cache linking them. Only Linux builds them; Clippy's
         # `--all-targets` still checks them on macOS and Windows.
         env:
-          GPUI_LEAK_DETECTION: '1'
+          GPUI_LEAK_DETECTION: &leak_detection '1'
           RUST_LOG: info
         shell: bash
         run: |
           read -r -a packages <<< "$PACKAGES"
           cargo nextest run --locked "${packages[@]}" --no-fail-fast --no-tests=warn ${{ runner.os != 'Linux' && '--lib --bins --tests' || '' }}
-      # nextest doesn't run doctests. They reuse the libraries it just built.
+      # Changing leak detection reruns gpui's build script and rebuilds dependents.
       - name: Run doctests
         if: ${{ !cancelled() }}
+        env:
+          GPUI_LEAK_DETECTION: *leak_detection
         run: |
           read -r -a packages <<< "$PACKAGES"
           cargo test --locked "${packages[@]}" --doc --no-fail-fast

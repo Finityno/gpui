@@ -68,7 +68,6 @@ log.workspace = true
 parking_lot.workspace = true
 smallvec.workspace = true
 tempfile = { workspace = true, optional = true }
-strum.workspace = true
 url.workspace = true
 uuid.workspace = true
 

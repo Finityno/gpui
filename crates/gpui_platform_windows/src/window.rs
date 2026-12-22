@@ -1339,7 +1339,7 @@ impl PlatformWindow for WindowsWindow {
     }
 
     #[cfg(feature = "test-support")]
-    fn render_to_image(&self, scene: &Scene) -> anyhow::Result<image::RgbaImage> {
+    fn render_to_image(&self, scene: &Scene) -> anyhow::Result<gpui::BgraImage> {
         self.state
             .renderer
             .borrow_mut()

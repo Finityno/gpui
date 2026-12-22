@@ -28,6 +28,8 @@ pub use bench_context::{
     MetricReport, bench_platform,
 };
 pub use context::*;
+use drag::DragState;
+pub use drag::{AnyDrag, ExternalDragPayloadSource};
 pub use entity_map::*;
 use gpui_util::{
     ResultExt,
@@ -53,16 +55,15 @@ use crate::subscription::SingleSubscriberSet;
 use crate::{
     Action, ActionBuildError, ActionRegistry, ActivationPolicy, ActivityGuard, Any, AnyView,
     AnyWindowHandle, AppContext, AppLifecyclePhase, Arena, ArenaBox, Asset, AssetSource,
-    BackgroundExecutor, Bounds, ClipboardItem, ClipboardReadError, CursorStyle, DispatchPhase,
-    DisplayChanges, DisplayEvent, DisplayId, EventEmitter, ExternalDragPayload, FileSystem,
-    FocusHandle, FocusMap, ForegroundExecutor, Global, KeyBinding, KeyContext, Keymap, Keystroke,
-    LayoutId, LocalFileSystem, Menu, MenuItem, MissingGlyph, PathPromptOptions, Pixels, Platform,
-    PlatformDisplay, PlatformKeyboardLayout, PlatformKeyboardMapper, Point, PowerMode, Priority,
-    PromptBuilder, PromptButton, PromptHandle, PromptLevel, Render, RenderImage,
-    RenderablePromptHandle, Reservation, SharedString, SubscriberSet, Subscription, SvgRenderer,
-    SystemNotification, SystemNotificationResponse, Task, TextRenderingMode, TextSystem,
-    ThermalState, Window, WindowAppearance, WindowButtonLayout, WindowHandle, WindowId,
-    WindowInvalidator, WindowingRequest,
+    BackgroundExecutor, Bounds, ClipboardItem, ClipboardReadError, DispatchPhase, DisplayChanges,
+    DisplayEvent, DisplayId, EventEmitter, FileSystem, FocusHandle, FocusMap, ForegroundExecutor,
+    Global, KeyBinding, KeyContext, Keymap, Keystroke, LayoutId, LocalFileSystem, Menu, MenuItem,
+    MissingGlyph, PathPromptOptions, Pixels, Platform, PlatformDisplay, PlatformKeyboardLayout,
+    PlatformKeyboardMapper, Point, PowerMode, Priority, PromptBuilder, PromptButton, PromptHandle,
+    PromptLevel, Render, RenderImage, RenderablePromptHandle, Reservation, SharedString,
+    SubscriberSet, Subscription, SvgRenderer, SystemNotification, SystemNotificationResponse, Task,
+    TextRenderingMode, TextSystem, ThermalState, Window, WindowAppearance, WindowButtonLayout,
+    WindowHandle, WindowId, WindowInvalidator, WindowingRequest,
     colors::{Colors, GlobalColors},
     hash, init_app_menus,
 };
@@ -71,6 +72,7 @@ mod async_context;
 #[cfg(feature = "bench-support")]
 mod bench_context;
 mod context;
+mod drag;
 mod entity_map;
 #[cfg(any(test, feature = "test-support"))]
 mod headless_app_context;
@@ -282,6 +284,22 @@ impl Application {
     /// Configures arguments to pass when restarting the application.
     pub fn with_restart_arguments(self, arguments: Vec<OsString>) -> Self {
         self.0.borrow_mut().restart_arguments = arguments;
+        self
+    }
+
+    /// Replaces the raster decoder for resources and in-memory images.
+    pub fn with_image_decoder(self, decoder: Arc<dyn crate::ImageDecoder>) -> Self {
+        self.0.borrow_mut().image_decoder = decoder;
+        self
+    }
+
+    /// Prefers these clipboard image representations without rejecting other formats.
+    /// Pass `decoder.formats()` to prefer the decoder's formats, or choose independently.
+    pub fn with_clipboard_image_preferences(self, formats: &[crate::ImageFormat]) -> Self {
+        self.0
+            .borrow()
+            .platform
+            .set_clipboard_image_preferences(crate::ClipboardImagePreferences::new(formats));
         self
     }
 
@@ -950,29 +968,16 @@ impl GpuiMode {
     }
 }
 
-struct PlatformOwnedDrag {
-    source_window: WindowId,
-    state: PlatformOwnedDragState,
-}
-
-enum PlatformOwnedDragState {
-    Suspended(AnyDrag),
-    // A source-window drop consumes `active_drag` before AppKit ends the dragging session, so this
-    // marker can outlive the active drag and is cleaned up by `FileDropEvent::Ended`.
-    RestoredInSourceWindow,
-}
-
 /// Contains the state of the full application, and passed as a reference to a variety of callbacks.
 /// Other [Context] derefs to this type.
 /// You need a reference to an `App` to access the state of a [Entity].
 pub struct App {
-    pub(crate) this: Weak<AppCell>,
+    this: Weak<AppCell>,
     pub(crate) platform: Rc<dyn Platform>,
     text_system: Arc<TextSystem>,
 
     pub(crate) actions: Rc<ActionRegistry>,
-    pub(crate) active_drag: Option<AnyDrag>,
-    platform_owned_drag: Option<PlatformOwnedDrag>,
+    drag: DragState,
     pub(crate) background_executor: BackgroundExecutor,
     pub(crate) foreground_executor: ForegroundExecutor,
     #[cfg(feature = "profiler")]
@@ -980,39 +985,39 @@ pub struct App {
     #[cfg(all(feature = "profiler", not(target_family = "wasm")))]
     hang_monitor: Option<crate::profiler::hang::HangMonitor>,
     pub(crate) entities: EntityMap,
-    pub(crate) new_entity_observers: SubscriberSet<TypeId, NewEntityListener>,
+    new_entity_observers: SubscriberSet<TypeId, NewEntityListener>,
     pub(crate) windows: SlotMap<WindowId, Option<Box<Window>>>,
-    pub(crate) window_handles: FxHashMap<WindowId, AnyWindowHandle>,
+    window_handles: FxHashMap<WindowId, AnyWindowHandle>,
     pub(crate) focus_handles: Arc<RwLock<FocusMap>>,
     pub(crate) keymap: Rc<RefCell<Keymap>>,
     menus: RefCell<Option<Vec<Menu>>>,
-    pub(crate) keyboard_layout: Box<dyn PlatformKeyboardLayout>,
-    pub(crate) keyboard_mapper: Rc<dyn PlatformKeyboardMapper>,
+    keyboard_layout: Box<dyn PlatformKeyboardLayout>,
+    keyboard_mapper: Rc<dyn PlatformKeyboardMapper>,
     pub(crate) global_action_listeners:
         TypeIdHashMap<Vec<Rc<dyn Fn(&dyn Any, DispatchPhase, &mut Self)>>>,
     pending_effects: VecDeque<Effect>,
 
-    pub(crate) observers: SubscriberSet<EntityId, Handler>,
-    pub(crate) event_listeners: SubscriberSet<EntityId, (TypeId, Listener)>,
+    observers: SubscriberSet<EntityId, Handler>,
+    event_listeners: SubscriberSet<EntityId, (TypeId, Listener)>,
     pub(crate) keystroke_observers: SingleSubscriberSet<KeystrokeObserver>,
     pub(crate) keystroke_interceptors: SingleSubscriberSet<KeystrokeObserver>,
-    pub(crate) keyboard_layout_observers: SingleSubscriberSet<Handler>,
-    pub(crate) text_scale_factor_observers: SingleSubscriberSet<Handler>,
+    keyboard_layout_observers: SingleSubscriberSet<Handler>,
+    text_scale_factor_observers: SingleSubscriberSet<Handler>,
     missing_glyph_callback: Rc<MissingGlyphCallbackSlot>,
-    pub(crate) thermal_state_observers: SingleSubscriberSet<Handler>,
-    pub(crate) display_observers: SingleSubscriberSet<DisplayHandler>,
+    thermal_state_observers: SingleSubscriberSet<Handler>,
+    display_observers: SingleSubscriberSet<DisplayHandler>,
     /// The connected displays, as of the platform's last display change
     /// notification.
     displays: FxHashMap<DisplayId, DisplayState>,
-    pub(crate) system_sleep_observers: SingleSubscriberSet<Handler>,
+    system_sleep_observers: SingleSubscriberSet<Handler>,
     pub(crate) system_wake_observers: SingleSubscriberSet<Handler>,
     app_lifecycle_observers: SingleSubscriberSet<AppLifecycleHandler>,
     memory_warning_observers: SingleSubscriberSet<Handler>,
     pub(crate) release_listeners: SubscriberSet<EntityId, ReleaseListener>,
     pub(crate) global_observers: SubscriberSet<TypeId, Handler>,
-    pub(crate) quit_observers: SingleSubscriberSet<QuitHandler>,
-    pub(crate) restart_observers: SingleSubscriberSet<Handler>,
-    pub(crate) window_closed_observers: SingleSubscriberSet<WindowClosedHandler>,
+    quit_observers: SingleSubscriberSet<QuitHandler>,
+    restart_observers: SingleSubscriberSet<Handler>,
+    window_closed_observers: SingleSubscriberSet<WindowClosedHandler>,
 
     /// Per-App element arena. This isolates element allocations between different
     /// App instances (important for tests where multiple Apps run concurrently).
@@ -1023,7 +1028,7 @@ pub struct App {
     /// exclusively, which is undefined behavior.
     pub(crate) element_arena: Rc<RefCell<Arena>>,
     /// Per-App event arena.
-    pub(crate) event_arena: Arena,
+    event_arena: Arena,
 
     // Drop globals last. We need to ensure all tasks owned by entities and
     // callbacks are marked cancelled at this point as this will also shutdown
@@ -1045,36 +1050,36 @@ pub struct App {
     pub(crate) list_row_replay: bool,
 
     // assets
-    pub(crate) loading_assets: FxHashMap<(TypeId, u64), Box<dyn Any>>,
+    loading_assets: FxHashMap<(TypeId, u64), Box<dyn Any>>,
     asset_source: Arc<dyn AssetSource>,
     file_system: Arc<dyn FileSystem>,
+    image_decoder: Arc<dyn crate::ImageDecoder>,
     pub(crate) svg_renderer: SvgRenderer,
     http_client: Arc<dyn HttpClient>,
 
     // below is plain data, the drop order is insignificant here
-    pub(crate) pending_notifications: FxHashSet<EntityId>,
-    pub(crate) pending_global_notifications: TypeIdHashSet,
-    pub(crate) restart_path: Option<PathBuf>,
-    pub(crate) restart_arguments: Vec<OsString>,
+    pending_notifications: FxHashSet<EntityId>,
+    pending_global_notifications: TypeIdHashSet,
+    restart_path: Option<PathBuf>,
+    restart_arguments: Vec<OsString>,
     pub(crate) layout_id_buffer: Vec<LayoutId>, // We recycle this memory across layout requests.
     pub(crate) propagate_event: bool,
     pub(crate) prompt_builder: Option<PromptBuilder>,
-    pub(crate) window_invalidators_by_entity:
-        FxHashMap<EntityId, FxHashMap<WindowId, WindowInvalidator>>,
-    pub(crate) tracked_entities: FxHashMap<WindowId, FxHashSet<EntityId>>,
-    pub(crate) current_window_by_entity: FxHashMap<EntityId, WindowId>,
+    window_invalidators_by_entity: FxHashMap<EntityId, FxHashMap<WindowId, WindowInvalidator>>,
+    tracked_entities: FxHashMap<WindowId, FxHashSet<EntityId>>,
+    current_window_by_entity: FxHashMap<EntityId, WindowId>,
     #[cfg(any(feature = "inspector", debug_assertions))]
     pub(crate) inspector_renderer: Option<crate::InspectorRenderer>,
     #[cfg(any(feature = "inspector", debug_assertions))]
     pub(crate) inspector_element_registry: InspectorElementRegistry,
     #[cfg(any(test, feature = "test-support", debug_assertions))]
-    pub(crate) name: Option<&'static str>,
+    name: Option<&'static str>,
     pub(crate) text_rendering_mode: Rc<Cell<TextRenderingMode>>,
 
-    pub(crate) window_update_stack: Vec<WindowUpdateEntry>,
+    window_update_stack: Vec<WindowUpdateEntry>,
     pub(crate) mode: GpuiMode,
     pub(crate) cursor_hide_mode: CursorHideMode,
-    pub(crate) reduce_motion: bool,
+    reduce_motion: bool,
     /// Origin of the shared clock that phase-locks synced repeating animations.
     pub(crate) synced_animation_epoch: Instant,
     power_mode: PowerMode,
@@ -1135,9 +1140,9 @@ impl App {
                 mode: GpuiMode::Production,
                 actions: Rc::new(ActionRegistry::default()),
                 pending_updates: 0,
-                active_drag: None,
-                platform_owned_drag: None,
+                drag: DragState::default(),
                 file_system: Arc::new(LocalFileSystem::new(background_executor.clone())),
+                image_decoder: Arc::new(crate::DefaultImageDecoder),
                 background_executor,
                 foreground_executor,
                 #[cfg(feature = "profiler")]
@@ -1583,8 +1588,7 @@ impl App {
                 let Some(Some(window)) = self.windows.get(*window_id) else {
                     return true;
                 };
-                let dispatch_tree = &window.rendered_frame.dispatch_tree;
-                dispatch_tree.view_path_reversed(entity_id).next().is_none()
+                !window.was_view_rendered(entity_id)
             })
     }
 
@@ -1639,12 +1643,12 @@ impl App {
         (result, self.entities.pop_access_scope())
     }
 
-    pub(crate) fn record_entities_accessed(
+    pub(crate) fn record_frame_entity_accesses(
         &mut self,
         window_handle: AnyWindowHandle,
         invalidator: WindowInvalidator,
-        entities: &FxHashSet<EntityId>,
     ) {
+        let entities = self.entities.take_accessed();
         let mut tracked_entities =
             std::mem::take(self.tracked_entities.entry(window_handle.id).or_default());
         for entity in tracked_entities.iter() {
@@ -1666,6 +1670,7 @@ impl App {
         tracked_entities.extend(entities.iter().copied());
         self.tracked_entities
             .insert(window_handle.id, tracked_entities);
+        self.entities.restore_accessed(entities);
     }
 
     pub(crate) fn new_observer(&mut self, key: EntityId, value: Handler) -> Subscription {
@@ -2353,6 +2358,19 @@ impl App {
         &self.file_system
     }
 
+    /// The raster decoder used for this application's image assets.
+    pub fn image_decoder(&self) -> &Arc<dyn crate::ImageDecoder> {
+        &self.image_decoder
+    }
+
+    /// Installs a raster decoder during test or benchmark setup.
+    /// Call through the context's `update` before loading images. Existing cache
+    /// entries and in-flight loads are not affected.
+    #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
+    pub fn set_image_decoder(&mut self, decoder: Arc<dyn crate::ImageDecoder>) {
+        self.image_decoder = decoder;
+    }
+
     /// Returns the HTTP client for the application.
     pub fn http_client(&self) -> Arc<dyn HttpClient> {
         self.http_client.clone()
@@ -2562,12 +2580,7 @@ impl App {
     fn apply_refresh_effect(&mut self) {
         for window in self.windows.values_mut() {
             if let Some(window) = window.as_deref_mut() {
-                window.refreshing = true;
-                window.invalidator.set_dirty(
-                    true,
-                    #[cfg(feature = "profiler")]
-                    || window.window_profiler.now(),
-                );
+                window.invalidate_for_refresh();
             }
         }
     }
@@ -3341,105 +3354,6 @@ impl App {
         }
     }
 
-    /// Is there currently something being dragged?
-    pub fn has_active_drag(&self) -> bool {
-        self.active_drag.is_some()
-    }
-
-    /// Gets the cursor style of the currently active drag operation.
-    pub fn active_drag_cursor_style(&self) -> Option<CursorStyle> {
-        self.active_drag.as_ref().and_then(|drag| drag.cursor_style)
-    }
-
-    /// Stops active drag and clears any related effects.
-    pub fn stop_active_drag(&mut self, window: &mut Window) -> bool {
-        if self.active_drag.is_some() {
-            self.active_drag = None;
-            if self.platform_owned_drag.as_ref().is_some_and(|drag| {
-                drag.source_window == window.window_handle().window_id()
-                    && matches!(&drag.state, PlatformOwnedDragState::RestoredInSourceWindow)
-            }) {
-                self.platform_owned_drag = None;
-            }
-            window.refresh();
-            true
-        } else {
-            false
-        }
-    }
-
-    pub(crate) fn hand_active_drag_to_platform(&mut self, source_window: WindowId) -> bool {
-        let Some(drag) = self.active_drag.take() else {
-            return false;
-        };
-        self.platform_owned_drag = Some(PlatformOwnedDrag {
-            source_window,
-            state: PlatformOwnedDragState::Suspended(drag),
-        });
-        true
-    }
-
-    pub(crate) fn restore_platform_drag(&mut self, source_window: WindowId) -> bool {
-        let Some(platform_drag) = self
-            .platform_owned_drag
-            .as_mut()
-            .filter(|drag| drag.source_window == source_window)
-        else {
-            return false;
-        };
-        let state = std::mem::replace(
-            &mut platform_drag.state,
-            PlatformOwnedDragState::RestoredInSourceWindow,
-        );
-        let PlatformOwnedDragState::Suspended(drag) = state else {
-            return false;
-        };
-        self.active_drag = Some(drag);
-        true
-    }
-
-    pub(crate) fn hand_restored_drag_to_platform(&mut self, source_window: WindowId) -> bool {
-        let Some(platform_drag) = self.platform_owned_drag.as_mut().filter(|drag| {
-            drag.source_window == source_window
-                && matches!(&drag.state, PlatformOwnedDragState::RestoredInSourceWindow)
-        }) else {
-            return false;
-        };
-        let Some(drag) = self.active_drag.take() else {
-            return false;
-        };
-        platform_drag.state = PlatformOwnedDragState::Suspended(drag);
-        true
-    }
-
-    pub(crate) fn end_platform_drag(&mut self, source_window: WindowId) -> bool {
-        if !self
-            .platform_owned_drag
-            .as_ref()
-            .is_some_and(|drag| drag.source_window == source_window)
-        {
-            return false;
-        }
-        self.platform_owned_drag = None;
-        self.active_drag = None;
-        true
-    }
-
-    /// Sets the cursor style for the currently active drag operation.
-    pub fn set_active_drag_cursor_style(
-        &mut self,
-        cursor_style: CursorStyle,
-        window: &mut Window,
-    ) -> bool {
-        if let Some(ref mut drag) = self.active_drag {
-            drag.cursor_style = Some(cursor_style);
-            window.refresh();
-            true
-        } else {
-            false
-        }
-    }
-
     /// Set the prompt renderer for GPUI. This will replace the default or platform specific
     /// prompts with this custom implementation.
     pub fn set_prompt_builder(
@@ -3922,32 +3836,6 @@ impl<G: Global> DerefMut for GlobalLease<G> {
         self.global.downcast_mut().unwrap()
     }
 }
-
-/// Contains state associated with an active drag operation, started by dragging an element
-/// within the window or by dragging into the app from the underlying platform.
-pub struct AnyDrag {
-    /// The view used to render this drag
-    pub view: AnyView,
-
-    /// The value of the dragged item, to be dropped
-    pub value: Arc<dyn Any>,
-
-    /// This is used to render the dragged item in the same place
-    /// on the original element that the drag was initiated
-    pub cursor_offset: Point<Pixels>,
-
-    /// The cursor style to use while dragging
-    pub cursor_style: Option<CursorStyle>,
-
-    /// Resolves the payload to offer the platform if the drag leaves the window.
-    /// Invoked at most once per drag gesture, at promotion time.
-    pub external_payload_source: Option<ExternalDragPayloadSource>,
-}
-
-/// Lazily resolves the payload handed to the platform when an internal drag is
-/// promoted to a native drag session.
-pub type ExternalDragPayloadSource =
-    Box<dyn FnOnce(&mut Window, &mut App) -> Option<ExternalDragPayload> + 'static>;
 
 /// Contains state associated with a tooltip. You'll only need this struct if you're implementing
 /// tooltip behavior on a custom element. Otherwise, use [Div::tooltip](crate::Interactivity::tooltip).

@@ -9,7 +9,7 @@ const chrome = process.env.CHROME ??
     (process.platform === "darwin"
         ? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
         : "chromium");
-const output = path.join(
+const output = process.env.GPUI_BROWSER_OUTPUT ?? path.join(
     path.dirname(fileURLToPath(import.meta.url)),
     "target",
     "canvas-fallback-test",

@@ -156,21 +156,16 @@ jobs:
       - name: Cache the gallery build and Trunk's tools
         if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
+        with: &gallery_cache
           path: |
             crates/gpui_platform_web/examples/hello_web/target
             ~/.cache/trunk
-          key: wasm-gallery-${{ hashFiles('Cargo.lock') }}-${{ github.run_id }}
-          restore-keys: wasm-gallery-
+          key: wasm-gallery-v2-${{ hashFiles('Cargo.lock') }}-${{ github.run_id }}
+          restore-keys: wasm-gallery-v2-
       - name: Restore the gallery build and Trunk's tools
         if: github.event_name != 'schedule' && github.event_name != 'workflow_dispatch'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            crates/gpui_platform_web/examples/hello_web/target
-            ~/.cache/trunk
-          key: wasm-gallery-${{ hashFiles('Cargo.lock') }}-${{ github.run_id }}
-          restore-keys: wasm-gallery-
+        with: *gallery_cache
       - name: Check single-threaded Wasm on the workspace toolchain
         run: |
           rustup target add wasm32-unknown-unknown
@@ -213,10 +208,7 @@ jobs:
         with:
           name: gpui-browser-diagnostics
           retention-days: 7
-          path: |
-            target/ci-web/
-            crates/gpui_platform_web/examples/hello_web/target/*-test/*/chrome.log
-            crates/gpui_platform_web/examples/hello_web/target/canvas-fallback-test/*/input.png
+          path: target/ci-web/
 
   ios-simulator:
     if: inputs.ios

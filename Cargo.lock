@@ -2263,7 +2263,6 @@ dependencies = [
  "gpui_platform_web",
  "gpui_platform_windows",
  "gpui_renderer_wgpu",
- "image",
 ]
 
 [[package]]
@@ -2354,7 +2353,6 @@ dependencies = [
  "parking_lot",
  "raw-window-handle",
  "smallvec",
- "strum",
  "tempfile",
  "url",
  "uuid",
@@ -2388,7 +2386,6 @@ dependencies = [
  "gpui_platform_apple",
  "gpui_scheduler",
  "gpui_util",
- "image",
  "itertools 0.14.0",
  "libc",
  "log",
@@ -2449,6 +2446,7 @@ dependencies = [
  "embed-resource",
  "futures",
  "gpui",
+ "gpui_platform_windows",
  "gpui_renderer_d3d11",
  "gpui_scheduler",
  "gpui_util",
@@ -2483,7 +2481,6 @@ dependencies = [
  "find-msvc-tools",
  "gpui",
  "gpui_util",
- "image",
  "itertools 0.14.0",
  "log",
  "parking_lot",
@@ -2501,7 +2498,6 @@ dependencies = [
  "etagere",
  "gpui",
  "gpui_util",
- "image",
  "itertools 0.14.0",
  "js-sys",
  "log",

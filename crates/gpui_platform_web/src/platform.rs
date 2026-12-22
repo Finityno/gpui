@@ -1,4 +1,5 @@
 use crate::CanvasFontFallback;
+use crate::clipboard_image::{ClipboardImageType, read_preferred_image};
 use crate::dispatcher::WebDispatcher;
 use crate::display::WebDisplay;
 use crate::events::EventListenerHandle;
@@ -9,8 +10,8 @@ use crate::window::WebWindow;
 use anyhow::Result;
 use futures::channel::oneshot;
 use gpui::{
-    ActivityGuard, AnyWindowHandle, ClipboardEntry, ClipboardItem, ClipboardReadError,
-    ClipboardString, CursorStyle, ForegroundExecutor, GestureTuning, Image, ImageFormat,
+    ActivityGuard, AnyWindowHandle, ClipboardEntry, ClipboardImagePreferences, ClipboardItem,
+    ClipboardReadError, ClipboardString, CursorStyle, ForegroundExecutor, GestureTuning,
     PathPromptOptions, Platform, PlatformDisplay, PlatformGestures, PlatformKeyboardLayout,
     PlatformTextSystem, PlatformWindow, ScrollPhysics, Task, WindowAppearance, WindowKind,
     WindowParams, popup::PopupNotSupportedError,
@@ -43,6 +44,7 @@ pub struct WebPlatform {
     cursor_visible: Rc<Cell<bool>>,
     last_cursor_css: Rc<Cell<&'static str>>,
     gestures: Rc<WebGestures>,
+    clipboard_image_preferences: RefCell<ClipboardImagePreferences>,
     _cursor_restore_listeners: Vec<EventListenerHandle>,
 }
 
@@ -201,6 +203,7 @@ impl WebPlatform {
             cursor_visible,
             last_cursor_css,
             gestures,
+            clipboard_image_preferences: RefCell::default(),
             _cursor_restore_listeners: cursor_restore_listeners,
         }
     }
@@ -573,6 +576,10 @@ impl Platform for WebPlatform {
         None
     }
 
+    fn set_clipboard_image_preferences(&self, preferences: ClipboardImagePreferences) {
+        *self.clipboard_image_preferences.borrow_mut() = preferences;
+    }
+
     fn read_from_clipboard_async(&self) -> Task<Result<Option<ClipboardItem>, ClipboardReadError>> {
         let navigator = self.browser_window.navigator();
         // `navigator.clipboard` is undefined outside secure contexts; probing
@@ -587,6 +594,7 @@ impl Platform for WebPlatform {
         // user activation (e.g. the click on a context-menu item) that
         // triggered this read.
         let read = navigator.clipboard().read();
+        let preferences = self.clipboard_image_preferences.borrow().clone();
         self.foreground_executor.spawn(async move {
             let items = wasm_bindgen_futures::JsFuture::from(read)
                 .await
@@ -595,33 +603,45 @@ impl Platform for WebPlatform {
             let mut saw_unsupported_type = false;
             for item in js_sys::Array::from(&items).iter() {
                 let item: web_sys::ClipboardItem = item.unchecked_into();
-                for mime_type in item.types().iter() {
-                    let Some(mime_type) = mime_type.as_string() else {
+                let mut image_types = Vec::new();
+                for type_key in item.types().iter() {
+                    let Some(type_key) = type_key.as_string() else {
                         continue;
                     };
                     // Only fetch blobs for types we can convert; copies from
                     // other web apps routinely carry `text/html` and
                     // `web application/...` custom formats whose `getType`
                     // fetches would be wasted or rejected.
-                    if mime_type == "text/plain" {
-                        match read_clipboard_item_text(&item, &mime_type).await {
+                    if type_key == "text/plain" {
+                        match read_clipboard_item_text(&item, &type_key).await {
                             Ok(text) if !text.is_empty() => {
                                 entries.push(ClipboardEntry::String(ClipboardString::new(text)));
                             }
                             Ok(_) => {}
-                            Err(error) => log_clipboard_entry_error(&mime_type, &error),
+                            Err(error) => log_clipboard_entry_error(&type_key, &error),
                         }
-                    } else if let Some(format) = ImageFormat::from_mime_type(&mime_type) {
-                        match read_clipboard_item_bytes(&item, &mime_type).await {
-                            Ok(bytes) => {
-                                entries
-                                    .push(ClipboardEntry::Image(Image::from_bytes(format, bytes)));
-                            }
-                            Err(error) => log_clipboard_entry_error(&mime_type, &error),
-                        }
-                    } else {
-                        saw_unsupported_type = true;
+                        continue;
                     }
+                    let Some(image_type) = ClipboardImageType::parse(type_key, entries.len())
+                    else {
+                        saw_unsupported_type = true;
+                        continue;
+                    };
+                    image_types.push(image_type);
+                }
+
+                let image = read_preferred_image(image_types, &preferences, async |type_key| {
+                    match read_clipboard_item_bytes(&item, type_key).await {
+                        Ok(bytes) => Some(bytes),
+                        Err(error) => {
+                            log_clipboard_entry_error(type_key, &error);
+                            None
+                        }
+                    }
+                })
+                .await;
+                if let Some((entry_index, image)) = image {
+                    entries.insert(entry_index, ClipboardEntry::Image(image));
                 }
             }
             if !entries.is_empty() {
@@ -686,17 +706,17 @@ fn clipboard_read_rejection_error(error: JsValue) -> ClipboardReadError {
 
 async fn read_clipboard_item_blob(
     item: &web_sys::ClipboardItem,
-    mime_type: &str,
+    type_key: &str,
 ) -> Result<web_sys::Blob, JsValue> {
-    let blob = wasm_bindgen_futures::JsFuture::from(item.get_type(mime_type)).await?;
+    let blob = wasm_bindgen_futures::JsFuture::from(item.get_type(type_key)).await?;
     Ok(blob.unchecked_into())
 }
 
 async fn read_clipboard_item_text(
     item: &web_sys::ClipboardItem,
-    mime_type: &str,
+    type_key: &str,
 ) -> Result<String, JsValue> {
-    let blob = read_clipboard_item_blob(item, mime_type).await?;
+    let blob = read_clipboard_item_blob(item, type_key).await?;
     let text = wasm_bindgen_futures::JsFuture::from(blob.text()).await?;
     text.as_string()
         .ok_or_else(|| JsValue::from_str("blob text is not a string"))
@@ -704,9 +724,9 @@ async fn read_clipboard_item_text(
 
 async fn read_clipboard_item_bytes(
     item: &web_sys::ClipboardItem,
-    mime_type: &str,
+    type_key: &str,
 ) -> Result<Vec<u8>, JsValue> {
-    let blob = read_clipboard_item_blob(item, mime_type).await?;
+    let blob = read_clipboard_item_blob(item, type_key).await?;
     read_blob_bytes(&blob).await
 }
 
@@ -729,9 +749,9 @@ pub(crate) fn js_error_message(error: &JsValue) -> String {
         .unwrap_or_else(|| "unknown browser error".to_string())
 }
 
-fn log_clipboard_entry_error(mime_type: &str, error: &JsValue) {
+fn log_clipboard_entry_error(type_key: &str, error: &JsValue) {
     log::warn!(
-        "failed to read clipboard entry with type {mime_type}: {}",
+        "failed to read clipboard entry with type {type_key}: {}",
         js_error_message(error)
     );
 }

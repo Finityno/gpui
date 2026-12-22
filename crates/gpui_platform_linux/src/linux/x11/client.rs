@@ -262,6 +262,9 @@ pub(crate) struct X11ClientState {
     pub(crate) xcb_connection: Rc<XCBConnection>,
     xkb_device_id: i32,
     client_side_decorations_supported: bool,
+    /// Whether each X screen's window manager supports `_NET_MOVERESIZE_WINDOW`,
+    /// indexed by screen. Each screen can have its own window manager.
+    net_moveresize_supported_by_screen: Rc<[bool]>,
     pub(crate) x_root_index: usize,
     pub(crate) resource_database: Database,
     pub(crate) atoms: XcbAtoms,
@@ -482,8 +485,23 @@ impl X11Connection {
 
         let root = xcb_connection.setup().roots[0].root;
         let compositor_present = check_compositor_present(&xcb_connection, root);
-        let gtk_frame_extents_supported =
-            check_gtk_frame_extents_supported(&xcb_connection, &atoms, root);
+        let supported_atoms = read_net_supported(&xcb_connection, &atoms, root);
+        let gtk_frame_extents_supported = supported_atoms.contains(&atoms._GTK_FRAME_EXTENTS);
+        let net_moveresize_supported_by_screen: Rc<[bool]> = xcb_connection
+            .setup()
+            .roots
+            .iter()
+            .enumerate()
+            .map(|(index, screen)| {
+                // Screen 0's list was already read above; avoid a second round trip.
+                if index == 0 {
+                    supported_atoms.contains(&atoms._NET_MOVERESIZE_WINDOW)
+                } else {
+                    read_net_supported(&xcb_connection, &atoms, screen.root)
+                        .contains(&atoms._NET_MOVERESIZE_WINDOW)
+                }
+            })
+            .collect();
         let client_side_decorations_supported = compositor_present && gtk_frame_extents_supported;
         log::info!(
             "x11: compositor present: {}, gtk_frame_extents_supported: {}",
@@ -593,6 +611,7 @@ impl X11Connection {
                 xcb_connection,
                 xkb_device_id,
                 client_side_decorations_supported,
+                net_moveresize_supported_by_screen,
                 x_root_index,
                 resource_database,
                 atoms,
@@ -699,6 +718,15 @@ impl X11Client {
                         }
                         XDPEvent::CursorTheme(_) | XDPEvent::CursorSize(_) => {
                             // noop, X11 manages this for us.
+                        }
+                        XDPEvent::TextRenderingMode(mode) => {
+                            if client.with_common(|common| {
+                                common.text_system.set_system_rendering_mode(mode)
+                            }) {
+                                for window in client.0.borrow().windows.values() {
+                                    window.window.request_redraw();
+                                }
+                            }
                         }
                         XDPEvent::TextScaleFactor(_) => {
                             // noop, the desktop already folds this into `Xft.dpi`, which
@@ -1144,8 +1172,9 @@ impl X11Client {
                     },
                 };
                 let window = self.get_window(event.window)?;
+                let is_synthetic = (event.response_type & 0x80) != 0;
                 window
-                    .set_bounds(bounds)
+                    .set_bounds(bounds, is_synthetic)
                     .context("X11: Failed to set window bounds")
                     .log_err();
             }
@@ -1789,6 +1818,7 @@ impl X11Client {
 
         let xcb_connection = state.xcb_connection.clone();
         let client_side_decorations_supported = state.client_side_decorations_supported;
+        let net_moveresize_supported_by_screen = state.net_moveresize_supported_by_screen.clone();
         let x_root_index = state.x_root_index;
         let atoms = state.atoms;
         let scale_factor = state.scale_factor;
@@ -1808,6 +1838,7 @@ impl X11Client {
             params,
             &xcb_connection,
             client_side_decorations_supported,
+            &net_moveresize_supported_by_screen,
             x_root_index,
             x_window,
             &atoms,
@@ -1945,16 +1976,22 @@ impl X11Client {
         state.clipboard_item.replace(item);
     }
 
-    pub(crate) fn read_from_primary(&self) -> Option<gpui::ClipboardItem> {
+    pub(crate) fn read_from_primary(
+        &self,
+        preferences: &gpui::ClipboardImagePreferences,
+    ) -> Option<gpui::ClipboardItem> {
         let state = self.0.borrow_mut();
         state
             .clipboard
-            .get_any(clipboard::ClipboardKind::Primary)
+            .get_any(clipboard::ClipboardKind::Primary, preferences)
             .context("X11: Failed to read from clipboard (primary)")
             .log_with_level(log::Level::Debug)
     }
 
-    pub(crate) fn read_from_clipboard(&self) -> Option<gpui::ClipboardItem> {
+    pub(crate) fn read_from_clipboard(
+        &self,
+        preferences: &gpui::ClipboardImagePreferences,
+    ) -> Option<gpui::ClipboardItem> {
         let state = self.0.borrow_mut();
         // if the last copy was from this app, return our cached item
         // which has metadata attached.
@@ -1966,7 +2003,7 @@ impl X11Client {
         }
         state
             .clipboard
-            .get_any(clipboard::ClipboardKind::Clipboard)
+            .get_any(clipboard::ClipboardKind::Clipboard, preferences)
             .context("X11: Failed to read from clipboard (clipboard)")
             .log_with_level(log::Level::Debug)
     }
@@ -2501,11 +2538,11 @@ fn check_compositor_present(xcb_connection: &XCBConnection, root: xproto::Window
     method1 || method2 || method3
 }
 
-fn check_gtk_frame_extents_supported(
+fn read_net_supported(
     xcb_connection: &XCBConnection,
     atoms: &XcbAtoms,
     root: xproto::Window,
-) -> bool {
+) -> Vec<u32> {
     let Some(supported_atoms) = get_reply(
         || "Failed to get _NET_SUPPORTED",
         xcb_connection.get_property(
@@ -2518,16 +2555,14 @@ fn check_gtk_frame_extents_supported(
         ),
     )
     .log_with_level(Level::Debug) else {
-        return false;
+        return Vec::new();
     };
 
-    let supported_atom_ids: Vec<u32> = supported_atoms
+    supported_atoms
         .value
         .chunks_exact(4)
         .filter_map(|chunk| chunk.try_into().ok().map(u32::from_ne_bytes))
-        .collect();
-
-    supported_atom_ids.contains(&atoms._GTK_FRAME_EXTENTS)
+        .collect()
 }
 
 fn xdnd_enter_atom(
