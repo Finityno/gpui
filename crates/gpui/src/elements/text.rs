@@ -1,9 +1,12 @@
+use crate::elements::interactivity::tooltip::{
+    ActiveTooltip, register_tooltip_mouse_handlers, set_tooltip_on_window,
+};
 use crate::{
-    ActiveTooltip, AnyView, App, Bounds, DispatchPhase, Element, ElementId, GlobalElementId,
+    AnyView, App, Bounds, DispatchPhase, Element, ElementId, GlobalElementId,
     HighlightStyle, Hitbox, HitboxBehavior, InspectorElementId, IntoElement, LayoutId,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, SharedString, Size, TextAlign,
     TextRun, TextStyle, TooltipId, Window, WrappedLine,
-    WrappedLineLayout, px, register_tooltip_mouse_handlers, set_tooltip_on_window,
+    WrappedLineLayout, px,
 };
 use anyhow::Context as _;
 use gpui_util::ResultExt;
