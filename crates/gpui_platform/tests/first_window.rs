@@ -69,6 +69,7 @@ mod macos {
         Ok(())
     }
 
+    #[expect(clippy::disallowed_methods, reason = "no executor runs here")]
     fn launched(executable: &Path) -> Result<String> {
         let output = Command::new(executable)
             .env(LAUNCHED, "1")
