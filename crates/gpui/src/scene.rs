@@ -3043,6 +3043,9 @@ const MAX_CHANGED_GLYPHS: usize = if cfg!(test) { 48 } else { 1024 };
 /// How many are still looked at one by one in a frame with more than that:
 /// the smaller edits beside a text that scrolls.
 const MAX_GLYPHS_BESIDE: usize = MAX_CHANGED_GLYPHS / 4;
+/// More than this many of them in a row under one mask are taken for text
+/// that no line noted, as a cached view that is painted again leaves it.
+const MAX_STRAYS_IN_A_ROW: usize = if cfg!(test) { 4 } else { 32 };
 
 /// Whether to compare the next scene after `fruitless` comparisons in a row.
 ///
@@ -3099,19 +3102,25 @@ impl ChangedBounds {
 
     /// Adds `drawn` to the rectangle of what is under `mask`.
     fn unite(&mut self, drawn: Bounds<ScaledPixels>, mask: &ContentMask<ScaledPixels>) {
-        let full = self.by_mask.len() == self.by_mask.inline_size();
+        let area = |bounds: &Bounds<ScaledPixels>| bounds.size.width.0 * bounds.size.height.0;
         let united = match self.by_mask.iter().position(|(under, _)| *under == mask.bounds) {
-            None if !full => {
+            None if self.by_mask.len() < self.by_mask.inline_size() => {
                 self.by_mask.push((mask.bounds, drawn));
                 drawn
             }
             index => {
-                let united = &mut self.by_mask[index.unwrap_or(0)].1;
+                // With more masks than are told apart, it goes to the one
+                // that grows the least by it.
+                let index = index.unwrap_or_else(|| {
+                    let grown = |other: &Bounds<ScaledPixels>| area(&other.union(&drawn)) - area(other);
+                    let grown = self.by_mask.iter().map(|(_, other)| grown(other));
+                    grown.enumerate().min_by(|(_, one), (_, other)| one.total_cmp(other)).map_or(0, |(index, _)| index)
+                });
+                let united = &mut self.by_mask[index].1;
                 *united = united.union(&drawn);
                 *united
             }
         };
-        let area = |bounds: &Bounds<ScaledPixels>| bounds.size.width.0 * bounds.size.height.0;
         if area(&united) > area(&self.covered) {
             self.covered = united;
         }
@@ -3131,20 +3140,28 @@ impl ChangedBounds {
         }
     }
 
-    /// Adds where each of the glyphs in `range` is that is in none of `lines`.
+    /// Adds where each of the glyphs in `range` is that is in none of `lines`,
+    /// or what masks them where many in a row are under one mask.
     fn add_strays<T>(
         &mut self,
         glyphs: &[T],
         lines: &[Range<usize>],
         range: Range<usize>,
+        mask: &impl Fn(&T) -> &ContentMask<ScaledPixels>,
         extent: &impl Fn(&T) -> Option<(Bounds<ScaledPixels>, &ContentMask<ScaledPixels>)>,
     ) -> Option<()> {
         let mut next = range.start;
         let first = lines.partition_point(|line| line.end <= range.start);
         for line in lines[first..].iter().take_while(|line| line.start < range.end).chain([&(range.end..range.end)]) {
-            for glyph in &glyphs[next..line.start.max(next)] {
-                let (bounds, mask) = extent(glyph)?;
-                self.add(&bounds, mask);
+            for under_one in glyphs[next..line.start.max(next)].chunk_by(|one, other| mask(one) == mask(other)) {
+                if under_one.len() > MAX_STRAYS_IN_A_ROW {
+                    self.add_masked(mask(&under_one[0]));
+                    continue;
+                }
+                for glyph in under_one {
+                    let (bounds, mask) = extent(glyph)?;
+                    self.add(&bounds, mask);
+                }
             }
             next = line.end.min(range.end);
         }
@@ -3299,8 +3316,8 @@ impl ChangedBounds {
             self.add_lines(new, lines[1], new_range, &mask);
         }
         for [old_range, new_range] in unseen {
-            self.add_strays(old, lines[0], old_range.clone(), &extent)?;
-            self.add_strays(new, lines[1], new_range.clone(), &extent)?;
+            self.add_strays(old, lines[0], old_range.clone(), &mask, &extent)?;
+            self.add_strays(new, lines[1], new_range.clone(), &mask, &extent)?;
         }
         for between in one_by_one {
             self.compare_between([old, new], between.clone(), &clipped, &loops, &extent)?;
@@ -4296,22 +4313,22 @@ mod tests {
             assert!(next.rebuilt_damage(previous.content_id(), previous.last_advanced_at(), viewport, &mut damage));
             damage.sort_by_key(|rect| rect.origin.x);
             assert_eq!(damage.len(), 2, "{damage:?}");
-            assert_eq!((damage[0].left(), damage[0].right()), (DevicePixels(199), DevicePixels(499)));
-            assert!(damage[0].top() >= DevicePixels(49) && damage[0].bottom() <= DevicePixels(551));
+            assert_eq!(damage[0], DamageRect::from_scaled(&column).to_bounds());
             assert_eq!((damage[1].left(), damage[1].top()), (DevicePixels(699), DevicePixels(19)));
             previous = next;
         }
     }
 
     /// Changes past those told apart are united per mask, and past as many
-    /// masks as are told apart with those of the first: none goes missing.
+    /// masks as are told apart with those nearest: none goes missing.
     #[test]
     fn changes_under_many_masks_are_all_redrawn() {
         let viewport = device_viewport(800, 600);
         let page = |hue: f32| {
             let mut scene = Scene::default();
             for index in 0..60 {
-                let place = scaled_bounds(20. + (index % 10) as f32 * 30., 20. + (index / 10) as f32 * 30., 10., 10.);
+                let side = if index % 2 == 0 { 20. } else { 620. };
+                let place = scaled_bounds(side + (index % 5) as f32 * 30., 20. + (index / 10) as f32 * 30., 10., 10.);
                 let mut quad = opaque_quad();
                 (quad.bounds, quad.content_mask) = (place, ContentMask { bounds: place });
                 quad.background = crate::hsla(hue, 1., 0.5, 1.).into();
@@ -4330,6 +4347,7 @@ mod tests {
             assert!(damage.iter().any(|rect| rect.contains(&drawn.origin)
                 && rect.right() >= drawn.right() && rect.bottom() >= drawn.bottom()), "{drawn:?}");
         }
+        assert!(damage.iter().all(|rect| rect.size.width < DevicePixels(200)), "one rectangle holds both sides: {damage:?}");
     }
 
     /// What a moving clip cuts out changes in every present, though nothing
