@@ -15,7 +15,10 @@
 //! refresh, a cursor blink, typing with a completion menu open, scrolling an editor,
 //! moving the selection in the file tree, streaming a chat reply, hovering,
 //! drag-resizing the window, and zooming the font size.
-//! Set `GPUI_BENCH_SCENE_STATS=1` to print the scene's primitive counts.
+//! Set `GPUI_BENCH_SCENE_STATS=1` to print the scene's primitive counts, and
+//! `GPUI_BENCH_FRAME_WORK=1` the elements, layout nodes, measurements and shaped
+//! lines an average frame went through. `GPUI_RETAINED_VIEWS=1` measures frames
+//! that draw unchanged views again from the last one.
 //!
 //! Text needs the platform's real text system: `--features bench-support` enables
 //! CoreText (`font-kit`) on macOS and `CosmicTextSystem` on Linux automatically.
@@ -1738,6 +1741,28 @@ fn hover_position(step: usize) -> gpui::Point<gpui::Pixels> {
     }
 }
 
+fn print_frame_work(scenario: Scenario, work: &gpui::FrameWorkStats) {
+    let per_frame = |count: u64| count as f64 / work.frames.max(1) as f64;
+    eprintln!(
+        "frame work realistic-ui/{scenario}: elements={:.1} views_rendered={:.1} views_reused={:.1} \
+         layout_nodes={:.1} nodes_reused={:.1} nodes_created={:.1} style_writes={:.1} \
+         children_writes={:.1} measurements_carried={:.1} compute_layout_calls={:.1} \
+         measure_calls={:.1} lines_shaped={:.1}",
+        per_frame(work.elements),
+        per_frame(work.views_rendered),
+        per_frame(work.views_reused),
+        per_frame(work.layout_nodes),
+        per_frame(work.layout_nodes_reused),
+        per_frame(work.layout_nodes_created),
+        per_frame(work.layout_style_writes),
+        per_frame(work.layout_children_writes),
+        per_frame(work.measurements_carried),
+        per_frame(work.compute_layout_calls),
+        per_frame(work.measure_calls),
+        per_frame(work.lines_shaped),
+    );
+}
+
 #[gpui::bench(inputs = scenarios(), input_name = "frame", group = "RealisticUi", fps = 120)]
 fn workspace(scenario: &Scenario, cx: &mut BenchAppContext) {
     LazyLock::force(&ICONS);
@@ -1807,6 +1832,7 @@ fn workspace(scenario: &Scenario, cx: &mut BenchAppContext) {
         );
     }
 
+    window.update(|window, _| window.reset_frame_work_stats(false));
     let mut step = 0usize;
     match scenario {
         Scenario::FullRefresh => cx.bench_renderer(workspace.clone(), |_, window, cx| {
@@ -1868,6 +1894,9 @@ fn workspace(scenario: &Scenario, cx: &mut BenchAppContext) {
     // Every measured iteration must have done its scenario's work exactly once.
     assert!(step > 0, "no iterations were measured");
     window.update(|window, cx| {
+        if std::env::var("GPUI_BENCH_FRAME_WORK").as_deref() == Ok("1") {
+            print_frame_work(scenario, &window.frame_work_stats());
+        }
         let completed = match scenario {
             Scenario::Typing => editor.read(cx).edits,
             Scenario::EditorScroll => editor.read(cx).scrolls,
