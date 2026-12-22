@@ -6246,16 +6246,14 @@ struct Typed {
     typed: usize,
     menu: TypedMenu,
     menu_view: Entity<TypedMenuView>,
-    /// Made again each time it renders, and read by the menu, as the state
-    /// of an element made with the menu is.
-    menu_state: Option<Entity<usize>>,
     focus: crate::FocusHandle,
 }
 
 impl Render for Typed {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Another entity each time, as the state of an element made with the
+        // menu is.
         let state = cx.new(|_| self.typed);
-        self.menu_state = Some(state.clone());
         let read_state = crate::canvas(
             move |_, _, cx| {
                 state.read(cx);
@@ -6465,7 +6463,6 @@ fn nothing_carried_between_frames_grows_while_typing_with_a_menu_open() {
                         typed: 0,
                         menu,
                         menu_view: cx.new(|_| TypedMenuView(0)),
-                        menu_state: None,
                         focus: cx.focus_handle(),
                     }),
                     scroll: crate::ScrollHandle::new(),
