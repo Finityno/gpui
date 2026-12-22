@@ -80,6 +80,7 @@ renames **Unreleased** to the version and date, and starts a new empty
 
 ### Changed
 
+- gpui_platform_macos: On Apple GPUs, windows draw into IOSurfaces that keep their pixels and repaint only what changed, instead of into `CAMetalLayer` drawables. `MetalRenderer::layer_ptr` returns a `CALayer`. Set `GPUI_METAL_LAYER=1` to present drawables.
 - gpui_platform_macos: Prefetch a Metal drawable when the display link has another frame pending and return it when demand stops.
 - gpui_platform_apple: Generate four vertices per rectangular instance and remove the shared corner buffer.
 - gpui_platform_apple: Upload fewer glyphs on repeated partial presents.

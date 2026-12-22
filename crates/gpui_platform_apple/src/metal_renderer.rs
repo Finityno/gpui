@@ -5747,6 +5747,8 @@ mod present_report_tests {
     };
     use crate::drawable_acquirer::AcquireGate;
     use gpui::{DevicePixels, PresentOutcome};
+    #[cfg(target_os = "macos")]
+    use objc2_metal::{MTLCommandBuffer as _, MTLCommandQueue as _};
     use parking_lot::Mutex;
     use std::{
         sync::{Arc, atomic::{AtomicU32, Ordering}},
@@ -5792,37 +5794,31 @@ mod present_report_tests {
             return Ok(());
         }
         assert!(!renderer.layer_ptr().is_null());
-        // Nothing paces these frames, so Core Animation can still hold every
-        // surface when the next one starts; that one stays owed.
-        let present = |renderer: &mut MetalRenderer, scene: &gpui::Scene| {
-            let deadline = Instant::now() + Duration::from_secs(5);
-            loop {
-                let outcome = renderer.draw(scene).outcome;
-                if outcome != PresentOutcome::Deferred || Instant::now() > deadline {
-                    return outcome;
-                }
-                std::thread::sleep(Duration::from_millis(1));
-            }
-        };
+        if let Some(swapchain) = &mut renderer.swapchain {
+            swapchain.detached = true;
+        }
         let mut scene = solid_quad_scene(32.);
         assert_eq!(renderer.draw(&scene).outcome, PresentOutcome::Dropped, "no size yet");
         renderer.update_drawable_size(gpui::size(DevicePixels(64), DevicePixels(64)));
         for frame in 0..6u32 {
             scene.advance_time_animations();
-            assert_eq!(present(&mut renderer, &scene), PresentOutcome::Presented);
+            assert_eq!(renderer.draw(&scene).outcome, PresentOutcome::Presented);
+            // The GPU keeps a surface in use until it has drawn the frame.
+            let fence = renderer.command_queue.commandBuffer().expect("a command buffer");
+            fence.commit();
+            fence.waitUntilCompleted();
+            assert_eq!(renderer.full_presents, 2.min(frame + 1));
             assert_eq!(renderer.full_presents + renderer.partial_presents, frame + 1);
         }
-        // Three when the first came back too late for the third frame.
         let full_presents = renderer.full_presents;
-        assert!((2..=3).contains(&full_presents), "{full_presents} frames were drawn whole");
         renderer.release_drawables();
         assert_eq!(renderer.draw(&scene).outcome, PresentOutcome::Deferred);
         renderer.restore_drawables();
         renderer.update_transparency(true);
-        assert_eq!(present(&mut renderer, &scene), PresentOutcome::Presented);
+        assert_eq!(renderer.draw(&scene).outcome, PresentOutcome::Presented);
         assert_eq!(renderer.full_presents, full_presents + 1, "a changed clear color is drawn everywhere");
         renderer.surfaces_damaged.store(true, Ordering::Release);
-        assert_eq!(present(&mut renderer, &scene), PresentOutcome::Presented);
+        assert_eq!(renderer.draw(&scene).outcome, PresentOutcome::Presented);
         assert_eq!(renderer.full_presents, full_presents + 2, "after a frame the GPU did not finish");
         Ok(())
     }
@@ -7951,9 +7947,10 @@ mod partial_present_tests {
                 content_mask: ContentMask { bounds: frosted }, corner_radii: Corners::all(ScaledPixels(6.)),
             });
             scene.finish();
+            let mut now = started_at;
             for frame in 0..70 {
-                std::thread::sleep(std::time::Duration::from_millis(u64::from(random.below(12))));
-                scene.advance_time_animations();
+                now += std::time::Duration::from_millis(u64::from(random.below(12)));
+                scene.advance_time_animations_to(now);
                 let index = random.below(3) as usize;
                 let held = surfaces[index].1.replace(super::HeldFrame {
                     upload_generation: None,
