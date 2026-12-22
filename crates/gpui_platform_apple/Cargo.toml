@@ -47,7 +47,7 @@ log.workspace = true
 mach2.workspace = true
 objc2.workspace = true
 objc2-core-foundation = { workspace = true, features = ["std", "CFData", "CFDictionary", "CFPropertyList", "CFString", "CFNumber", "CFBase", "CFCGTypes"] }
-objc2-core-graphics = { workspace = true, features = ["CGColorSpace"] }
+objc2-core-graphics = { workspace = true, features = ["CGColor", "CGColorSpace"] }
 objc2-core-text = { workspace = true, optional = true, features = ["CTParagraphStyle"] }
 objc2-core-video = { workspace = true, features = ["CVPixelBuffer", "CVPixelBufferIOSurface", "CVMetalTexture", "CVMetalTextureCache", "CVReturn", "objc2", "objc2-io-surface", "objc2-metal"] }
 objc2-io-surface = { version = "0.3.2", default-features = false, features = ["std", "IOSurfaceRef", "libc", "objc2-core-foundation", "objc2"] }
@@ -76,8 +76,8 @@ objc2-metal = { version = "0.3.2", default-features = false, features = [
     "MTLTypes",
     "objc2-core-foundation",
 ] }
-objc2-foundation = { workspace = true, features = ["NSThread", "NSNotification", "NSOperation", "NSProcessInfo", "block2"] }
-objc2-quartz-core = { workspace = true, features = ["CADisplayLink", "CATransaction", "objc2-core-foundation", "objc2-core-graphics", "objc2-metal"] }
+objc2-foundation = { workspace = true, features = ["NSThread", "NSNotification", "NSOperation", "NSProcessInfo", "NSArray", "NSString", "NSValue", "block2"] }
+objc2-quartz-core = { workspace = true, features = ["CAAnimation", "CABase", "CADisplayLink", "CAMediaTiming", "CATransaction", "objc2-core-foundation", "objc2-core-graphics", "objc2-metal"] }
 objc2-security.workspace = true
 parking_lot.workspace = true
 pathfinder_geometry = { workspace = true, optional = true }

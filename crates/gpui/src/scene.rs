@@ -194,6 +194,11 @@ pub struct Scene {
     /// present offsets from there, so moving never compounds.
     offset_quads: Vec<OffsetQuad>,
     animated_quads: Vec<u32>,
+    /// Until the next step of the opacity cycles sampled for the last present,
+    /// when nothing else about this scene's quads animates.
+    step_hold: Option<std::time::Duration>,
+    /// What [`Self::lift_stepped_quads`] took out of the scene.
+    lifted_quads: Vec<LiftedQuad>,
     /// Moves referenced by each primitive's transition id (`pad`, or the
     /// background's transition bits for quads).
     pub(crate) transitions: Vec<SceneTransition>,
@@ -281,6 +286,8 @@ impl Scene {
         self.transitions_end_at = None;
         self.last_advanced_at = None;
         self.shimmer_hold = std::time::Duration::ZERO;
+        self.step_hold = None;
+        self.lifted_quads.clear();
         self.loop_damage.take();
     }
 
@@ -1301,6 +1308,8 @@ impl Scene {
         self.content_id = NEXT_SCENE_CONTENT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.last_advanced_at = None;
         self.shimmer_hold = std::time::Duration::ZERO;
+        self.step_hold = None;
+        self.lifted_quads.clear();
         self.loop_damage.take();
     }
 
@@ -1441,9 +1450,35 @@ impl Scene {
         self.advance_time_animations_at(TIME_ANIMATION_EPOCH.elapsed());
     }
 
+    /// Whether every looping animation of this finished scene is a quad's.
+    fn only_quads_loop(&self) -> bool {
+        self.animated_monochrome_sprites.is_empty()
+            && self.rotating_monochrome_sprites.is_empty()
+            && self.animated_subpixel_sprites.is_empty()
+    }
+
+    /// When the next opacity cycle steps, if stepping is all this scene's
+    /// animated quads do. A present asked for then shows the new step.
+    fn sample_step_hold(&self) -> Option<std::time::Duration> {
+        // Enough to land past the step despite the frame loop's own slack and
+        // the rounding of the phase.
+        const PAST_THE_STEP: std::time::Duration = std::time::Duration::from_millis(3);
+        self.animated_quads.iter()
+            .map(|&index| {
+                let animation = self.quads[index as usize].background.time_animation();
+                let animation = self.quad_animations.get((animation as usize).wrapping_sub(1))?;
+                animation.offset.is_none().then_some(animation.opacity)??.until_next_step()
+            })
+            .try_fold(None, |soonest: Option<std::time::Duration>, hold| {
+                let hold = hold? + PAST_THE_STEP;
+                Some(Some(soonest.map_or(hold, |soonest| soonest.min(hold))))
+            })
+            .flatten()
+    }
+
     pub(crate) fn animation_frame_interval(&self) -> Option<std::time::Duration> {
         if !self.animated_quads.is_empty() {
-            return None;
+            return self.step_hold.filter(|_| self.only_quads_loop());
         }
         if !self.animated_monochrome_sprites.is_empty() || !self.animated_subpixel_sprites.is_empty() {
             return (self.rotating_monochrome_sprites.is_empty() && !self.shimmer_hold.is_zero())
@@ -1503,6 +1538,7 @@ impl Scene {
         if !self.animated_monochrome_sprites.is_empty() || !self.animated_subpixel_sprites.is_empty() {
             self.advance_shimmers(crate::elements::shimmer_elapsed(now));
         }
+        self.step_hold = self.sample_step_hold();
         for &index in &self.animated_quads {
             let quad = &mut self.quads[index as usize];
             let animation_id = quad.background.time_animation();
@@ -1579,6 +1615,126 @@ impl Scene {
             transitions: self.transitions.len(),
             moving: self.offset_quads.len(),
         }
+    }
+
+    /// Takes the quads that blink out of this scene, for a platform that shows
+    /// them itself above the window and switches them on and off without
+    /// another present. Until [`Self::restore_lifted_quads`] the scene draws
+    /// what is beneath them, and [`Self::lifted_quads`] says what to show.
+    ///
+    /// All or nothing, and only when nothing else in the scene still animates:
+    /// a window that presents anyway gains nothing. Each quad has to be one
+    /// opaque rectangle of whole device pixels with nothing painted over it,
+    /// so that showing it above everything gives the pixels drawing it would.
+    /// Returns whether the quads were taken out.
+    pub fn lift_stepped_quads(&mut self) -> bool {
+        self.restore_lifted_quads();
+        let settled = self.transitioned.is_empty()
+            || self.transitions_end_at
+                .is_none_or(|end| self.last_advanced_at.is_some_and(|at| at >= end));
+        if self.step_hold.is_none() || !settled || !self.only_quads_loop() {
+            return false;
+        }
+        for position in 0..self.animated_quads.len() {
+            let Some(lifted) = self.liftable_quad(self.animated_quads[position]) else {
+                self.lifted_quads.clear();
+                return false;
+            };
+            self.lifted_quads.push(lifted);
+        }
+        for lifted in &self.lifted_quads {
+            let background = &mut self.quads[lifted.index as usize].background;
+            *background = background.opacity(0.0);
+        }
+        !self.lifted_quads.is_empty()
+    }
+
+    /// The quads [`Self::lift_stepped_quads`] took out of this scene.
+    pub fn lifted_quads(&self) -> &[LiftedQuad] {
+        &self.lifted_quads
+    }
+
+    /// Puts the lifted quads back as they were.
+    pub fn restore_lifted_quads(&mut self) {
+        for lifted in self.lifted_quads.drain(..) {
+            self.quads[lifted.index as usize].background = lifted.painted;
+        }
+    }
+
+    fn liftable_quad(&self, index: u32) -> Option<LiftedQuad> {
+        let quad = &self.quads[index as usize];
+        let animation = quad.background.time_animation();
+        let animation = self.quad_animations.get((animation as usize).wrapping_sub(1))?;
+        let cycle = animation.opacity.filter(|_| animation.offset.is_none())?;
+        let mut color = animation.background.as_solid()?;
+        let transition = quad.background.time_transition();
+        if transition != 0 {
+            color.a *= self.transition_states.get(transition as usize - 1)?.1;
+        }
+        let plain = color.a >= 1.0
+            && !quad.background.is_glass_content()
+            && quad.border_widths == Edges::default()
+            && !quad.has_rounded_corners()
+            && cycle.steps()?.iter().all(|&(_, opacity)| opacity == 0.0 || opacity == 1.0)
+            && core_is_fully_covered(quad, &self.rounded_clips);
+        let shown = quad.bounds.intersect(&quad.content_mask.bounds);
+        let edges = [shown.left(), shown.top(), shown.right(), shown.bottom()];
+        if !plain || shown.is_empty() || edges.iter().any(|edge| edge.0.fract() != 0.0)
+            || self.is_painted_over(index, &shown)
+        {
+            return None;
+        }
+        let [left, top, right, bottom] = edges.map(|edge| DevicePixels(edge.0 as i32));
+        Some(LiftedQuad {
+            index,
+            painted: quad.background,
+            bounds: Bounds::from_corners(crate::point(left, top), crate::point(right, bottom)),
+            color,
+            cycle,
+        })
+    }
+
+    /// Whether anything may be drawn over `area` after the quad at `index`.
+    /// Primitives of its own order count too: outside a layer they never
+    /// overlap it, and inside one some are drawn after it.
+    fn is_painted_over(&self, index: u32, area: &Bounds<ScaledPixels>) -> bool {
+        let order = self.quads[index as usize].order;
+        let covers = |at: DrawOrder, reach: Bounds<ScaledPixels>, mask: &ContentMask<ScaledPixels>| {
+            at >= order && reach.intersect(&mask.bounds).intersects(area)
+        };
+        // A transformed sprite can be drawn anywhere its mask lets it.
+        let sprite_reach = |bounds: Bounds<ScaledPixels>, transformation: &TransformationMatrix, mask: &ContentMask<ScaledPixels>| {
+            if *transformation == TransformationMatrix::unit() { bounds } else { mask.bounds }
+        };
+        self.shadows.iter().any(|shadow| {
+            let reach = if shadow.inset != 0 {
+                shadow.element_bounds
+            } else {
+                shadow.bounds.dilate(ScaledPixels(3.0 * shadow.blur_radius.0))
+            };
+            covers(shadow.order, reach, &shadow.content_mask)
+        })
+            || self.quads.iter().enumerate().any(|(other, quad)| {
+                other != index as usize && covers(quad.order, quad.bounds, &quad.content_mask)
+            })
+            || self.paths.iter().any(|path| covers(path.order, path.bounds, path.content_mask()))
+            || self.underlines.iter().any(|underline| {
+                covers(underline.order, underline.bounds, &underline.content_mask)
+            })
+            || self.monochrome_sprites.iter().any(|sprite| {
+                covers(sprite.order, sprite_reach(sprite.bounds, &sprite.transformation, &sprite.content_mask), &sprite.content_mask)
+            })
+            || self.subpixel_sprites.iter().any(|sprite| {
+                covers(sprite.order, sprite_reach(sprite.bounds, &sprite.transformation, &sprite.content_mask), &sprite.content_mask)
+            })
+            || self.polychrome_sprites.iter().any(|sprite| {
+                covers(sprite.order, sprite.bounds, &sprite.content_mask)
+            })
+            || self.surfaces.iter().any(|surface| {
+                covers(surface.order, surface.bounds, &surface.content_mask)
+            })
+            || self.backdrop_blurs.iter().any(|blur| covers(blur.order, blur.bounds, &blur.content_mask))
+            || self.native_views.iter().any(|view| covers(view.order, view.bounds, &view.content_mask))
     }
 
     /// Which finished frame this scene holds; see [`Self::content_id`]'s
@@ -4267,6 +4423,215 @@ mod tests {
         assert!((cycle.opacity_at(1.25) - 0.6).abs() < 1e-6);
     }
 
+    fn blinking_caret(cycle: OpacityCycle, change: impl FnOnce(&mut Quad)) -> Scene {
+        let mut scene = Scene::default();
+        let mut quad = caret_quad();
+        change(&mut quad);
+        scene.insert_opacity_cycled_quad(quad, cycle);
+        scene
+    }
+
+    fn caret_quad() -> Quad {
+        Quad {
+            bounds: scaled_bounds(10., 10., 3., 18.),
+            content_mask: ContentMask { bounds: scaled_bounds(0., 0., 100., 100.) },
+            background: Background::from(crate::white()),
+            ..Default::default()
+        }
+    }
+
+    fn scaled_bounds(x: f32, y: f32, width: f32, height: f32) -> Bounds<ScaledPixels> {
+        Bounds::new(
+            point(ScaledPixels(x), ScaledPixels(y)),
+            crate::size(ScaledPixels(width), ScaledPixels(height)),
+        )
+    }
+
+    fn lifts(mut scene: Scene) -> bool {
+        scene.finish();
+        scene.advance_time_animations();
+        let painted = scene.quads.clone();
+        let lifted = scene.lift_stepped_quads();
+        assert_eq!(scene.lift_stepped_quads(), lifted, "lifting again starts over");
+        assert_eq!(lifted, !scene.lifted_quads().is_empty());
+        for quad in &scene.quads {
+            if quad.background.time_animation() != 0 && lifted {
+                assert!(quad.background.is_transparent(), "a lifted quad is not drawn as well");
+            }
+        }
+        scene.restore_lifted_quads();
+        assert_eq!(scene.quads, painted, "the scene is as it was after the present");
+        assert!(scene.lifted_quads().is_empty());
+        lifted
+    }
+
+    #[test]
+    fn a_blink_starts_visible_and_hides_after_its_interval() {
+        let interval = std::time::Duration::from_millis(500);
+        let epoch = *TIME_ANIMATION_EPOCH;
+        let since = epoch + std::time::Duration::from_millis(1_300);
+        let blink = OpacityCycle::blink(interval, since);
+        let at = |milliseconds: u64| {
+            blink.opacity_at(1.3 + milliseconds as f32 / 1000. + blink.phase)
+        };
+        for (milliseconds, opacity) in [(1, 1.), (499, 1.), (501, 0.), (999, 0.), (1_001, 1.), (1_501, 0.)] {
+            assert_eq!(at(milliseconds), opacity, "{milliseconds} ms after it became visible");
+        }
+        // The first animation of a process can have started before the clock.
+        if let Some(earlier) = epoch.checked_sub(std::time::Duration::from_millis(300)) {
+            let blink = OpacityCycle::blink(interval, earlier);
+            assert_eq!(blink.opacity_at(0.1 + blink.phase), 1.0, "400 ms after it became visible");
+            assert_eq!(blink.opacity_at(0.3 + blink.phase), 0.0, "600 ms after it became visible");
+        }
+        assert_eq!(blink.steps().as_deref(), Some(&[(0.0, 1.0), (0.5, 0.0)][..]));
+        assert_eq!(blink, OpacityCycle::blink(interval, since), "drawn again, it is the same blink");
+        assert_eq!(
+            OpacityCycle::new(interval, [(0.0, 1.0), (0.5, 0.2), (0.75, 0.2), (1.0, 1.0)]).steps(),
+            None,
+            "a fade has no steps"
+        );
+        // Not a blink, and no division by its period either.
+        assert_eq!(OpacityCycle::blink(std::time::Duration::ZERO, since).current_opacity(), 1.0);
+    }
+
+    /// A scene that only blinks asks for its next frame when the blink steps,
+    /// and a fade beside it brings back the usual rate.
+    #[test]
+    fn a_blinking_scene_waits_for_the_next_step() {
+        let hour = std::time::Duration::from_secs(3600);
+        let blink = OpacityCycle::blink(hour, gpui_scheduler::Instant::now());
+        let short = OpacityCycle::blink(hour / 120, gpui_scheduler::Instant::now());
+        let interval = |cycles: &[OpacityCycle]| {
+            let mut scene = Scene::default();
+            for cycle in cycles {
+                scene.insert_opacity_cycled_quad(opaque_quad(), *cycle);
+            }
+            scene.finish();
+            assert_eq!(scene.animation_frame_interval(), None, "nothing was sampled yet");
+            scene.advance_time_animations();
+            scene.animation_frame_interval()
+        };
+        let longest = std::time::Duration::from_secs(61);
+        assert!(interval(&[blink]).is_some_and(|hold| hold < longest), "a wake has to be bounded");
+        assert!(interval(&[blink, short]).is_some_and(|hold| hold <= hour / 120 + std::time::Duration::from_millis(3)));
+        let fade = OpacityCycle::new(hour, [(0.0, 1.0), (0.5, 0.2), (0.75, 0.2), (1.0, 1.0)]);
+        assert_eq!(interval(&[blink, fade]), None);
+    }
+
+    #[test]
+    fn a_caret_is_lifted_only_when_showing_it_on_top_changes_nothing() {
+        let blink = OpacityCycle::blink(std::time::Duration::from_millis(500), gpui_scheduler::Instant::now());
+        let caret = || blinking_caret(blink, |_| {});
+        let over = scaled_bounds(8., 8., 10., 10.);
+        let unclipped = ContentMask { bounds: scaled_bounds(0., 0., 100., 100.) };
+        let glyph = |bounds| MonochromeSprite { bounds, content_mask: unclipped, ..shimmering_glyph(0) };
+
+        assert!(lifts(caret()));
+
+        let mut scene = Scene::default();
+        scene.insert_primitive(glyph(over));
+        scene.insert_opacity_cycled_quad(caret_quad(), blink);
+        assert!(lifts(scene), "painted after a glyph it touches");
+
+        let covered: [(&str, fn(&mut Scene, MonochromeSprite, Bounds<ScaledPixels>)); 4] = [
+            ("a glyph", |scene, glyph, _| scene.insert_primitive(glyph)),
+            ("a quad", |scene, glyph, over| {
+                scene.insert_primitive(Quad { bounds: over, content_mask: glyph.content_mask, ..opaque_quad() });
+            }),
+            ("a blur", |scene, glyph, over| {
+                scene.insert_backdrop_blur(BackdropBlur { bounds: over, content_mask: glyph.content_mask, ..unit_backdrop_blur() });
+            }),
+            ("a shadow's soft edge", |scene, glyph, _| {
+                let bounds = scaled_bounds(20., 10., 20., 20.);
+                scene.insert_primitive(Shadow {
+                    order: 0, blur_radius: ScaledPixels(4.), bounds, corner_radii: Corners::default(),
+                    content_mask: glyph.content_mask, color: crate::black(), element_bounds: bounds,
+                    element_corner_radii: Corners::default(), inset: 0, pad: 0, rounded_clip: 0, clip_padding: 0,
+                });
+            }),
+        ];
+        for (what, cover) in covered {
+            let mut scene = caret();
+            cover(&mut scene, glyph(over), over);
+            assert!(!lifts(scene), "{what} over it");
+        }
+
+        let mut scene = caret();
+        scene.insert_primitive(glyph(scaled_bounds(40., 8., 10., 10.)));
+        assert!(lifts(scene), "a glyph beside it");
+
+        // Inside a layer a glyph is drawn over every quad, whichever came first.
+        let mut scene = Scene::default();
+        scene.push_layer(scaled_bounds(0., 0., 100., 100.));
+        scene.insert_primitive(glyph(over));
+        scene.insert_opacity_cycled_quad(caret_quad(), blink);
+        scene.pop_layer();
+        assert!(!lifts(scene), "a glyph in its layer");
+    }
+
+    #[test]
+    fn a_caret_a_layer_cannot_match_is_drawn() {
+        let now = gpui_scheduler::Instant::now();
+        let blink = OpacityCycle::blink(std::time::Duration::from_millis(500), now);
+        let refused: [(&str, fn(&mut Quad)); 6] = [
+            ("translucent", |quad| quad.background = Background::from(crate::white().opacity(0.5))),
+            ("rounded", |quad| quad.corner_radii = Corners::all(ScaledPixels(1.))),
+            ("bordered", |quad| quad.border_widths.left = ScaledPixels(1.)),
+            ("between pixels", |quad| quad.bounds.origin.x = ScaledPixels(10.5)),
+            ("clipped between pixels", |quad| quad.content_mask.bounds.size.height = ScaledPixels(20.5)),
+            ("glass content", |quad| quad.background = quad.background.glass_content()),
+        ];
+        for (what, change) in refused {
+            assert!(!lifts(blinking_caret(blink, change)), "{what}");
+        }
+        let fade = OpacityCycle::new(std::time::Duration::from_secs(1), [(0.0, 1.0), (0.5, 0.0), (0.5, 1.0), (1.0, 1.0)]);
+        assert!(!lifts(blinking_caret(fade, |_| {})), "fading");
+        let dim = OpacityCycle::new(std::time::Duration::from_secs(1), [(0.0, 1.0), (0.5, 1.0), (0.5, 0.4), (1.0, 0.4)]);
+        assert!(!lifts(blinking_caret(dim, |_| {})), "stepping to translucent");
+
+        let mut scene = blinking_caret(blink, |_| {});
+        let animation = scene.push_shimmer_animation(ShimmerAnimation {
+            band_start: 0., travel: 10., period: std::time::Duration::from_secs(1), hold: 0.0,
+        });
+        scene.insert_primitive(MonochromeSprite {
+            bounds: scaled_bounds(40., 40., 10., 10.),
+            content_mask: ContentMask { bounds: scaled_bounds(0., 0., 100., 100.) },
+            ..shimmering_glyph(animation)
+        });
+        assert!(!lifts(scene), "the window presents for a shimmer anyway");
+
+        let mut scene = blinking_caret(blink, |_| {});
+        scene.insert_transitioned_quad(opaque_quad(), rolling_in(now + std::time::Duration::from_secs(3600)).transition, 1.0);
+        assert!(!lifts(scene), "a transition is still to land");
+
+        // Rounded clips count only where they cut into it.
+        for (left, lifted) in [(0., false), (30., true)] {
+            let mut scene = Scene::default();
+            scene.rounded_clips.push(RoundedClipNode {
+                bounds: scaled_bounds(0., 0., 100., 100.),
+                corner_radii: Corners::all(ScaledPixels(20.)),
+                ..Default::default()
+            });
+            scene.current_rounded_clip = 1;
+            let bounds = scaled_bounds(left, 2., 3., 18.);
+            scene.insert_opacity_cycled_quad(
+                Quad { bounds, content_mask: ContentMask { bounds }, ..caret_quad() },
+                blink,
+            );
+            assert_eq!(lifts(scene), lifted, "at {left} under a rounded clip");
+        }
+
+        let mut scene = blinking_caret(blink, |quad| quad.content_mask.bounds.size.height = ScaledPixels(20.));
+        scene.finish();
+        scene.advance_time_animations();
+        assert!(scene.lift_stepped_quads());
+        assert_eq!(
+            scene.lifted_quads()[0].bounds,
+            Bounds::new(point(DevicePixels(10), DevicePixels(10)), crate::size(DevicePixels(3), DevicePixels(10))),
+            "a clip along whole pixels cuts it"
+        );
+    }
+
     /// An animated quad may be solid now and translucent at the next present,
     /// which the opaque depth pass would paint as solid.
     #[test]
@@ -6267,6 +6632,61 @@ impl OpacityCycle {
         }
     }
 
+    /// Fully visible for `interval`, then hidden for as long, over and over,
+    /// becoming visible at `visible_since`: a text caret. A caret that moved
+    /// or was typed at starts again from then.
+    ///
+    /// A window that shows only cycles like this presents once per step, and
+    /// on platforms that can blink the quad themselves not even then.
+    pub fn blink(interval: std::time::Duration, visible_since: gpui_scheduler::Instant) -> Self {
+        let period = interval * 2;
+        let epoch = *TIME_ANIMATION_EPOCH;
+        let since_epoch = visible_since.saturating_duration_since(epoch).as_secs_f64()
+            - epoch.saturating_duration_since(visible_since).as_secs_f64();
+        let phase = if period.is_zero() { 0.0 } else { since_epoch / period.as_secs_f64() };
+        Self::new(period, [(0.0, 1.0), (0.5, 1.0), (0.5, 0.0), (1.0, 0.0)])
+            .phase((-phase).rem_euclid(1.0) as f32)
+    }
+
+    /// How long one run through the cycle takes.
+    pub fn period(&self) -> std::time::Duration {
+        self.period
+    }
+
+    /// Where this cycle is now, in `0..1`.
+    pub fn current_phase(&self) -> f32 {
+        (time_animation_phase(self.period) + self.phase).rem_euclid(1.0)
+    }
+
+    /// The opacities a cycle that only ever jumps holds, each with the phase
+    /// it starts at, from phase zero. `None` for one that also fades.
+    pub fn steps(&self) -> Option<smallvec::SmallVec<[(f32, f32); 4]>> {
+        let mut steps = smallvec::smallvec![(0.0, self.keyframes[0].1)];
+        for pair in self.keyframes.windows(2) {
+            let ((start, from), (end, to)) = (pair[0], pair[1]);
+            if from != to {
+                if end > start {
+                    return None;
+                }
+                steps.push((end, to));
+            }
+        }
+        Some(steps)
+    }
+
+    /// Until this cycle's opacity next jumps, or `None` for one that fades.
+    fn until_next_step(&self) -> Option<std::time::Duration> {
+        // Bounds the wake for a cycle that never changes.
+        const LONGEST: std::time::Duration = std::time::Duration::from_secs(60);
+        let steps = self.steps()?;
+        if steps.len() < 2 || self.period.is_zero() {
+            return Some(LONGEST);
+        }
+        let phase = self.current_phase();
+        let next = steps.iter().map(|step| step.0).find(|&start| start > phase).unwrap_or(1.0);
+        Some(self.period.mul_f64(f64::from(next - phase)).min(LONGEST))
+    }
+
     /// Offsets this cycle by a fraction of its period, so several quads can
     /// run the same curve out of step.
     pub fn phase(mut self, phase: f32) -> Self {
@@ -6293,7 +6713,7 @@ impl OpacityCycle {
 
     /// Opacity now, on the clock every time-animated primitive shares.
     pub fn current_opacity(&self) -> f32 {
-        self.opacity_at(time_animation_phase(self.period) + self.phase)
+        self.opacity_at(self.current_phase())
     }
 }
 
@@ -6537,6 +6957,21 @@ pub(crate) struct QuadAnimation {
     pub offset: Option<ScaledOffsetCycle>,
     pub background: Background,
     pub border_color: Hsla,
+}
+
+/// A blinking quad that a platform shows itself; see
+/// [`crate::PlatformWindow::shows_lifted_quads`].
+#[derive(Copy, Clone, Debug)]
+pub struct LiftedQuad {
+    /// Where it is in the scene, and its background there.
+    index: u32,
+    painted: Background,
+    /// The device pixels it fills, with its clip applied.
+    pub bounds: Bounds<DevicePixels>,
+    /// Its color, which is opaque.
+    pub color: Hsla,
+    /// When it is visible: every step is at opacity 0 or 1.
+    pub cycle: OpacityCycle,
 }
 
 /// A repeating move out to a peak offset and back: a raised cosine over the

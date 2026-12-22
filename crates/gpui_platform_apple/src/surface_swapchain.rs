@@ -19,7 +19,8 @@
 //!   which tracks the texture on the renderer's single queue.
 
 use anyhow::{Context as _, Result};
-use gpui::{DevicePixels, Size};
+use crate::blinking_layers::BlinkingLayers;
+use gpui::{DevicePixels, LiftedQuad, Size};
 use objc2::{rc::Retained, runtime::{AnyObject, ProtocolObject}};
 use objc2_core_foundation::{CFDictionary, CFRetained, CFString, CFType, kCFBooleanTrue};
 use objc2_core_graphics::{CGColorSpace, kCGColorSpaceDisplayP3, kCGColorSpaceSRGB};
@@ -48,7 +49,7 @@ pub(crate) const SURFACE_IDLE_AFTER: Duration = Duration::from_millis(1500);
 /// Which frame a surface holds.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(crate) struct HeldFrame {
-    pub(crate) upload_generation: Option<u64>,
+    pub(crate) reuse_generation: Option<u64>,
     pub(crate) content_id: u64,
     /// When the scene's time animations were advanced for it, which says
     /// where its transitions drew what they carry.
@@ -72,6 +73,7 @@ pub(crate) struct AcquiredSurface {
 
 pub(crate) struct SurfaceSwapchain {
     layer: Retained<CALayer>,
+    blinking: BlinkingLayers,
     use_display_p3: bool,
     size: Size<DevicePixels>,
     surfaces: Vec<WindowSurface>,
@@ -93,6 +95,7 @@ impl SurfaceSwapchain {
         );
         Self {
             layer,
+            blinking: BlinkingLayers::new(use_display_p3),
             use_display_p3,
             size: Size::default(),
             surfaces: Vec::new(),
@@ -105,6 +108,11 @@ impl SurfaceSwapchain {
 
     pub(crate) fn layer(&self) -> &Retained<CALayer> {
         &self.layer
+    }
+
+    /// Whether [`Self::present`] can show lifted quads.
+    pub(crate) fn shows_lifted_quads(&self) -> bool {
+        self.blinking.is_available()
     }
 
     pub(crate) fn size(&self) -> Size<DevicePixels> {
@@ -231,18 +239,26 @@ impl SurfaceSwapchain {
 
     /// Shows `acquired`, which holds `held` once the GPU is done. Its command
     /// buffer has to be scheduled by now; see the module's safety note.
-    pub(crate) fn present(&mut self, acquired: AcquiredSurface, held: HeldFrame, now: Instant) {
+    /// `lifted` are the quads left out of the frame, which appear above it at
+    /// the same moment.
+    pub(crate) fn present(
+        &mut self,
+        acquired: AcquiredSurface,
+        held: HeldFrame,
+        lifted: &[LiftedQuad],
+        now: Instant,
+    ) {
         let surface = &mut self.surfaces[acquired.index];
         surface.held = Some(held);
         surface.presented_at = Some(now);
         self.front = Some(acquired.index);
-        self.show(acquired.index);
+        self.show(acquired.index, lifted);
         if self.surfaces.len() > MAX_SURFACES {
             self.trim_excess();
         }
     }
 
-    fn show(&self, index: usize) {
+    fn show(&mut self, index: usize, lifted: &[LiftedQuad]) {
         #[cfg(test)]
         if self.detached {
             return;
@@ -255,6 +271,7 @@ impl SurfaceSwapchain {
         // SAFETY: An IOSurface is a documented kind of layer contents on macOS, and the layer
         // retains it.
         unsafe { self.layer.setContents(Some(contents)) };
+        self.blinking.show(lifted, &self.layer, self.size);
         CATransaction::commit();
     }
 
@@ -365,7 +382,7 @@ mod tests {
     const SIZE: Size<DevicePixels> = Size { width: DevicePixels(200), height: DevicePixels(120) };
 
     fn frame(content_id: u64) -> HeldFrame {
-        HeldFrame { upload_generation: None, content_id, advanced_at: None }
+        HeldFrame { reuse_generation: None, content_id, advanced_at: None }
     }
 
     fn swapchain() -> anyhow::Result<(SurfaceSwapchain, Retained<ProtocolObject<dyn MTLDevice>>)> {
@@ -387,7 +404,7 @@ mod tests {
             let acquired = swapchain.acquire(&device, false)?.context("a free surface")?;
             assert_ne!(Some(acquired.index), swapchain.front);
             assert_eq!(acquired.held, step.checked_sub(2).map(frame));
-            swapchain.present(acquired, frame(step), Instant::now());
+            swapchain.present(acquired, frame(step), &[], Instant::now());
             assert_eq!(swapchain.surfaces.len(), if step == 0 { 1 } else { 2 });
         }
         Ok(())
@@ -402,7 +419,7 @@ mod tests {
             let acquired = swapchain.acquire(&device, false)?.context("a free surface")?;
             // Stands in for the window server's use of it.
             swapchain.surfaces[acquired.index].surface.increment_use_count();
-            swapchain.present(acquired, frame(step), Instant::now());
+            swapchain.present(acquired, frame(step), &[], Instant::now());
         }
         assert_eq!(swapchain.surfaces.len(), MAX_SURFACES);
         assert_eq!(swapchain.waiting(), 2);
@@ -410,7 +427,7 @@ mod tests {
 
         let required = swapchain.acquire(&device, true)?.context("a surface made for the frame")?;
         assert_eq!(required.held, None);
-        swapchain.present(required, frame(3), Instant::now());
+        swapchain.present(required, frame(3), &[], Instant::now());
         assert_eq!(swapchain.surfaces.len(), MAX_SURFACES);
 
         let waiting = swapchain.surfaces.iter().position(|surface| surface.held == Some(frame(1)))
@@ -447,7 +464,7 @@ mod tests {
         for step in 0..2 {
             let acquired = swapchain.acquire(&device, false)?.context("a surface")?;
             let expected: *const IOSurfaceRef = &*swapchain.surfaces[acquired.index].surface;
-            swapchain.present(acquired, frame(step), Instant::now());
+            swapchain.present(acquired, frame(step), &[], Instant::now());
             // SAFETY: Reading the contents a layer retains.
             let contents = unsafe { swapchain.layer.contents() }.context("layer contents")?;
             assert_eq!(Retained::as_ptr(&contents).cast::<IOSurfaceRef>(), expected);
@@ -462,7 +479,7 @@ mod tests {
         let (mut swapchain, device) = swapchain()?;
         for step in 0..2 {
             let acquired = swapchain.acquire(&device, false)?.context("a free surface")?;
-            swapchain.present(acquired, frame(step), Instant::now());
+            swapchain.present(acquired, frame(step), &[], Instant::now());
         }
         assert_eq!(swapchain.acquire(&device, false)?.context("a free surface")?.held, Some(frame(0)));
         assert_eq!(swapchain.acquire(&device, false)?.context("a free surface")?.held, None);
@@ -476,7 +493,7 @@ mod tests {
         let start = Instant::now();
         for step in 0..2 {
             let acquired = swapchain.acquire(&device, false)?.context("a free surface")?;
-            swapchain.present(acquired, frame(step), start);
+            swapchain.present(acquired, frame(step), &[], start);
         }
         assert!(swapchain.has_spares());
         swapchain.trim(start + SURFACE_IDLE_AFTER / 2);
@@ -488,7 +505,7 @@ mod tests {
         assert_eq!(swapchain.surfaces[0].held, Some(frame(1)));
 
         let acquired = swapchain.acquire(&device, false)?.context("a free surface")?;
-        swapchain.present(acquired, frame(2), start);
+        swapchain.present(acquired, frame(2), &[], start);
         swapchain.release();
         assert!(swapchain.is_released());
         assert_eq!(swapchain.surfaces.len(), 1);
