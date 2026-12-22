@@ -59,6 +59,8 @@ renames **Unreleased** to the version and date, and starts a new empty
 
 ### Added
 
+- gpui: `OpacityCycle::blink` describes a text caret for `Window::with_opacity_cycle`, so an input needs no timer to blink it. A window whose only animations are stepped cycles presents once per step.
+- gpui_platform_macos: A blinking quad that nothing covers is shown and blinked by the window server, so a window with only a caret blinking submits no frames.
 - gpui: `ParsedSvg::intrinsic_size` reports the document size before rasterization.
 - gpui: The optional `PlatformAtlas::glyph_generation` lets windows reuse glyph tiles across draws until an eviction.
 

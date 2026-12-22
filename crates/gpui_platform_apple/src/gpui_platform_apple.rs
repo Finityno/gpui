@@ -13,6 +13,8 @@ mod metal_atlas;
 pub mod metal_renderer;
 pub mod process_info;
 #[cfg(target_os = "macos")]
+mod blinking_layers;
+#[cfg(target_os = "macos")]
 mod surface_swapchain;
 
 #[cfg(feature = "font-kit")]

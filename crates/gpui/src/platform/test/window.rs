@@ -74,6 +74,9 @@ pub(crate) struct TestWindowState {
     /// `accept_frame_deadlines`; until then the request is declined, as on a
     /// platform without demand-driven frames.
     frame_deadlines: Option<Vec<gpui_scheduler::Instant>>,
+    /// How many lifted quads the last present carried, once the test has the
+    /// window show them; until then it leaves them to be drawn.
+    lifted_quads: Option<usize>,
     frame_scheduled: bool,
     frame_callback_pending: bool,
     queued_present_outcomes: VecDeque<PresentOutcome>,
@@ -190,6 +193,7 @@ impl TestWindow {
             request_frame_callback: None,
             frame_wake_count: Rc::new(Cell::new(0)),
             frame_deadlines: None,
+            lifted_quads: None,
             frame_scheduled: false,
             frame_callback_pending: false,
             queued_present_outcomes: VecDeque::new(),
@@ -461,6 +465,17 @@ impl TestWindow {
     /// Returns how many times this window's frame waker has been invoked.
     pub fn frame_wake_count(&self) -> usize {
         self.0.lock().frame_wake_count.get()
+    }
+
+    /// Has the window say that it shows lifted quads itself, as a platform
+    /// that can blink a caret does.
+    pub fn show_lifted_quads(&self) {
+        self.0.lock().lifted_quads.get_or_insert(0);
+    }
+
+    /// How many lifted quads the last present carried.
+    pub fn lifted_quads(&self) -> usize {
+        self.0.lock().lifted_quads.unwrap_or_default()
     }
 
     /// Makes `request_frame_at` succeed and record its deadlines, as a
@@ -757,6 +772,10 @@ impl PlatformWindow for TestWindow {
         }
     }
 
+    fn shows_lifted_quads(&self) -> bool {
+        self.0.lock().lifted_quads.is_some()
+    }
+
     fn set_interactive_until(&self, until: gpui_scheduler::Instant) {
         self.0.lock().interactive_until = Some(until);
     }
@@ -863,6 +882,9 @@ impl PlatformWindow for TestWindow {
             .pop_front()
             .unwrap_or_default();
         if outcome == PresentOutcome::Presented {
+            if let Some(lifted) = &mut self.0.lock().lifted_quads {
+                *lifted = scene.lifted_quads().len();
+            }
             self.draw(scene);
         }
         PresentReport {
