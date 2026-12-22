@@ -5,6 +5,7 @@ use objc2::{
     sel,
 };
 use objc2_foundation::{NSObject, NSObjectProtocol, NSRunLoop, NSRunLoopCommonModes};
+use objc2_quartz_core::CAFrameRateRange;
 pub use objc2_quartz_core::CADisplayLink;
 use std::cell::{Cell, RefCell};
 use std::time::{Duration, Instant};
@@ -43,6 +44,49 @@ impl DisplayLinkTarget {
     }
 }
 
+/// How often a running link ticks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum TickRate {
+    /// On every refresh of the display.
+    #[default]
+    EveryRefresh,
+    Sixty,
+    Thirty,
+}
+
+impl TickRate {
+    /// The slowest rate whose next tick, one period after this one, is not
+    /// late for a frame due in `wait`.
+    ///
+    /// A time animation says it is due 2 ms ahead of its period, so that a
+    /// tick a hair early still serves it, and that much is allowed for here.
+    fn for_wait(wait: Duration) -> Self {
+        const THIRTY_FROM: Duration = Duration::from_micros(30_800);
+        const SIXTY_FROM: Duration = Duration::from_micros(14_200);
+        if wait >= THIRTY_FROM {
+            Self::Thirty
+        } else if wait >= SIXTY_FROM {
+            Self::Sixty
+        } else {
+            Self::EveryRefresh
+        }
+    }
+
+    fn range(self) -> CAFrameRateRange {
+        let exactly = |rate| CAFrameRateRange {
+            minimum: rate,
+            maximum: rate,
+            preferred: rate,
+        };
+        match self {
+            // What `CAFrameRateRangeDefault` holds: no preference.
+            Self::EveryRefresh => exactly(0.0),
+            Self::Sixty => exactly(60.0),
+            Self::Thirty => exactly(30.0),
+        }
+    }
+}
+
 /// A main-run-loop `CADisplayLink` shared across Apple platforms (macOS 14+ and
 /// iOS/iPadOS).
 ///
@@ -52,6 +96,7 @@ impl DisplayLinkTarget {
 pub struct DisplayLink {
     link: Retained<CADisplayLink>,
     target: Retained<DisplayLinkTarget>,
+    rate: Cell<TickRate>,
     invalidated: Cell<bool>,
     _main_thread: MainThreadMarker,
 }
@@ -88,6 +133,7 @@ impl DisplayLink {
         Self {
             link,
             target,
+            rate: Cell::new(TickRate::EveryRefresh),
             invalidated: Cell::new(false),
             _main_thread: main_thread,
         }
@@ -115,6 +161,24 @@ impl DisplayLink {
         let paused = self.is_paused();
         self.link.invalidate();
         self.link = Self::attach(&self.target, paused, create);
+        self.rate.set(TickRate::EveryRefresh);
+    }
+
+    /// Slowing down takes effect from the last tick on, and speeding up within
+    /// a refresh, as if the link had been ticking on every one.
+    fn set_rate(&self, rate: TickRate) {
+        if self.rate.replace(rate) != rate {
+            self.link.setPreferredFrameRateRange(rate.range());
+        }
+    }
+
+    /// How long one refresh of the display takes, whatever the tick rate.
+    fn refresh_interval(&self) -> Duration {
+        const LONGEST: Duration = Duration::from_micros(16_667);
+        Duration::try_from_secs_f64(self.link.duration())
+            .ok()
+            .filter(|interval| !interval.is_zero() && *interval < LONGEST)
+            .unwrap_or(LONGEST)
     }
 
     /// Starts delivering vsync ticks for the main display on iOS/iPadOS.
@@ -170,11 +234,16 @@ struct FrameDemand {
     active: Cell<bool>,
     /// Whether GPUI asked for a frame since the current tick began.
     woken: Cell<bool>,
-    /// Whether GPUI has presented since the previous tick began.
-    presented: Cell<bool>,
+    /// When GPUI presented, if it has since the previous tick began.
+    presented_at: Cell<Option<Instant>>,
     /// The next frame's time, when it was asked for ahead and is too near to
     /// pause the link for. It counts as a wake that has yet to come.
     due: Cell<Option<Instant>>,
+    /// When the latest tick began.
+    ticked_at: Cell<Option<Instant>>,
+    /// Whether that tick is running its frame. What the link does next is
+    /// settled when it ends.
+    in_frame: Cell<bool>,
 }
 
 /// How long before a frame is due a tick may already serve it: what passes
@@ -184,7 +253,7 @@ const DUE_FRAME_SLACK: Duration = Duration::from_millis(1);
 impl FrameDemand {
     fn stop(&self) {
         self.active.set(false);
-        self.presented.set(false);
+        self.presented_at.set(None);
         self.due.set(None);
     }
 
@@ -193,14 +262,22 @@ impl FrameDemand {
         self.active.get()
     }
 
-    fn can_draw_early(&self) -> bool {
-        self.active.get() && !self.presented.get()
+    /// Whether the refresh `now` is in has had no present yet. A present is
+    /// taken to be this refresh's until the next tick, or, with ticks further
+    /// apart than refreshes, until one refresh has gone by.
+    fn can_draw_early(&self, now: Instant, refresh_interval: Duration) -> bool {
+        self.active.get()
+            && self.presented_at.get().is_none_or(|presented_at| {
+                now.saturating_duration_since(presented_at) >= refresh_interval
+            })
     }
 
-    fn begin_frame(&self) {
+    fn begin_frame(&self, now: Instant) {
         self.woken.set(false);
-        self.presented.set(false);
+        self.presented_at.set(None);
         self.due.set(None);
+        self.ticked_at.set(Some(now));
+        self.in_frame.set(true);
     }
 
     /// Whether the tick at `now` comes before the only frame asked for, and
@@ -213,9 +290,22 @@ impl FrameDemand {
                 .get()
                 .is_some_and(|due| now + DUE_FRAME_SLACK < due);
         if early {
-            self.presented.set(false);
+            self.presented_at.set(None);
+            self.ticked_at.set(Some(now));
         }
         early
+    }
+
+    /// The rate to tick at once a tick is over. Only a tick may slow the link:
+    /// the next one comes a period after it, so whether that is soon enough
+    /// for the frame that is due is known.
+    fn rate_after_tick(&self) -> TickRate {
+        match (self.woken.get(), self.due.get(), self.ticked_at.get()) {
+            (false, Some(due), Some(ticked_at)) => {
+                TickRate::for_wait(due.saturating_duration_since(ticked_at))
+            }
+            _ => TickRate::EveryRefresh,
+        }
     }
 
     fn wants_another_frame(&self) -> bool {
@@ -223,7 +313,7 @@ impl FrameDemand {
     }
 
     fn should_pause_after_frame(&self) -> bool {
-        !self.presented.get() && !self.wants_another_frame()
+        self.presented_at.get().is_none() && !self.wants_another_frame()
     }
 }
 
@@ -231,7 +321,10 @@ impl FrameDemand {
 /// that waking a paused link does not need to acquire a platform window lock.
 ///
 /// The link pauses after any tick in which GPUI neither presented nor asked for
-/// another frame, so an idle window receives no callbacks.
+/// another frame, so an idle window receives no callbacks. While all it has to
+/// serve are the steps of an animation, it ticks at their rate and not the
+/// display's: on a 120 Hz display most of a tick's cost is the system's own.
+/// Pausing it between steps instead costs more than it saves.
 pub struct DisplayLinkFrames {
     link: RefCell<DisplayLink>,
     demand: FrameDemand,
@@ -251,7 +344,7 @@ impl DisplayLinkFrames {
 
     pub fn resume(&self) {
         self.demand.active.set(true);
-        self.link.borrow().set_paused(false);
+        self.run_at_every_refresh();
     }
 
     pub fn stop(&self) {
@@ -271,9 +364,15 @@ impl DisplayLinkFrames {
     }
 
     pub fn wake(&self) {
-        if self.demand.wake() {
-            self.link.borrow().set_paused(false);
+        if self.demand.wake() && !self.demand.in_frame.get() {
+            self.run_at_every_refresh();
         }
+    }
+
+    fn run_at_every_refresh(&self) {
+        let link = self.link.borrow();
+        link.set_rate(TickRate::EveryRefresh);
+        link.set_paused(false);
     }
 
     pub fn has_pending_wake(&self) -> bool {
@@ -294,10 +393,10 @@ impl DisplayLinkFrames {
             return false;
         }
         self.demand.due.set(Some(due));
-        // Asked for by a frame drawn outside a tick, the link may be paused.
-        let link = self.link.borrow();
-        if link.is_paused() {
-            link.set_paused(false);
+        // Asked for by a frame drawn outside a tick, the link may be paused,
+        // or its next tick be late for the frame.
+        if !self.demand.in_frame.get() {
+            self.run_at_every_refresh();
         }
         true
     }
@@ -306,7 +405,11 @@ impl DisplayLinkFrames {
     /// next frame was asked for at a time that has not come. The link keeps
     /// running, so that the tick the frame falls on is not late.
     pub fn passes_over_tick(&self) -> bool {
-        self.demand.passes_over_tick(Instant::now())
+        let passes_over = self.demand.passes_over_tick(Instant::now());
+        if passes_over {
+            self.link.borrow().set_rate(self.demand.rate_after_tick());
+        }
+        passes_over
     }
 
     pub fn clear_pending_wake(&self) {
@@ -314,25 +417,31 @@ impl DisplayLinkFrames {
     }
 
     pub fn did_present(&self) {
-        self.demand.presented.set(true);
+        self.demand.presented_at.set(Some(Instant::now()));
     }
 
     /// Whether an input-triggered draw can present immediately without
     /// presenting more than once in the current refresh interval.
     pub fn can_draw_early(&self) -> bool {
-        self.demand.can_draw_early()
+        let refresh_interval = self.link.borrow().refresh_interval();
+        self.demand.can_draw_early(Instant::now(), refresh_interval)
     }
 
     pub fn begin_frame(&self) {
-        self.demand.begin_frame();
+        self.demand.begin_frame(Instant::now());
     }
 
     /// Ends a tick, pausing the link if GPUI neither presented nor asked for
     /// another frame while it ran. Returns whether it paused.
     pub fn end_frame(&self) -> bool {
+        self.demand.in_frame.set(false);
         let pause = self.demand.should_pause_after_frame();
+        let link = self.link.borrow();
         if pause {
-            self.link.borrow().set_paused(true);
+            link.set_paused(true);
+        } else {
+            link.set_rate(self.demand.rate_after_tick());
+            link.set_paused(false);
         }
         pause
     }
@@ -351,18 +460,21 @@ impl DisplayLinkFrames {
 mod tests {
     use super::*;
 
+    const REFRESH: Duration = Duration::from_micros(8_333);
+
     #[test]
     fn frames_pause_only_when_gpui_neither_presents_nor_asks_again() {
         let demand = FrameDemand::default();
+        let now = Instant::now();
 
-        demand.begin_frame();
-        demand.presented.set(true);
+        demand.begin_frame(now);
+        demand.presented_at.set(Some(now));
         assert!(
             !demand.should_pause_after_frame(),
             "a frame that presented keeps the link running"
         );
 
-        demand.begin_frame();
+        demand.begin_frame(now);
         demand.wake();
         assert!(
             !demand.should_pause_after_frame(),
@@ -370,20 +482,20 @@ mod tests {
         );
 
         demand.wake();
-        demand.begin_frame();
+        demand.begin_frame(now);
         assert!(
             demand.should_pause_after_frame(),
             "a wake before the tick was served by it"
         );
 
-        demand.presented.set(true);
-        demand.begin_frame();
+        demand.presented_at.set(Some(now));
+        demand.begin_frame(now);
         assert!(
             demand.should_pause_after_frame(),
             "a present before the tick, like an input-driven frame, was not this tick's"
         );
 
-        demand.begin_frame();
+        demand.begin_frame(now);
         assert!(
             demand.should_pause_after_frame(),
             "an idle tick pauses the link"
@@ -393,26 +505,25 @@ mod tests {
     #[test]
     fn ticks_before_a_frame_due_later_are_passed_over_unless_something_wakes() {
         let demand = FrameDemand::default();
+        let now = Instant::now();
         demand.active.set(true);
-        let start = Instant::now();
-        let refresh = Duration::from_micros(8_333);
-        let due = start + Duration::from_millis(31);
+        let due = now + Duration::from_millis(31);
 
-        demand.begin_frame();
-        demand.presented.set(true);
+        demand.begin_frame(now);
+        demand.presented_at.set(Some(now));
         demand.due.set(Some(due));
         assert!(!demand.should_pause_after_frame(), "the link runs on");
-        assert!(!demand.can_draw_early(), "this refresh already presented");
+        assert!(!demand.can_draw_early(now, REFRESH), "this refresh already presented");
 
-        assert!(demand.passes_over_tick(start + refresh));
+        assert!(demand.passes_over_tick(now + REFRESH));
         assert!(
-            demand.can_draw_early(),
+            demand.can_draw_early(now, REFRESH),
             "a tick passed over still opens the next refresh to a key press"
         );
-        assert!(demand.passes_over_tick(start + refresh * 2));
-        assert!(demand.passes_over_tick(start + refresh * 3));
+        assert!(demand.passes_over_tick(now + REFRESH * 2));
+        assert!(demand.passes_over_tick(now + REFRESH * 3));
         assert!(
-            !demand.passes_over_tick(start + refresh * 4),
+            !demand.passes_over_tick(now + REFRESH * 4),
             "the tick the frame falls on runs it"
         );
         assert!(
@@ -422,54 +533,141 @@ mod tests {
 
         demand.wake();
         assert!(
-            !demand.passes_over_tick(start + refresh),
+            !demand.passes_over_tick(now + REFRESH),
             "anything else that asks for a frame has the next tick"
         );
 
-        demand.begin_frame();
+        demand.begin_frame(now);
         assert!(
-            !demand.passes_over_tick(start + refresh),
+            !demand.passes_over_tick(now + REFRESH),
             "a frame forgets the time asked for before it"
         );
         assert!(demand.should_pause_after_frame());
 
         demand.due.set(Some(due));
         demand.stop();
-        assert!(!demand.passes_over_tick(start + refresh));
+        assert!(!demand.passes_over_tick(now + REFRESH));
+    }
+
+    /// The ticks an animation gets from `demand`, in refreshes since the
+    /// first, when each frame asks for the next `ahead` of it.
+    fn ticks_of_an_animation(ahead: Duration, refreshes: u32) -> Vec<(u32, bool)> {
+        let demand = FrameDemand::default();
+        demand.active.set(true);
+        let start = Instant::now();
+        let mut refresh = 0;
+        let mut ticks = Vec::new();
+        while refresh < refreshes {
+            let now = start + REFRESH * refresh;
+            let ran = !demand.passes_over_tick(now);
+            if ran {
+                demand.begin_frame(now);
+                demand.presented_at.set(Some(now));
+                demand.due.set(Some(now + ahead));
+                demand.in_frame.set(false);
+            }
+            ticks.push((refresh, ran));
+            refresh += match demand.rate_after_tick() {
+                TickRate::EveryRefresh => 1,
+                TickRate::Sixty => 2,
+                TickRate::Thirty => 4,
+            };
+        }
+        ticks
+    }
+
+    #[test]
+    fn an_animation_gets_a_tick_for_each_step_and_no_step_late() {
+        let slack = Duration::from_millis(2);
+        assert_eq!(
+            ticks_of_an_animation(Duration::from_micros(33_333) - slack, 12),
+            [(0, true), (4, true), (8, true)],
+            "30 steps a second are 30 ticks a second"
+        );
+        assert_eq!(
+            ticks_of_an_animation(Duration::from_micros(16_667) - slack, 6),
+            [(0, true), (2, true), (4, true)],
+            "and 60 are 60"
+        );
+        assert_eq!(
+            ticks_of_an_animation(Duration::from_millis(50), 12),
+            [(0, true), (4, false), (6, true), (10, false)],
+            "a step between two rates is on the refresh it would have been on"
+        );
+        assert_eq!(
+            ticks_of_an_animation(Duration::from_millis(8), 3),
+            [(0, true), (1, true), (2, true)],
+            "one on every refresh keeps every tick"
+        );
+    }
+
+    #[test]
+    fn a_wake_or_a_frame_already_due_has_the_link_tick_on_every_refresh() {
+        let demand = FrameDemand::default();
+        let now = Instant::now();
+        demand.active.set(true);
+        demand.begin_frame(now);
+        demand.due.set(Some(now + Duration::from_millis(31)));
+        assert_eq!(demand.rate_after_tick(), TickRate::Thirty);
+        demand.wake();
+        assert_eq!(demand.rate_after_tick(), TickRate::EveryRefresh);
+
+        demand.begin_frame(now);
+        demand.presented_at.set(Some(now));
+        assert_eq!(
+            demand.rate_after_tick(),
+            TickRate::EveryRefresh,
+            "a present with nothing asked for after it"
+        );
+    }
+
+    #[test]
+    fn a_key_pressed_between_slow_ticks_draws_at_once() {
+        let demand = FrameDemand::default();
+        let now = Instant::now();
+        demand.active.set(true);
+        demand.begin_frame(now);
+        demand.presented_at.set(Some(now));
+        assert!(!demand.can_draw_early(now + REFRESH / 2, REFRESH));
+        assert!(
+            demand.can_draw_early(now + REFRESH, REFRESH),
+            "the refresh the step was presented in is over, though the next tick is not here"
+        );
     }
 
     #[test]
     fn early_draws_cap_at_one_present_until_next_tick() {
         let demand = FrameDemand::default();
+        let now = Instant::now();
         assert!(
-            !demand.can_draw_early(),
+            !demand.can_draw_early(now, REFRESH),
             "an inactive link does not draw early"
         );
 
         demand.active.set(true);
         assert!(
-            demand.can_draw_early(),
+            demand.can_draw_early(now, REFRESH),
             "idle active window draws the first keypress immediately"
         );
 
-        demand.presented.set(true);
+        demand.presented_at.set(Some(now));
         assert!(
-            !demand.can_draw_early(),
+            !demand.can_draw_early(now, REFRESH),
             "a second keypress before vsync waits for the display-link tick"
         );
 
-        demand.begin_frame();
+        demand.begin_frame(now);
         assert!(
-            demand.can_draw_early(),
+            demand.can_draw_early(now, REFRESH),
             "the next vsync tick re-allows an early draw once idle"
         );
 
-        demand.presented.set(true);
+        demand.presented_at.set(Some(now));
         demand.stop();
-        assert!(!demand.can_draw_early());
+        assert!(!demand.can_draw_early(now, REFRESH));
         demand.active.set(true);
         assert!(
-            demand.can_draw_early(),
+            demand.can_draw_early(now, REFRESH),
             "stopping resets the presented flag"
         );
     }
