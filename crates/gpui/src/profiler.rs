@@ -21,7 +21,7 @@ use std::{
     time::Duration,
 };
 #[cfg(feature = "profiler")]
-use std::sync::atomic::AtomicU8;
+use std::{panic::Location, sync::atomic::AtomicU8};
 
 mod actions;
 #[cfg(feature = "profiler")]
@@ -841,6 +841,44 @@ fn clear_trace_buffers() {
         frames.timings.shrink_to_fit();
         frames.total_pushed = 0;
     }
+}
+
+/// The places that asked for the next frame, each once, in the order they
+/// first did. Usually one or two, and never more than there are such calls in
+/// the code.
+#[cfg(feature = "profiler")]
+#[derive(Default)]
+pub(crate) struct CausesOfFrame {
+    callers: SmallVec<[&'static Location<'static>; 8]>,
+}
+
+#[cfg(feature = "profiler")]
+impl CausesOfFrame {
+    pub(crate) fn add(&mut self, caller: &'static Location<'static>) {
+        // Compared by address first: the same line asks again and again.
+        if !self
+            .callers
+            .iter()
+            .any(|known| std::ptr::eq(*known, caller) || *known == caller)
+        {
+            self.callers.push(caller);
+        }
+    }
+}
+
+/// One place in the code that had a window draw frames.
+#[cfg(feature = "profiler")]
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub struct FrameCause {
+    /// The call to `notify`, `refresh` or `request_animation_frame`.
+    pub location: &'static Location<'static>,
+    /// How many frames it had a part in.
+    pub frames: u64,
+    /// How many of those nothing else asked for, and so would not have been
+    /// drawn without it.
+    pub only_cause: u64,
+    /// How long drawing the frames nothing else asked for took.
+    pub only_cause_draw_time: Duration,
 }
 
 /// Timing for a single drawn window frame.
@@ -1785,6 +1823,8 @@ pub struct WindowProfiler {
     /// inside it so far.
     nested_view_time: SmallVec<[Duration; 16]>,
     deferred_presents: u64,
+    /// Bounded by the lines of code that can ask for a frame.
+    frame_causes: FxHashMap<&'static Location<'static>, FrameCause>,
     #[cfg(test)]
     last_draw: Option<FrameTiming>,
 }
@@ -1827,6 +1867,7 @@ impl WindowProfiler {
             throttled_since_present: false,
             pending_frame: None,
             deferred_presents: 0,
+            frame_causes: FxHashMap::default(),
             #[cfg(test)]
             last_draw: None,
             refresh_interval: None,
@@ -2073,6 +2114,29 @@ impl WindowProfiler {
             events_per_frame_histogram: self.events_per_frame_histogram.clone(),
             mid_draw_events_dropped: self.mid_draw_events_dropped,
         }
+    }
+
+    /// Counts a drawn frame under each place that asked for it.
+    pub(crate) fn record_frame_causes(&mut self, causes: &CausesOfFrame, draw_duration: Duration) {
+        let only = causes.callers.len() == 1;
+        for &location in &causes.callers {
+            let cause = self.frame_causes.entry(location).or_insert(FrameCause {
+                location,
+                frames: 0,
+                only_cause: 0,
+                only_cause_draw_time: Duration::ZERO,
+            });
+            cause.frames += 1;
+            if only {
+                cause.only_cause += 1;
+                cause.only_cause_draw_time += draw_duration;
+            }
+        }
+    }
+
+    /// Every place that had this window draw, in no particular order.
+    pub fn frame_causes(&self) -> Vec<FrameCause> {
+        self.frame_causes.values().copied().collect()
     }
 
     /// Returns a snapshot of the current frame-duration histograms.
