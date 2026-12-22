@@ -293,7 +293,7 @@ fn has_palettes(cpal: Cpal<'_>) -> bool {
 }
 
 fn has_sbix_image(strike: &Strike, mut glyph: skrifa::GlyphId) -> bool {
-    // A duplicate bitmap can itself point to another duplicate. Bound cycles in bad fonts.
+    // A duplicate or mirrored bitmap can itself point to another one. Bound cycles in bad fonts.
     for _ in 0..10 {
         let Ok(Some(image)) = strike.glyph_data(glyph) else {
             return false;
@@ -303,7 +303,7 @@ fn has_sbix_image(strike: &Strike, mut glyph: skrifa::GlyphId) -> bool {
             return image.data().len() >= 24 && image.data().starts_with(b"\x89PNG\r\n\x1a\n");
         }
         let [hi, lo] = image.data() else { return false };
-        if image.graphic_type() != Tag::new(b"dupe") {
+        if ![Tag::new(b"dupe"), Tag::new(b"flip")].contains(&image.graphic_type()) {
             return false;
         }
         glyph = u16::from_be_bytes([*hi, *lo]).into();
@@ -426,20 +426,22 @@ mod tests {
     }
 
     #[test]
-    fn sbix_follows_duplicate_images_but_stops_on_cycles() {
-        // Three glyphs: a PNG header, a duplicate of it and a self-reference.
+    fn sbix_follows_duplicate_and_mirrored_images_but_stops_on_cycles() {
+        // Four glyphs: a PNG header, a duplicate of it, a self-reference and a mirrored duplicate.
         let mut bytes = vec![0, 16, 0, 72];
-        for offset in [20u32, 52, 62, 72] {
+        for offset in [24u32, 56, 66, 76, 86] {
             bytes.extend(offset.to_be_bytes());
         }
         bytes.extend(b"\0\0\0\0png ");
         bytes.extend(PNG_HEADER);
         bytes.extend(b"\0\0\0\0dupe\0\0");
         bytes.extend(b"\0\0\0\0dupe\0\x02");
-        let strike = Strike::read(bytes.as_slice().into(), 3).unwrap();
+        bytes.extend(b"\0\0\0\0flip\0\x01");
+        let strike = Strike::read(bytes.as_slice().into(), 4).unwrap();
         assert!(has_sbix_image(&strike, skrifa::GlyphId::new(0)));
         assert!(has_sbix_image(&strike, skrifa::GlyphId::new(1)));
         assert!(!has_sbix_image(&strike, skrifa::GlyphId::new(2)));
+        assert!(has_sbix_image(&strike, skrifa::GlyphId::new(3)));
     }
 
     #[test]

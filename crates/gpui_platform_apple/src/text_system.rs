@@ -1417,6 +1417,24 @@ mod tests {
         Ok(())
     }
 
+    /// A person running or walking to the right is the mirrored image of one facing left.
+    #[test]
+    fn mirrored_emoji_are_color_glyphs() -> anyhow::Result<()> {
+        let fonts = AppleTextSystem::new();
+        let font_id = fonts.font_id(&font("Helvetica"))?;
+        for text in [
+            "\u{1F3C3}",
+            "\u{1F3C3}\u{200D}\u{27A1}\u{FE0F}",
+            "\u{1F6B6}",
+            "\u{1F6B6}\u{200D}\u{27A1}\u{FE0F}",
+        ] {
+            let line = fonts.layout_line(text, px(16.0), &[FontRun { len: text.len(), font_id }]);
+            let glyphs = line.runs.iter().flat_map(|run| &run.glyphs).collect::<Vec<_>>();
+            assert!(!glyphs.is_empty() && glyphs.iter().all(|glyph| glyph.is_emoji), "{text}");
+        }
+        Ok(())
+    }
+
     #[test]
     fn sized_fonts_are_reused_without_merging_ligature_sizes() -> anyhow::Result<()> {
         use core_foundation::base::TCFType;
