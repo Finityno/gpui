@@ -21,8 +21,7 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # Pull requests only run the jobs their changed paths can affect. Pushes and
-  # the merge queue run everything.
+  # Classify the whole pull request or merge group. Pushes run everything.
   changes:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -43,18 +42,22 @@ jobs:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
         with:
           persist-credentials: false
-          # A pull request checks out its merge into the base branch, so the
-          # first parent is the base and the diff is the pull request's changes.
-          fetch-depth: 2
+          # A PR's base is its first parent. Allow room for several queued
+          # merges without fetching the repository's entire history.
+          fetch-depth: ${{ github.event_name == 'merge_group' && 12 || 2 }}
       - name: Classify changed paths
         id: classify
         shell: bash
         env:
           EVENT: ${{ github.event_name }}
+          GROUP_BASE: ${{ github.event.merge_group.base_sha }}
         run: |
           if [[ "$EVENT" == pull_request ]]; then
             git diff --name-only --no-renames -z HEAD^1 HEAD | .github/scripts/ci-changes.sh
+          elif [[ "$EVENT" == merge_group && -n "$GROUP_BASE" ]] && git cat-file -e "$GROUP_BASE^{commit}"; then
+            git diff --name-only --no-renames -z "$GROUP_BASE" HEAD | .github/scripts/ci-changes.sh
           else
+            # A multi-PR group's base may be outside the shallow checkout.
             .github/scripts/ci-changes.sh --all
           fi | tee -a "$GITHUB_OUTPUT"
 

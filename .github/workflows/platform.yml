@@ -220,7 +220,7 @@ jobs:
 
   ios-simulator:
     if: inputs.ios
-    name: iOS simulator app and native text input
+    name: iOS simulator app, unit tests and native text input
     runs-on: macos-26
     timeout-minutes: 45
     steps:
@@ -237,7 +237,7 @@ jobs:
             xcrun --sdk iphonesimulator metal --version
           fi
           rustup target add aarch64-apple-ios-sim
-      - name: Launch the example and run UIKit text input checks
+      - name: Launch the example and run unit tests and UIKit text input checks
         run: bash .github/scripts/ios-simulator-smoke.sh
       - name: Upload simulator diagnostics
         if: always()

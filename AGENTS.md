@@ -10,9 +10,12 @@ and `docs/`. For what we merge, read [CONTRIBUTING.md](CONTRIBUTING.md).
 - When a bug lives in a dependency (wgpu, Swash, cosmic-text, ...), fix or
   report it upstream rather than working around it in GPUI. If GPUI needs a
   workaround until the upstream fix ships, link the upstream issue next to it.
-- When renaming or removing public API, keep a `#[deprecated]` alias for a
-  release so applications can migrate. Put platform-specific helpers in the
-  platform crate, not in `gpui`.
+- When renaming or removing public API, keep a deprecated alias for one
+  release so applications can migrate. Every deprecation must specify
+  `#[deprecated(since = "X.Y.Z", note = "use … instead")]`. Use the first
+  release that ships the deprecation, not the removal version. For unreleased
+  changes, use the planned next version and verify it at release time.
+- Put platform-specific helpers in the platform crate, not in `gpui`.
 - Add a [release note fragment](release_notes/README.md) for changes that
   applications using GPUI could notice: public API, behavior, observable bug
   fixes, platform support. Include nontrivial migration steps in the same

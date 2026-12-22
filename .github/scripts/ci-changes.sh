@@ -60,7 +60,7 @@ classify() {
 
         # Manifests and build scripts are resolved and compiled on every
         # host, even for a crate whose source is gated to one platform.
-        crates/*/Cargo.toml | crates/*/build.rs) natives; platforms; test_workspace=true ;;
+        crates/*/Cargo.toml | crates/*/build.rs) natives; platforms ;;
 
         # These backends are gated at the crate root, so their source only
         # reaches the hosts and smokes that compile it.
@@ -74,7 +74,7 @@ classify() {
         # The visual tests run in visual.yml instead of on pull requests, but
         # Clippy still checks the crate on every host.
         crates/gpui_visual_tests/*) natives ;;
-        .github/workflows/visual.yml | .github/scripts/visual-baseline.sh) ;;
+        .github/workflows/visual.yml | .github/scripts/visual-*.sh) ;;
 
         # These backends also compile on the native hosts.
         crates/gpui_renderer_wgpu/*) natives; linux=true web=true ;;
@@ -110,7 +110,8 @@ classify() {
     esac
 
     case "$path" in
-        crates/*/Cargo.toml | crates/*/build.rs | crates/gpui_visual_tests/*) ;;
+        crates/*/Cargo.toml | crates/*/build.rs) test_workspace=true ;;
+        crates/gpui_visual_tests/*) ;;
         crates/*/*)
             path="${path#crates/}"
             test_crates+=("${path%%/*}")

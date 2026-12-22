@@ -1,8 +1,7 @@
 use crate::{
-    AppleActivity, AppleDispatcher, BoolExt, MacDisplay, MacKeyboardLayout, MacKeyboardMapper,
-    MacWindow, NSStringExt, events::key_to_menu_equivalent, main_thread_marker, ns_string,
-    pasteboard::Pasteboard, renderer, set_active_window_cursor_style,
-    system_notifications::NotificationCommand,
+    AppleActivity, AppleDispatcher, BoolExt, MacDisplay, MacKeyboardLayout, MacWindow, NSStringExt,
+    events::key_to_menu_equivalent, main_thread_marker, ns_string, pasteboard::Pasteboard,
+    renderer, set_active_window_cursor_style, system_notifications::NotificationCommand,
 };
 use anyhow::{Context as _, anyhow};
 use block2::RcBlock;
@@ -14,8 +13,8 @@ use gpui::{
     Action, ActivationPolicy, ActivityGuard, AnyWindowHandle, ClipboardItem,
     CursorStyle, ForegroundExecutor, GraphicalEnvironment, KeyContext, KeybindingKeystroke, Keymap,
     Menu, MenuItem,
-    OsMenu, OwnedMenu, PathPromptOptions, Platform, PlatformDisplay, PlatformKeyboardLayout,
-    PlatformKeyboardMapper, PlatformTextSystem, PlatformWindow, PowerMode, Result, SystemMenuType,
+    OsMenu, PathPromptOptions, Platform, PlatformDisplay, PlatformKeyboardLayout,
+    PlatformTextSystem, PlatformWindow, PowerMode, Result, SystemMenuType,
     Task, ThermalState, WindowAppearance, WindowKind, WindowParams, WindowingRequest,
     popup::PopupNotSupportedError,
 };
@@ -187,12 +186,11 @@ pub(crate) struct MacPlatformState {
     menu_command: Option<Box<dyn FnMut(&dyn Action)>>,
     validate_menu_command: Option<Box<dyn FnMut(&dyn Action) -> bool>>,
     will_open_menu: Option<Box<dyn FnMut()>>,
-    menu_actions: Vec<Box<dyn Action>>,
+    /// Each menu item's action and whether the item is disabled, indexed by the item's tag.
+    menu_actions: Vec<(Box<dyn Action>, bool)>,
     open_urls: Option<Box<dyn FnMut(Vec<String>)>>,
     finish_launching: Option<Box<dyn FnOnce()>>,
     dock_menu: Option<Retained<NSMenu>>,
-    menus: Option<Vec<OwnedMenu>>,
-    keyboard_mapper: Rc<MacKeyboardMapper>,
     /// Mirrors `[NSCursor setHiddenUntilMouseMoves:]` state, which AppKit doesn't expose.
     cursor_visible: Arc<AtomicBool>,
     system_notifications: crate::system_notifications::SystemNotificationState,
@@ -232,9 +230,6 @@ impl MacPlatform {
             Arc::new(gpui::NoopTextSystem::new())
         };
 
-        let keyboard_layout = MacKeyboardLayout::new();
-        let keyboard_mapper = Rc::new(MacKeyboardMapper::new(keyboard_layout.id()));
-
         let state = Mutex::new(MacPlatformState {
             headless,
             activation_policy: ActivationPolicy::Regular,
@@ -260,8 +255,6 @@ impl MacPlatform {
             on_system_sleep: None,
             on_system_wake: None,
             system_power_observers_registered: false,
-            menus: None,
-            keyboard_mapper,
             cursor_visible: Arc::new(AtomicBool::new(true)),
             system_notifications: crate::system_notifications::SystemNotificationState::new(),
         });
@@ -270,9 +263,9 @@ impl MacPlatform {
 
     unsafe fn create_menu_bar(
         &self,
-        menus: &Vec<Menu>,
+        menus: &[Menu],
         delegate: *mut AnyObject,
-        actions: &mut Vec<Box<dyn Action>>,
+        actions: &mut Vec<(Box<dyn Action>, bool)>,
         keymap: &Keymap,
     ) -> Retained<NSMenu> {
         unsafe {
@@ -308,7 +301,7 @@ impl MacPlatform {
         &self,
         menu_items: Vec<MenuItem>,
         delegate: *mut AnyObject,
-        actions: &mut Vec<Box<dyn Action>>,
+        actions: &mut Vec<(Box<dyn Action>, bool)>,
         keymap: &Keymap,
     ) -> Retained<NSMenu> {
         unsafe {
@@ -406,7 +399,7 @@ impl MacPlatform {
         &self,
         item: &MenuItem,
         delegate: *mut AnyObject,
-        actions: &mut Vec<Box<dyn Action>>,
+        actions: &mut Vec<(Box<dyn Action>, bool)>,
         keymap: &Keymap,
     ) -> Retained<NSMenuItem> {
         unsafe {
@@ -442,7 +435,7 @@ impl MacPlatform {
 
                     let tag = actions.len() as NSInteger;
                     item.setTag(tag);
-                    actions.push(action.boxed_clone());
+                    actions.push((action.boxed_clone(), *disabled));
                     item
                 }
                 MenuItem::Submenu(Menu {
@@ -724,7 +717,7 @@ impl Platform for MacPlatform {
     }
 
     fn active_window(&self) -> Option<AnyWindowHandle> {
-        MacWindow::active_window()
+        MacWindow::active_window(self.1)
     }
 
     // Returns the windows ordered front-to-back, meaning that the active
@@ -1150,10 +1143,6 @@ impl Platform for MacPlatform {
         Box::new(MacKeyboardLayout::new())
     }
 
-    fn keyboard_mapper(&self) -> Rc<dyn PlatformKeyboardMapper> {
-        self.0.lock().keyboard_mapper.clone()
-    }
-
     fn app_path(&self) -> Result<PathBuf> {
         unsafe {
             let bundle: *mut AnyObject = msg_send![class!(NSBundle), mainBundle];
@@ -1164,21 +1153,16 @@ impl Platform for MacPlatform {
         }
     }
 
-    fn set_menus(&self, menus: Vec<Menu>, keymap: &Keymap) {
+    fn install_menus(&self, menus: &[Menu], keymap: &Keymap) {
         unsafe {
             let app: *mut AnyObject = msg_send![APP_CLASS, sharedApplication];
             let mut state = self.0.lock();
             let actions = &mut state.menu_actions;
             let delegate: *mut AnyObject = msg_send![app, delegate];
-            let menu = self.create_menu_bar(&menus, delegate, actions, keymap);
+            let menu = self.create_menu_bar(menus, delegate, actions, keymap);
             drop(state);
             let _: () = msg_send![app, setMainMenu: &*menu];
         }
-        self.0.lock().menus = Some(menus.into_iter().map(|menu| menu.owned()).collect());
-    }
-
-    fn get_menus(&self) -> Option<Vec<OwnedMenu>> {
-        self.0.lock().menus.clone()
     }
 
     fn set_dock_menu(&self, menu: Vec<MenuItem>, keymap: &Keymap) {
@@ -1433,8 +1417,6 @@ extern "C-unwind" fn will_terminate(this: &AnyObject, _: Sel, _: *mut AnyObject)
 extern "C-unwind" fn on_keyboard_layout_change(this: &AnyObject, _: Sel, _: *mut AnyObject) {
     let platform = unsafe { get_mac_platform(this) };
     let mut lock = platform.0.lock();
-    let keyboard_layout = MacKeyboardLayout::new();
-    lock.keyboard_mapper = Rc::new(MacKeyboardMapper::new(keyboard_layout.id()));
     if let Some(mut callback) = lock.on_keyboard_layout_change.take() {
         drop(lock);
         callback();
@@ -1544,7 +1526,7 @@ extern "C-unwind" fn handle_menu_item(this: &AnyObject, _: Sel, item: *mut AnyOb
                 msg_send![item, tag]
             };
             let index = tag as usize;
-            if let Some(action) = lock.menu_actions.get(index) {
+            if let Some((action, _)) = lock.menu_actions.get(index) {
                 let action = action.boxed_clone();
                 drop(lock);
                 callback(&*action);
@@ -1566,10 +1548,10 @@ extern "C-unwind" fn validate_menu_item(this: &AnyObject, _: Sel, item: *mut Any
                 msg_send![item, tag]
             };
             let index = tag as usize;
-            if let Some(action) = lock.menu_actions.get(index) {
-                let action = action.boxed_clone();
+            if let Some((action, disabled)) = lock.menu_actions.get(index) {
+                let (action, disabled) = (action.boxed_clone(), *disabled);
                 drop(lock);
-                result = callback(action.as_ref());
+                result = !disabled && callback(action.as_ref());
             }
             platform
                 .0

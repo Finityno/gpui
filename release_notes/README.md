@@ -28,6 +28,21 @@ release command gets the PR number from the commit that added the file.
 Run `./script/release-notes check` and `./script/release-notes preview`
 from the repository root with Node.js 22.23.4 or newer. No packages needed.
 
+## Previewing an upgrade between Git commits
+
+If you pin GPUI to a Git revision, run `./script/release-notes preview OLD..NEW`
+with your current and target commit SHAs. For example, to upgrade to `HEAD`:
+
+```sh
+./script/release-notes preview b8373bb27291..HEAD
+```
+
+Use commits on the same first-parent history. The preview includes fragments
+added after `OLD` through `NEW`, using their text at `NEW` or just before a
+release consumed them. It ignores uncommitted changes and prints only the
+selected notes and migration steps. Changes predating the fragment system
+aren't tracked individually.
+
 ## Documenting migrations
 
 Keep simple fixes like renames in the summary. If upgrading takes multiple
@@ -65,11 +80,14 @@ The title can change without breaking links.
 
 ## Cutting a release
 
+Follow the [GPUI release runbook](../RELEASING.md) for the full process,
+including publishing to crates.io from Zed. This step only assembles the notes.
+
 Start with a clean, complete checkout of the intended release commit and full Git
 history. From the repository root, run, for example:
 
 ```sh
-./script/release-notes release 0.3.0 --date 2027-01-15
+./script/release-notes release 0.4.0 --date 2027-01-15
 ```
 
 The command inserts the dated entries into `RELEASE_NOTES.md` and, when there
@@ -80,7 +98,5 @@ suffix, verify attribution and commit a link at the end of the summary in
 the form ` ([#123](https://github.com/zed-industries/gpui/pull/123))`.
 Entries imported from the previous format already carry their original links.
 
-The [website workflow](../.github/workflows/deploy_docs.yml) publishes from
-`main` when `GPUI_SITE_AUTO_DEPLOY` is `true`. Otherwise, run it manually on
-`main` with the `production` target. Check the migration links on gpui.rs,
-then copy the version's notes into the GitHub release.
+After merging, [verify the website and announce the release](../RELEASING.md#5-verify-and-announce)
+once the crates have been published.

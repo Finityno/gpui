@@ -5,12 +5,12 @@ use gpui::{
     FillOptions, FillRule, Hsla, ImageSource, InteractiveElement as _, IntoElement, ObjectFit,
     ParentElement as _, PathBuilder, PathStyle, Pixels, ScrollHandle,
     StatefulInteractiveElement as _, StrikethroughStyle, Styled as _, StyledImage as _,
-    UnderlineStyle, Window, div, hsla, img, linear_color_stop, linear_gradient, point, px, quad,
-    rgb, size, svg, transparent_black,
+    UnderlineStyle, Window, checkerboard, div, hsla, img, linear_color_stop, linear_gradient,
+    pattern_slash, point, px, quad, rgb, size, svg, transparent_black,
 };
 
 use crate::{
-    cells::{Grid, label, painted, scene_root},
+    cells::{Grid, label, labeled_row, painted, scene_root},
     scene::{Palette, SceneSpec, element_view},
     scenes::images,
 };
@@ -288,16 +288,61 @@ fn resized(bounds: Bounds<Pixels>, width: f32, height: f32) -> Bounds<Pixels> {
     }
 }
 
+pub(crate) fn patterns() -> SceneSpec {
+    SceneSpec::new(
+        "patterns",
+        "Pattern fills. Slash rows give stripe width and gap; checker rows give square size. \
+         The first two columns must start at the same phase relative to the box, even when \
+         shifted. Stripes run from bottom left to top right and the top left checker is clear. \
+         Rounding clips the pattern without moving it; half opacity fades only the ink.",
+        size(px(600.), px(510.)),
+        |palette, _, cx| {
+            let palette = *palette;
+            element_view(cx, move |_, _| {
+                let ink = palette.accent;
+                let mut grid = Grid::new(
+                    &palette,
+                    size(px(96.), px(60.)),
+                    ["plain", "shift 3, 5", "r=12", "50%"],
+                );
+                for (label, background) in [
+                    ("slash 1 / 3", pattern_slash(ink, 1., 3.)),
+                    ("slash 2.5 / 4.5", pattern_slash(ink, 2.5, 4.5)),
+                    ("slash 6 / 2", pattern_slash(ink, 6., 2.)),
+                    ("checker 2", checkerboard(ink, 2.)),
+                    ("checker 4.5", checkerboard(ink, 4.5)),
+                    ("checker 9", checkerboard(ink, 9.)),
+                ] {
+                    let sample = || div().w(px(72.)).h(px(40.)).bg(background);
+                    grid = grid.row(
+                        label,
+                        [
+                            sample(),
+                            sample().relative().left(px(3.)).top(px(5.)),
+                            sample().rounded(px(12.)),
+                            sample().opacity(0.5),
+                        ],
+                    );
+                }
+                scene_root(&palette, "patterns").child(grid)
+            })
+        },
+    )
+}
+
 pub(crate) fn gradients() -> SceneSpec {
     SceneSpec::new(
         "gradients",
         "Linear gradients. Columns set the angle in degrees: 0 runs bottom to top, 90 left to \
          right, as in CSS. Rows: red to blue mixed in sRGB, the same in Oklab (a brighter, more \
-         purple middle), sRGB inside a 16 px corner radius, and from transparent to the accent \
-         color over the checkerboard. Below the grid, long strips between nearby dark and light \
-         grays, where banding shows as visible steps, and red to green in both color spaces \
-         (sRGB has a muddy brown middle, Oklab a yellow one).",
-        size(px(780.), px(600.)),
+         purple middle), and sRGB inside a 16 px corner radius. Two alpha ramps show the \
+         checkerboard through transparent-to-accent and through red at 25% opacity to blue at \
+         70%. The remaining rows move the opaque red and blue stops: narrow (45–55%), \
+         asymmetric (10–60%), inset (25–75%), and hard (both at 50%). Outside the stops, the \
+         endpoint colors should hold steady. Coincident stops should meet without a visible \
+         ramp. Below the grid, long strips between nearby dark and light grays reveal banding, \
+         and red to green has a muddy brown middle in sRGB and a yellow one in Oklab.",
+        size(px(780.), px(970.)),
         |palette, _, cx| {
             let palette = *palette;
             element_view(cx, move |_, _| {
@@ -310,30 +355,41 @@ pub(crate) fn gradients() -> SceneSpec {
                 let red: Hsla = rgb(0xff0000).into();
                 let blue: Hsla = rgb(0x0000ff).into();
                 let accent = palette.accent;
-                type Fill = fn(f32, Hsla, Hsla, Hsla) -> (Background, f32);
-                let rows: [(&str, Fill); 4] = [
-                    ("sRGB", |angle, red, blue, _| {
-                        (two_stop(angle, red, blue, ColorSpace::Srgb), 0.)
-                    }),
-                    ("Oklab", |angle, red, blue, _| {
-                        (two_stop(angle, red, blue, ColorSpace::Oklab), 0.)
-                    }),
-                    ("sRGB r=16", |angle, red, blue, _| {
-                        (two_stop(angle, red, blue, ColorSpace::Srgb), 16.)
-                    }),
-                    ("transparent → accent", |angle, _, _, accent| {
-                        (
-                            two_stop(angle, accent.opacity(0.), accent, ColorSpace::Srgb),
-                            0.,
-                        )
-                    }),
+                let full = [0., 1.];
+                let rows = [
+                    ("sRGB", [red, blue], full, ColorSpace::Srgb, 0.),
+                    ("Oklab", [red, blue], full, ColorSpace::Oklab, 0.),
+                    ("sRGB r=16", [red, blue], full, ColorSpace::Srgb, 16.),
+                    (
+                        "transparent → accent",
+                        [accent.opacity(0.), accent],
+                        full,
+                        ColorSpace::Srgb,
+                        0.,
+                    ),
+                    (
+                        "translucent red → blue",
+                        [red.opacity(0.25), blue.opacity(0.7)],
+                        full,
+                        ColorSpace::Srgb,
+                        0.,
+                    ),
+                    ("narrow", [red, blue], [0.45, 0.55], ColorSpace::Srgb, 0.),
+                    ("asymmetric", [red, blue], [0.1, 0.6], ColorSpace::Srgb, 0.),
+                    ("inset", [red, blue], [0.25, 0.75], ColorSpace::Srgb, 0.),
+                    ("hard", [red, blue], [0.5, 0.5], ColorSpace::Srgb, 0.),
                 ];
-                for (name, fill) in rows {
+                for (name, [from, to], [start, end], color_space, radius) in rows {
                     grid = grid.row(
                         name,
                         angles.map(|angle| {
                             shape(56., 56., move |bounds, window, _| {
-                                let (background, radius) = fill(angle, red, blue, accent);
+                                let background = linear_gradient(
+                                    angle,
+                                    linear_color_stop(from, start),
+                                    linear_color_stop(to, end),
+                                )
+                                .color_space(color_space);
                                 window.paint_quad(filled(
                                     bounds,
                                     Corners::all(px(radius)),
@@ -400,12 +456,14 @@ pub(crate) fn shadows() -> SceneSpec {
     SceneSpec::new(
         "shadows",
         "40 px boxes with box shadows in the palette's shadow color. Rows set the blur radius. \
-         Columns: a centered shadow; 4 px of spread; offset 6 px right and down; a 12 px corner \
-         radius the shadow must follow; an inset shadow offset 2 px, drawn inside the box over \
-         its fill; two stacked shadows, a tight one and a wide one; and a box with a translucent \
-         fill, through which the shadow beneath shows on every platform alike. With blur 0 the shadow has a hard edge. Blurs must fade smoothly to nothing, without \
-         banding or a visible clip at the edge of the shadow's bounds.",
-        size(px(900.), px(520.)),
+         Columns: a centered shadow; 4 px of spread; offset 6 px right and down; the same offset \
+         with −4 px spread, so the shadow is smaller; uniform 12 px corners; mixed 0, 6, 12 and \
+         18 px corners clockwise from the top left; an inset shadow offset 2 px, drawn inside \
+         the box over its fill; two stacked shadows, a tight one and a wide one; and a box with \
+         a translucent fill that reveals the shadow beneath. The shadows should follow the \
+         corner radii. With blur 0 the shadow has a hard edge. Blurs must fade smoothly to \
+         nothing, without banding or a visible clip at the edge of the shadow's bounds.",
+        size(px(1120.), px(520.)),
         |palette, _, cx| {
             let palette = *palette;
             element_view(cx, move |_, _| {
@@ -421,10 +479,9 @@ pub(crate) fn shadows() -> SceneSpec {
                         shape(40., 40., move |bounds, window, _| {
                             let ShadowCell {
                                 shadows,
-                                radius,
+                                radii,
                                 fill,
                             } = case.cell(&palette, px(blur));
-                            let radii = Corners::all(radius);
                             window.paint_drop_shadows(bounds, radii, &shadows);
                             window.paint_quad(filled(bounds, radii, fill));
                             window.paint_inset_shadows(bounds, radii, &shadows);
@@ -444,7 +501,9 @@ enum ShadowCase {
     Centered,
     Spread,
     Offset,
+    NegativeSpread,
     Rounded,
+    MixedCorners,
     Inset,
     Stacked,
     TranslucentFill,
@@ -453,16 +512,18 @@ enum ShadowCase {
 /// What a cell of the shadows scene paints.
 struct ShadowCell {
     shadows: Vec<BoxShadow>,
-    radius: Pixels,
+    radii: Corners<Pixels>,
     fill: Hsla,
 }
 
 impl ShadowCase {
-    const ALL: [ShadowCase; 7] = [
+    const ALL: [ShadowCase; 9] = [
         ShadowCase::Centered,
         ShadowCase::Spread,
         ShadowCase::Offset,
+        ShadowCase::NegativeSpread,
         ShadowCase::Rounded,
+        ShadowCase::MixedCorners,
         ShadowCase::Inset,
         ShadowCase::Stacked,
         ShadowCase::TranslucentFill,
@@ -473,7 +534,9 @@ impl ShadowCase {
             ShadowCase::Centered => "centered",
             ShadowCase::Spread => "spread 4",
             ShadowCase::Offset => "offset 6,6",
+            ShadowCase::NegativeSpread => "spread −4",
             ShadowCase::Rounded => "r=12",
+            ShadowCase::MixedCorners => "mixed corners",
             ShadowCase::Inset => "inset",
             ShadowCase::Stacked => "stacked",
             ShadowCase::TranslucentFill => "translucent fill",
@@ -483,29 +546,47 @@ impl ShadowCase {
     fn cell(self, palette: &Palette, blur: Pixels) -> ShadowCell {
         let color = palette.shadow;
         let shadow = |x: f32, y: f32| BoxShadow::new(px(x), px(y), color).blur_radius(blur);
-        let (shadows, radius, fill) = match self {
-            ShadowCase::Centered => (vec![shadow(0., 0.)], 0., palette.surface),
+        let square = Corners::default();
+        let (shadows, radii, fill) = match self {
+            ShadowCase::Centered => (vec![shadow(0., 0.)], square, palette.surface),
             ShadowCase::Spread => (
                 vec![shadow(0., 0.).spread_radius(px(4.))],
-                0.,
+                square,
                 palette.surface,
             ),
-            ShadowCase::Offset => (vec![shadow(6., 6.)], 0., palette.surface),
-            ShadowCase::Rounded => (vec![shadow(0., 4.)], 12., palette.surface),
-            ShadowCase::Inset => (vec![shadow(2., 2.).inset()], 0., palette.surface),
+            ShadowCase::Offset => (vec![shadow(6., 6.)], square, palette.surface),
+            ShadowCase::NegativeSpread => (
+                vec![shadow(6., 6.).spread_radius(px(-4.))],
+                square,
+                palette.surface,
+            ),
+            ShadowCase::Rounded => (vec![shadow(0., 4.)], Corners::all(px(12.)), palette.surface),
+            ShadowCase::MixedCorners => (
+                vec![shadow(0., 4.)],
+                Corners {
+                    top_left: px(0.),
+                    top_right: px(6.),
+                    bottom_right: px(12.),
+                    bottom_left: px(18.),
+                },
+                palette.surface,
+            ),
+            ShadowCase::Inset => (vec![shadow(2., 2.).inset()], square, palette.surface),
             ShadowCase::Stacked => (
                 vec![
                     shadow(0., 1.).blur_radius(blur / 4.),
                     BoxShadow::new(px(0.), px(8.), color.opacity(0.5)).blur_radius(blur),
                 ],
-                0.,
+                square,
                 palette.surface,
             ),
-            ShadowCase::TranslucentFill => (vec![shadow(0., 4.)], 0., palette.accent.opacity(0.3)),
+            ShadowCase::TranslucentFill => {
+                (vec![shadow(0., 4.)], square, palette.accent.opacity(0.3))
+            }
         };
         ShadowCell {
             shadows,
-            radius: px(radius),
+            radii,
             fill,
         }
     }
@@ -972,6 +1053,50 @@ pub(crate) fn underlines() -> SceneSpec {
     )
 }
 
+pub(crate) fn image_fit() -> SceneSpec {
+    SceneSpec::new(
+        "image_fit",
+        "A 64×48 image with a white circle and red, yellow, green and blue corners clockwise \
+         from the top left. Only fill stretches the circle. Contain centers the whole image; \
+         cover crops it symmetrically. Scale down matches contain in small boxes but centers \
+         the original in larger ones. None keeps the original size at the top left. No color \
+         may escape the box.",
+        size(px(720.), px(460.)),
+        |palette, _, cx| {
+            let palette = *palette;
+            let target = images::fit_target();
+            element_view(cx, move |_, _| {
+                const FITS: [(&str, ObjectFit); 5] = [
+                    ("fill", ObjectFit::Fill),
+                    ("contain", ObjectFit::Contain),
+                    ("cover", ObjectFit::Cover),
+                    ("scale down", ObjectFit::ScaleDown),
+                    ("none", ObjectFit::None),
+                ];
+                let mut grid = Grid::new(
+                    &palette,
+                    size(px(100.), px(84.)),
+                    FITS.map(|(label, _)| label),
+                );
+                for (width, height) in [(48, 48), (88, 32), (32, 72), (88, 72)] {
+                    grid = grid.row(
+                        format!("{width}×{height}"),
+                        FITS.map(|(_, fit)| {
+                            img(ImageSource::Render(target.clone()))
+                                .flex_none()
+                                .w(px(width as f32))
+                                .h(px(height as f32))
+                                .bg(palette.muted_text)
+                                .object_fit(fit)
+                        }),
+                    );
+                }
+                scene_root(&palette, "image_fit").child(grid)
+            })
+        },
+    )
+}
+
 pub(crate) fn sprites() -> SceneSpec {
     SceneSpec::new(
         "sprites",
@@ -982,7 +1107,10 @@ pub(crate) fn sprites() -> SceneSpec {
          zone plate of concentric rings minified, where new rings that don't follow the \
          source's are aliasing; and a 64 px field of hues, light at the top and dark at the \
          bottom, with corner radii 0, 8 and full, and in grayscale. Images must not \
-         bleed colors from the atlas at their edges.",
+         bleed colors from the atlas at their edges. SVG text below the grid shows Plex \
+         regular, semibold, italic and monospaced Lilex. Below that, only the digits are \
+         bold Lilex at 12 and 20 px. The two Å│Å samples must match: Plex lacks │, so \
+         the first falls back to Lilex and the second selects it explicitly.",
         size(px(540.), px(560.)),
         |palette, _, cx| {
             let palette = *palette;
@@ -1042,7 +1170,17 @@ pub(crate) fn sprites() -> SceneSpec {
                         "hues 0/r=8/full/gray",
                         ["0", "r=8", "full", "grayscale"].map(hue_cell),
                     );
-                scene_root(&palette, "sprites").child(grid)
+                scene_root(&palette, "sprites")
+                    .child(grid)
+                    .child(labeled_row(
+                        &palette,
+                        "SVG text / fallback",
+                        svg()
+                            .data(images::TEXT_SVG)
+                            .w(px(344.))
+                            .h(px(40.))
+                            .text_color(palette.text),
+                    ))
             })
         },
     )

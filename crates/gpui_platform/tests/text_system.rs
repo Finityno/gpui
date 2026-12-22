@@ -8,7 +8,8 @@ use anyhow::{Context as _, Result};
 use gpui::{
     FallbackFontClass, Font, FontFallbacks, FontFeatures, FontId, FontMetrics, FontRun, FontStyle,
     FontWeight, GlyphId, LineLayout, MissingGlyph, MissingGlyphSink, Pixels, PlatformTextSystem,
-    RenderGlyphParams, SharedString, TextRun, TextSystem, WindowTextSystem, font, px,
+    RenderGlyphParams, SharedString, SvgRenderer, SvgTextFont, TextRun, TextSystem,
+    WindowTextSystem, font, px,
 };
 use std::{
     borrow::Cow,
@@ -22,6 +23,10 @@ const VARIABLE_FONT: &[u8] = include_bytes!("../../gpui/test_fonts/GpuiTestVaria
 const WEIGHT_AXIS_FONT: &[u8] = include_bytes!("../../gpui/test_fonts/GpuiTestWeightAxis.ttf");
 const IBM_PLEX: &[u8] =
     include_bytes!("../../../assets/fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf");
+const NOTO_ARABIC: &[u8] =
+    include_bytes!("../../gpui_visual_tests/fonts/noto/NotoSansArabic-Regular.ttf");
+const NOTO_HEBREW: &[u8] =
+    include_bytes!("../../gpui_visual_tests/fonts/noto/NotoSansHebrew-Regular.ttf");
 const LILEX: &[u8] = include_bytes!("../../../assets/fonts/lilex/Lilex-Regular.ttf");
 const LILEX_BOLD: &[u8] = include_bytes!("../../../assets/fonts/lilex/Lilex-Bold.ttf");
 const FEATURES_FONT: &[u8] = include_bytes!("../../gpui/test_fonts/GpuiTestFeatures.ttf");
@@ -82,6 +87,35 @@ const OPENTYPE_FEATURES: &[(&str, char, FeatureDefault)] = &[
 const PARAGRAPH_SEPARATORS: &[char] = &[
     '\u{000a}', '\u{000d}', '\u{001c}', '\u{001d}', '\u{001e}', '\u{0085}', '\u{2029}',
 ];
+
+#[test]
+fn svg_uses_fonts_registered_on_the_shared_text_system() -> Result<()> {
+    let system = Arc::new(TextSystem::new(gpui_platform::current_text_system()));
+    let renderer = SvgRenderer::new(Arc::new(()), system.clone());
+    system.add_fonts(vec![
+        Cow::Borrowed(COLOR_FONT),
+        Cow::Borrowed(FORMAT_13_FONT),
+    ])?;
+    let font = SvgTextFont {
+        family: "Missing Family, GpuiTestFormat13",
+        weight: "normal",
+        style: "normal",
+        size: 20.,
+    };
+    let advance = renderer.measure_text_width("iW", &font)?;
+    // Both glyphs in GpuiTestFormat13 advance 600 units per 1000-unit em.
+    assert!((advance - 24.).abs() < 0.01, "measured {advance}px");
+    let stack = SvgTextFont {
+        family: "GpuiTestColor, GpuiTestFormat13",
+        ..font
+    };
+    let advance = renderer.measure_text_width("b", &stack)?;
+    assert!(
+        (advance - 12.).abs() < 0.01,
+        "fallback measured {advance}px"
+    );
+    Ok(())
+}
 
 #[test]
 fn variable_font_draws_bold_with_its_bold_instance() -> Result<()> {
@@ -250,6 +284,86 @@ fn layout_line_with_mixed_direction_paragraphs() -> Result<()> {
     Ok(())
 }
 
+// Wrapping walks the first glyph of each cluster from left to right. Marks
+// within a cluster can have their own offsets and need not be in x order.
+fn assert_visual_cluster_order(layout: &LineLayout) {
+    let mut clusters = layout
+        .runs
+        .iter()
+        .flat_map(|run| &run.glyphs)
+        .map(|glyph| (glyph.index, glyph.position.x))
+        .collect::<Vec<_>>();
+    clusters.dedup_by_key(|(index, _)| *index);
+    assert!(
+        clusters.is_sorted_by_key(|&(_, x)| x),
+        "expected clusters from left to right, got {clusters:?}"
+    );
+}
+
+/// Switching between Arabic and Hebrew forces real font changes within one
+/// RTL word, even on a machine with just one weight of each font.
+#[test]
+fn rtl_word_keeps_cluster_order_across_font_changes() -> Result<()> {
+    let system = text_system_with_ibm_plex()?;
+    system.add_fonts(vec![Cow::Borrowed(NOTO_ARABIC), Cow::Borrowed(NOTO_HEBREW)])?;
+    let font_id = system.font_id(&Font {
+        fallbacks: Some(FontFallbacks::from_fonts(vec![
+            "Noto Sans Arabic".into(),
+            "Noto Sans Hebrew".into(),
+        ])),
+        ..font("IBM Plex Sans")
+    })?;
+    for (text, expected) in [
+        ("אבأ", &[4, 2, 0][..]),
+        ("אבأגד 13", &[11, 12, 10, 8, 6, 4, 2, 0]),
+        ("ab אבأגד", &[0, 1, 2, 11, 9, 7, 5, 3]),
+    ] {
+        let runs = [FontRun {
+            len: text.len(),
+            font_id,
+        }];
+        let layout = system.layout_line(text, px(16.), &runs);
+        let hebrew = layout.font_id_for_index(text.find('א').unwrap()).unwrap();
+        let arabic = layout.font_id_for_index(text.find('أ').unwrap()).unwrap();
+        assert_ne!(hebrew, arabic);
+        assert_visual_cluster_order(&layout);
+        let mut indices = Vec::new();
+        for glyph in layout.runs.iter().flat_map(|run| &run.glyphs) {
+            assert_ne!(glyph.id, GlyphId(0));
+            indices.push(glyph.index);
+        }
+        indices.dedup();
+        assert_eq!(indices, expected, "{text:?}");
+    }
+    Ok(())
+}
+
+/// The wrapped paragraph from the text_scripts visual scene.
+#[test]
+fn wrapped_arabic_stays_inside_its_rows() -> Result<()> {
+    let text_system = text_system_with_ibm_plex()?;
+    text_system.add_fonts(vec![Cow::Borrowed(NOTO_ARABIC)])?;
+    let system = WindowTextSystem::new(Arc::new(TextSystem::new(text_system)));
+    let text = "هذا نص عربي طويل لاختبار التفاف الأسطر من اليمين إلى اليسار";
+    let runs = [TextRun {
+        len: text.len(),
+        font: Font {
+            fallbacks: Some(FontFallbacks::from_fonts(vec!["Noto Sans Arabic".into()])),
+            ..font("IBM Plex Sans")
+        },
+        ..Default::default()
+    }];
+    let width = px(200.);
+    let lines = system.shape_text(text.into(), px(16.), &runs, Some(width), None)?;
+    let line = &lines[0];
+    assert_visual_cluster_order(&line.unwrapped_layout);
+    assert!(!line.wrap_boundaries().is_empty());
+    for glyph in line.runs().iter().flat_map(|run| &run.glyphs) {
+        assert_ne!(glyph.id, GlyphId(0));
+    }
+    Ok(())
+}
+
 /// A paragraph's base direction is that of its first strong character (UAX #9, rules P2 and P3).
 /// In a right-to-left paragraph the first word is drawn rightmost, so left-to-right words that
 /// follow it end up on its left, still reading left to right. Each case lists characters in the
@@ -273,6 +387,7 @@ fn layout_line_orders_words_by_the_paragraph_direction() -> Result<()> {
     }
     for (text, right_to_left) in cases {
         let layout = layout_text(&*text_system, text)?;
+        assert_visual_cluster_order(&layout);
         let x = |character: char| {
             let index = text.find(character).expect("character is in the text");
             layout
@@ -389,7 +504,12 @@ fn separators_take_no_space_in_shaped_lines() -> Result<()> {
         ..regular.clone()
     };
 
-    for separator in ['\u{2028}', '\u{2029}'] {
+    let separators = cfg_select! {
+        // DirectWrite also starts a new line at CR, VT, FF and NEL.
+        target_os = "windows" => ['\r', '\u{b}', '\u{c}', '\u{85}', '\u{2028}', '\u{2029}'],
+        _ => ['\u{2028}', '\u{2029}'],
+    };
+    for separator in separators {
         let without_separators = |text: &str| -> String {
             text.chars()
                 .filter(|character| *character != separator)

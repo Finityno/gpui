@@ -987,7 +987,7 @@ impl HitboxId {
     }
 }
 
-/// A rectangular region that potentially blocks hitboxes inserted prior.
+/// A rectangular region that can block hitboxes behind it.
 /// See [Window::insert_hitbox] for more details.
 #[derive(Clone, Debug, Deref)]
 pub struct Hitbox {
@@ -1240,7 +1240,10 @@ pub(crate) struct Frame {
     pub(crate) dispatch_tree: DispatchTree,
     pub(crate) scene: Scene,
     pub(crate) hitboxes: Vec<Hitbox>,
-    pub(crate) window_control_hitboxes: Vec<(WindowControlArea, Hitbox)>,
+    deferred_hitbox_range: Range<usize>,
+    deferred_hitbox_order: Vec<Range<usize>>,
+    pub(crate) native_view_hitboxes: Vec<(NativeViewId, usize)>,
+    pub(crate) window_control_hitboxes: Vec<(WindowControlArea, HitboxId)>,
     pub(crate) deferred_draws: Vec<DeferredDraw>,
     /// State outside the frame that elements wrote their position into as
     /// they prepainted (a scroll handle's bounds, a text layout's), with
@@ -1297,6 +1300,7 @@ struct FrameShrink {
 #[derive(Clone, Default)]
 pub(crate) struct PrepaintStateIndex {
     hitboxes_index: usize,
+    native_view_hitboxes_index: usize,
     tooltips_index: usize,
     deferred_draws_index: usize,
     positioned_states_index: usize,
@@ -1344,6 +1348,9 @@ impl Frame {
             dispatch_tree,
             scene: Scene::default(),
             hitboxes: Vec::new(),
+            deferred_hitbox_range: 0..0,
+            deferred_hitbox_order: Vec::new(),
+            native_view_hitboxes: Vec::new(),
             window_control_hitboxes: Vec::new(),
             deferred_draws: Vec::new(),
             positioned_states: Vec::new(),
@@ -1391,6 +1398,9 @@ impl Frame {
         self.positioned_states.clear();
         self.autoscroll_requests.clear();
         self.painted_positions.clear();
+        self.deferred_hitbox_range = 0..0;
+        self.deferred_hitbox_order.clear();
+        self.native_view_hitboxes.clear();
         self.tab_stops.clear();
         self.retained_views.clear();
         self.focus = None;
@@ -1488,9 +1498,31 @@ impl Frame {
     }
 
     pub(crate) fn hit_test(&self, position: Point<Pixels>) -> HitTest {
+        if self.deferred_hitbox_order.is_empty() {
+            return Self::hit_test_in_order(position, self.hitboxes.iter().rev());
+        }
+
+        let range = &self.deferred_hitbox_range;
+        let deferred = self
+            .deferred_hitbox_order
+            .iter()
+            .rev()
+            .flat_map(|r| self.hitboxes[r.clone()].iter().rev());
+        let hitboxes = self.hitboxes[range.end..]
+            .iter()
+            .rev()
+            .chain(deferred)
+            .chain(self.hitboxes[..range.start].iter().rev());
+        Self::hit_test_in_order(position, hitboxes)
+    }
+
+    fn hit_test_in_order<'a>(
+        position: Point<Pixels>,
+        hitboxes: impl Iterator<Item = &'a Hitbox>,
+    ) -> HitTest {
         let mut set_hover_hitbox_count = false;
         let mut hit_test = HitTest::default();
-        for hitbox in self.hitboxes.iter().rev() {
+        for hitbox in hitboxes {
             let bounds = hitbox.bounds.intersect(&hitbox.content_mask.bounds);
             if bounds.contains(&position)
                 && hitbox.rounded_clip.as_ref().is_none_or(|clip| clip.contains(position))
@@ -1511,6 +1543,41 @@ impl Frame {
             hit_test.hover_hitbox_count = hit_test.ids.len();
         }
         hit_test
+    }
+
+    fn prepare_hitboxes(&mut self, order: &[usize], prepainted: usize, deferred: Range<usize>) {
+        // Prompts, drags and tooltips prepaint after the deferred rounds. Only
+        // draws visited in those rounds have ranges in this frame's buffers.
+        let draws = &self.deferred_draws[..prepainted];
+        let ranges = order
+            .iter()
+            .filter_map(|&ix| draws.get(ix).map(|draw| &draw.prepaint_range));
+        if !self.deferred_hitbox_range.is_empty() {
+            self.deferred_hitbox_order.extend(
+                ranges
+                    .clone()
+                    .map(|range| range.start.hitboxes_index..range.end.hitboxes_index)
+                    .filter(|range| !range.is_empty()),
+            );
+        }
+        if self.native_view_hitboxes.is_empty() {
+            return;
+        }
+        let nested = ranges.flat_map(|range| {
+            range.start.native_view_hitboxes_index..range.end.native_view_hitboxes_index
+        });
+        let mut seen = FxHashSet::default();
+        for ix in (0..deferred.start)
+            .chain(nested)
+            .chain(deferred.end..self.native_view_hitboxes.len())
+        {
+            let (id, index) = self.native_view_hitboxes[ix];
+            self.hitboxes[index].behavior = if seen.insert(id) {
+                HitboxBehavior::BlockMouse
+            } else {
+                HitboxBehavior::Normal
+            };
+        }
     }
 
     pub(crate) fn focus_path(&self) -> SmallVec<[FocusId; 8]> {
@@ -3133,8 +3200,8 @@ impl Window {
             Box::new(move || {
                 handle
                     .update(&mut cx, |_, window, _cx| {
-                        for (area, hitbox) in &window.rendered_frame.window_control_hitboxes {
-                            if window.mouse_hit_test.ids.contains(&hitbox.id) {
+                        for (area, hitbox_id) in &window.rendered_frame.window_control_hitboxes {
+                            if window.mouse_hit_test.ids.contains(hitbox_id) {
                                 return Some(*area);
                             }
                         }
@@ -4508,7 +4575,8 @@ impl Window {
         self.platform_window.zoom();
     }
 
-    /// Opens the native title bar context menu, useful when implementing client side decorations (Wayland and X11)
+    /// Opens the native window menu at a position relative to the client area on Windows,
+    /// Wayland and X11.
     pub fn show_window_menu(&self, position: Point<Pixels>) {
         self.platform_window.show_window_menu(position)
     }
@@ -5281,6 +5349,30 @@ impl Window {
         self.global_element_ids.finish_frame();
         self.next_frame.finish(&mut self.rendered_frame);
 
+        // Prepaint predicts native-view blocking for hover while painting;
+        // after scene finish, the kept scene copy decides event delivery.
+        let frame = &mut self.next_frame;
+        let mut changed = false;
+        let kept: FxHashSet<_> = frame
+            .scene
+            .native_views
+            .iter()
+            .map(|p| p.hitbox_id)
+            .collect();
+        for &(_, ix) in &frame.native_view_hitboxes {
+            let hitbox = &mut frame.hitboxes[ix];
+            let behavior = if kept.contains(&hitbox.id) {
+                HitboxBehavior::BlockMouse
+            } else {
+                HitboxBehavior::Normal
+            };
+            changed |= hitbox.behavior != behavior;
+            hitbox.behavior = behavior;
+        }
+        if changed {
+            self.mouse_hit_test = frame.hit_test(self.mouse_position);
+        }
+
         self.invalidator.set_phase(DrawPhase::Focus);
         let previous_focus_path = self.rendered_frame.focus_path();
         let previous_window_active = self.rendered_frame.window_active;
@@ -5690,7 +5782,10 @@ impl Window {
         #[cfg(any(feature = "inspector", debug_assertions))]
         let inspector_element = self.prepaint_inspector(_inspector_width, cx);
 
+        let native_start = self.next_frame.native_view_hitboxes.len();
         self.prepaint_deferred_draws(cx);
+        let deferred_native_views = native_start..self.next_frame.native_view_hitboxes.len();
+        let prepainted_count = self.next_frame.deferred_draws.len();
 
         let mut prompt_element = None;
         let mut active_drag_element = None;
@@ -5715,6 +5810,9 @@ impl Window {
             tooltip_element = self.prepaint_tooltip(cx);
         }
 
+        let order = self.deferred_draw_traversal_order();
+        self.next_frame
+            .prepare_hitboxes(&order, prepainted_count, deferred_native_views);
         self.mouse_hit_test = self.next_frame.hit_test(self.mouse_position);
         frame_work::add_elapsed(&mut self.frame_work.stats.prepaint_time, prepaint_started_at);
 
@@ -5730,7 +5828,7 @@ impl Window {
         #[cfg(any(feature = "inspector", debug_assertions))]
         self.paint_inspector(inspector_element, cx);
 
-        self.paint_deferred_draws(cx);
+        self.paint_deferred_draws(order, cx);
 
         if let Some(mut prompt_element) = prompt_element {
             prompt_element.paint(self, cx);
@@ -5865,6 +5963,7 @@ impl Window {
         // slices on the next frame. Moving the draws out and re-appending them
         // shifts the indices of nested draws, causing reused subtrees to graft
         // the wrong deferred draws and panic in the dispatch tree.
+        let deferred_hitboxes_start = self.next_frame.hitboxes.len();
         let mut round_start = 0;
         let mut depth = 0;
         loop {
@@ -5989,14 +6088,24 @@ impl Window {
             self.text_style_stack.clear();
             round_start = round_end;
         }
+
+        // Nested draws are prepainted a round at a time. Record their hitbox
+        // ranges in paint order because cached views index the original buffer.
+        if depth > 1 {
+            self.next_frame.deferred_hitbox_range =
+                deferred_hitboxes_start..self.next_frame.hitboxes.len();
+        }
     }
 
-    fn paint_deferred_draws(&mut self, cx: &mut App) {
+    fn paint_deferred_draws(&mut self, traversal_order: SmallVec<[usize; 8]>, cx: &mut App) {
         assert_eq!(self.element_id_stack.len(), 0);
 
-        // Paint all deferred draws in priority order. Since prepaint has
-        // already processed nested deferreds, we just paint them all.
-        let traversal_order = self.deferred_draw_traversal_order();
+        // Paint all deferred draws in priority order.
+        // Since prepaint has already processed nested deferreds, we just paint them all.
+        if self.next_frame.deferred_draws.len() == 0 {
+            return;
+        }
+
         let mut deferred_draws = mem::take(&mut self.next_frame.deferred_draws);
         for deferred_draw_ix in traversal_order {
             let mut deferred_draw = &mut deferred_draws[deferred_draw_ix];
@@ -6075,6 +6184,7 @@ impl Window {
     pub(crate) fn prepaint_index(&self) -> PrepaintStateIndex {
         PrepaintStateIndex {
             hitboxes_index: self.next_frame.hitboxes.len(),
+            native_view_hitboxes_index: self.next_frame.native_view_hitboxes.len(),
             tooltips_index: self.next_frame.tooltip_requests.len(),
             deferred_draws_index: self.next_frame.deferred_draws.len(),
             positioned_states_index: self.next_frame.positioned_states.len(),
@@ -6098,6 +6208,7 @@ impl Window {
         range: Range<PrepaintStateIndex>,
         moved: Option<&view_retention::ViewMove>,
     ) {
+        let hitboxes_start = self.next_frame.hitboxes.len();
         let hitboxes =
             &self.rendered_frame.hitboxes[range.start.hitboxes_index..range.end.hitboxes_index];
         match moved {
@@ -6107,6 +6218,12 @@ impl Window {
                 .extend(hitboxes.iter().map(|hitbox| moved.hitbox(hitbox))),
             None => self.next_frame.hitboxes.extend(hitboxes.iter().cloned()),
         }
+        self.next_frame.native_view_hitboxes.extend(
+            self.rendered_frame.native_view_hitboxes
+                [range.start.native_view_hitboxes_index..range.end.native_view_hitboxes_index]
+                .iter()
+                .map(|&(id, ix)| (id, ix - range.start.hitboxes_index + hitboxes_start)),
+        );
         self.next_frame.tooltip_requests.extend(
             self.rendered_frame.tooltip_requests
                 [range.start.tooltips_index..range.end.tooltips_index]
@@ -6247,18 +6364,6 @@ impl Window {
                 .iter()
                 .cloned(),
         );
-        // Window controls (the caption, drag strips, minimize, maximize and
-        // close buttons) are hit-tested against the rendered frame's list, so
-        // a view reused without painting would otherwise lose them.
-        self.next_frame.window_control_hitboxes.extend(
-            self.rendered_frame.window_control_hitboxes[range.start.window_control_hitboxes_index
-                ..range.end.window_control_hitboxes_index]
-                .iter()
-                .map(|(area, hitbox)| match moved {
-                    Some(moved) => (*area, moved.hitbox(hitbox)),
-                    None => (*area, hitbox.clone()),
-                }),
-        );
         self.next_frame.input_handlers.extend(
             self.rendered_frame.input_handlers
                 [range.start.input_handlers_index..range.end.input_handlers_index]
@@ -6270,6 +6375,14 @@ impl Window {
                 [range.start.mouse_listeners_index..range.end.mouse_listeners_index]
                 .iter_mut()
                 .map(|listener| listener.take()),
+        );
+        // Window controls (the caption, drag strips, minimize, maximize and
+        // close buttons) are hit-tested against the rendered frame's list, so
+        // a view reused without painting would otherwise lose them. A view
+        // drawn again elsewhere keeps its hitbox ids.
+        self.next_frame.window_control_hitboxes.extend_from_slice(
+            &self.rendered_frame.window_control_hitboxes[range.start.window_control_hitboxes_index
+                ..range.end.window_control_hitboxes_index],
         );
         self.next_frame.accessed_element_states.extend(
             self.rendered_frame.accessed_element_states[range.start.accessed_element_states_index
@@ -6592,6 +6705,9 @@ impl Window {
     pub(crate) fn truncate_prepaint(&mut self, index: &PrepaintStateIndex) {
         {
             self.next_frame.hitboxes.truncate(index.hitboxes_index);
+            self.next_frame
+                .native_view_hitboxes
+                .truncate(index.native_view_hitboxes_index);
             self.next_frame
                 .tooltip_requests
                 .truncate(index.tooltips_index);
@@ -7371,14 +7487,15 @@ impl Window {
         color: Hsla,
         cx: &App,
     ) -> Result<()> {
-        self.paint_animated_svg(bounds, path, data, transformation, None, color, cx)
+        let content = data.map_or(crate::SvgContent::Embedded, crate::SvgContent::Bytes);
+        self.paint_animated_svg(bounds, path, content, transformation, None, color, cx)
     }
 
     pub(crate) fn paint_animated_svg(
         &mut self,
         bounds: Bounds<Pixels>,
         path: SharedString,
-        data: Option<&[u8]>,
+        content: crate::SvgContent<'_>,
         transformation: TransformationMatrix,
         timed: Option<crate::TimedTransformation>,
         color: Hsla,
@@ -7396,15 +7513,16 @@ impl Window {
             }),
         };
 
-        let Some(tile) =
-            self.sprite_atlas
-                .get_or_insert_with(params.clone().into(), &mut || {
-                    let Some((size, bytes)) = cx.svg_renderer.render_alpha_mask(&params, data)?
-                    else {
-                        return Ok(None);
-                    };
-                    Ok(Some((size, Cow::Owned(bytes))))
-                })?
+        let key = RenderSvgParams {
+            path: content.atlas_path(&params.path),
+            size: params.size,
+        };
+        let Some(tile) = self.sprite_atlas.get_or_insert_with(key.into(), &mut || {
+            let Some((size, bytes)) = cx.svg_renderer.render_alpha_mask(&params, content)? else {
+                return Ok(None);
+            };
+            Ok(Some((size, Cow::Owned(bytes))))
+        })?
         else {
             return Ok(());
         };
@@ -8003,12 +8121,14 @@ impl Window {
         hitbox
     }
 
-    /// Set a hitbox which will act as a control area of the platform window.
+    /// Registers an existing hitbox as a control area of the platform window.
     ///
     /// This method should only be called as part of the paint phase of element drawing.
-    pub fn insert_window_control_hitbox(&mut self, area: WindowControlArea, hitbox: Hitbox) {
+    pub fn insert_window_control_hitbox(&mut self, area: WindowControlArea, hitbox_id: HitboxId) {
         self.invalidator.debug_assert_paint();
-        self.next_frame.window_control_hitboxes.push((area, hitbox));
+        self.next_frame
+            .window_control_hitboxes
+            .push((area, hitbox_id));
     }
 
     /// Sets the key context for the current element. This context will be used to translate
@@ -15000,6 +15120,73 @@ mod tests {
         // the hover.
         let widen = |root: &mut Root, _: &mut Window, _: &mut Context<Root>| root.width = px(300.);
         assert_eq!(update_and_draw(window, &child, cx, widen).0, 1.);
+    }
+
+    #[gpui::test]
+    fn cached_view_preserves_window_control_hitboxes(cx: &mut TestAppContext) {
+        use crate::{StyleRefinement, WindowControlArea};
+
+        #[derive(Default)]
+        struct CloseButton {
+            renders: usize,
+        }
+
+        impl Render for CloseButton {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.renders += 1;
+                div()
+                    .size_full()
+                    .window_control_area(WindowControlArea::Close)
+            }
+        }
+
+        struct Root {
+            button: Entity<CloseButton>,
+        }
+
+        impl Render for Root {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().child(
+                    self.button
+                        .clone()
+                        .cached(StyleRefinement::default().size(px(32.))),
+                )
+            }
+        }
+
+        let button = cx.new(|_| CloseButton::default());
+        let window = cx.add_window(|_, _| Root {
+            button: button.clone(),
+        });
+        let mut platform_window = cx.test_window(window.into());
+        platform_window.simulate_input(PlatformInput::MouseMove(MouseMoveEvent {
+            position: point(px(16.), px(16.)),
+            pressed_button: None,
+            modifiers: Default::default(),
+        }));
+        assert_eq!(
+            platform_window.simulate_window_control_hit_test(),
+            Some(WindowControlArea::Close),
+            "the initial paint registers the close button"
+        );
+
+        // Redraw the root without invalidating the cached button. Repeat to
+        // check that the hitbox is available to the following frame too.
+        for _ in 0..2 {
+            window
+                .update(cx, |_, _, cx| cx.notify())
+                .expect("invalidate the root");
+            cx.update_window(window.into(), |_, window, cx| {
+                window.draw(cx).clear(cx);
+                assert_eq!(button.read(cx).renders, 1, "the close button is reused");
+            })
+            .expect("redraw the window");
+            assert_eq!(
+                platform_window.simulate_window_control_hit_test(),
+                Some(WindowControlArea::Close),
+                "reusing the paint preserves the close button"
+            );
+        }
     }
 
     #[gpui::test]

@@ -21,7 +21,7 @@ path = "src/gpui_platform_web.rs"
 doctest = false
 
 [dependencies]
-unicode-properties = "=0.1.3"
+unicode-properties = "0.1.3"
 unicode-script.workspace = true
 unicode-segmentation.workspace = true
 

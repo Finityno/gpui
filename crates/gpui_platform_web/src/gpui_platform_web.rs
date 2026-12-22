@@ -13,6 +13,8 @@ mod canvas_text;
 mod dispatcher;
 #[cfg(target_family = "wasm")]
 mod display;
+#[cfg(any(target_family = "wasm", test))]
+mod event_translation;
 #[cfg(target_family = "wasm")]
 mod events;
 #[cfg(any(target_family = "wasm", test))]

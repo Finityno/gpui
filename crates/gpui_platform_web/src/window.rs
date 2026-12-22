@@ -1,7 +1,6 @@
 use crate::display::WebDisplay;
-use crate::events::{
-    ClickState, EventListenerHandle, TouchIds, WebEventListeners, is_mac_platform,
-};
+use crate::event_translation::TouchIds;
+use crate::events::{ClickState, EventListenerHandle, WebEventListeners, is_mac_platform};
 use crate::ime_mirror::ImeMirror;
 use crate::platform::WebWindowLifecycle;
 use crate::viewport::WebViewport;

@@ -4,8 +4,10 @@ import { unlinkSync, writeFileSync } from "node:fs";
 import {
   guidePath,
   notesPath,
+  parseFragment,
   readRelease,
   renderRelease,
+  renderSections,
 } from "./lib/release-notes.mjs";
 
 function git(...args) {
@@ -29,7 +31,63 @@ function pullRequest(path) {
   return pr;
 }
 
+function previewRange(range) {
+  const refs = range.split("..");
+  if (refs.length !== 2 || refs.some((ref) => !ref || ref.startsWith(".")))
+    throw new Error("Expected a commit range OLD..NEW");
+  const [base, target] = refs.map((ref) =>
+    git("rev-parse", "--verify", "--end-of-options", `${ref}^{commit}`),
+  );
+  const commits = `${base}..${target}`;
+  const distance = git("rev-list", "--first-parent", "--count", commits);
+  if (git("rev-parse", "--verify", `${target}~${distance}`) !== base)
+    throw new Error("OLD must be a first-parent ancestor of NEW");
+
+  // Follow changes as they landed, not intermediate edits on merged branches.
+  // A release moves pending notes into RELEASE_NOTES.md; other deletions
+  // withdraw the entry. Only track paths first added inside this range.
+  const history = git(
+    "log",
+    "--first-parent",
+    "--reverse",
+    "--no-renames",
+    "--format=commit %H",
+    "--name-status",
+    commits,
+    "--",
+    notesPath,
+    "release_notes/*/*.md",
+  );
+  const pending = new Map();
+  const released = [];
+  for (const entry of history.split(/^commit /m).slice(1)) {
+    const [commit, ...changes] = entry.trim().split(/\n+/);
+    const cutting = changes.includes(`M\t${notesPath}`);
+    for (const change of changes) {
+      const [status, path] = change.split("\t");
+      if (path === notesPath) continue;
+      if (status === "A" || (status === "M" && pending.has(path))) {
+        pending.set(path, { commit, path });
+      } else if (status === "D" && pending.has(path)) {
+        if (cutting) released.push(pending.get(path));
+        pending.delete(path);
+      }
+    }
+  }
+  const fragments = [...released, ...pending.values()].map(({ commit, path }) => {
+    const source = git("show", `${commit}:${path}`).replaceAll("\r\n", "\n");
+    return parseFragment(path, source);
+  });
+  const { notes, guide } = renderSections(fragments);
+  const heading = `## ${base.slice(0, 12)}..${target.slice(0, 12)}`;
+  console.log(
+    [heading, notes, "# Migration Guide", guide].filter(Boolean).join("\n\n"),
+  );
+}
+
 function main([command, version, flag, date, ...extra]) {
+  if (command === "preview" && version && flag === undefined)
+    return previewRange(version);
   const input = readRelease(process.cwd());
   if (command === "check" && !version) {
     renderRelease(input);
@@ -53,7 +111,7 @@ function main([command, version, flag, date, ...extra]) {
     extra.length
   )
     throw new Error(
-      "Usage: script/release-notes check | preview | release X.Y.Z --date YYYY-MM-DD",
+      "Usage: script/release-notes check | preview [OLD..NEW] | release X.Y.Z --date YYYY-MM-DD",
     );
   if (input.notes.includes(`\n## ${version} `))
     throw new Error(`${version} already released`);

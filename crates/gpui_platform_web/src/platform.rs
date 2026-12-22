@@ -9,12 +9,11 @@ use crate::window::WebWindow;
 use anyhow::Result;
 use futures::channel::oneshot;
 use gpui::{
-    Action, ActivityGuard, AnyWindowHandle, ClipboardEntry, ClipboardItem, ClipboardReadError,
-    ClipboardString, CursorStyle, DummyKeyboardMapper, ForegroundExecutor, GestureTuning, Image,
-    ImageFormat, Keymap, Menu, MenuItem, PathPromptOptions, Platform, PlatformDisplay,
-    PlatformGestures, PlatformKeyboardLayout, PlatformKeyboardMapper, PlatformTextSystem,
-    PlatformWindow, ScrollPhysics, Task, ThermalState, WindowAppearance, WindowKind, WindowParams,
-    popup::PopupNotSupportedError,
+    ActivityGuard, AnyWindowHandle, ClipboardEntry, ClipboardItem, ClipboardReadError,
+    ClipboardString, CursorStyle, ForegroundExecutor, GestureTuning, Image, ImageFormat,
+    PathPromptOptions, Platform, PlatformDisplay, PlatformGestures, PlatformKeyboardLayout,
+    PlatformTextSystem, PlatformWindow, ScrollPhysics, Task, WindowAppearance, WindowKind,
+    WindowParams, popup::PopupNotSupportedError,
 };
 use gpui_renderer_wgpu::{PreparedWebGraphics, WebBackendPreference, WgpuContext, wgpu};
 use std::{
@@ -135,11 +134,7 @@ struct WebPlatformCallbacks {
     open_urls: Option<Box<dyn FnMut(Vec<String>)>>,
     quit: Option<Box<dyn FnMut() -> bool>>,
     reopen: Option<Box<dyn FnMut()>>,
-    app_menu_action: Option<Box<dyn FnMut(&dyn Action)>>,
-    will_open_app_menu: Option<Box<dyn FnMut()>>,
-    validate_app_menu_command: Option<Box<dyn FnMut(&dyn Action) -> bool>>,
     keyboard_layout_change: Option<Box<dyn FnMut()>>,
-    thermal_state_change: Option<Box<dyn FnMut()>>,
 }
 
 impl WebPlatform {
@@ -354,10 +349,6 @@ impl Platform for WebPlatform {
 
     fn hide(&self) {}
 
-    fn hide_other_apps(&self) {}
-
-    fn unhide_other_apps(&self) {}
-
     fn displays(&self) -> Vec<Rc<dyn PlatformDisplay>> {
         vec![self.active_display.clone()]
     }
@@ -500,10 +491,6 @@ impl Platform for WebPlatform {
         receiver
     }
 
-    fn can_select_mixed_files_and_dirs(&self) -> bool {
-        false
-    }
-
     fn reveal_path(&self, _path: &Path) {}
 
     fn open_with_system(&self, _path: &Path) {}
@@ -514,36 +501,6 @@ impl Platform for WebPlatform {
 
     fn on_reopen(&self, callback: Box<dyn FnMut()>) {
         self.callbacks.borrow_mut().reopen = Some(callback);
-    }
-
-    // Browsers expose no system sleep or wake signal; the nearest thing is the
-    // Page Visibility API, which drives `WindowVisibility` instead.
-    fn on_system_sleep(&self, _callback: Box<dyn FnMut()>) {}
-
-    fn on_system_wake(&self, _callback: Box<dyn FnMut()>) {}
-
-    fn set_menus(&self, _menus: Vec<Menu>, _keymap: &Keymap) {}
-
-    fn set_dock_menu(&self, _menu: Vec<MenuItem>, _keymap: &Keymap) {}
-
-    fn on_app_menu_action(&self, callback: Box<dyn FnMut(&dyn Action)>) {
-        self.callbacks.borrow_mut().app_menu_action = Some(callback);
-    }
-
-    fn on_will_open_app_menu(&self, callback: Box<dyn FnMut()>) {
-        self.callbacks.borrow_mut().will_open_app_menu = Some(callback);
-    }
-
-    fn on_validate_app_menu_command(&self, callback: Box<dyn FnMut(&dyn Action) -> bool>) {
-        self.callbacks.borrow_mut().validate_app_menu_command = Some(callback);
-    }
-
-    fn thermal_state(&self) -> ThermalState {
-        ThermalState::Nominal
-    }
-
-    fn on_thermal_state_change(&self, callback: Box<dyn FnMut()>) {
-        self.callbacks.borrow_mut().thermal_state_change = Some(callback);
     }
 
     fn prevent_idle_sleep(&self, reason: &str) -> Task<Result<ActivityGuard>> {
@@ -705,10 +662,6 @@ impl Platform for WebPlatform {
 
     fn keyboard_layout(&self) -> Box<dyn PlatformKeyboardLayout> {
         Box::new(WebKeyboardLayout)
-    }
-
-    fn keyboard_mapper(&self) -> Rc<dyn PlatformKeyboardMapper> {
-        Rc::new(DummyKeyboardMapper)
     }
 
     fn on_keyboard_layout_change(&self, callback: Box<dyn FnMut()>) {

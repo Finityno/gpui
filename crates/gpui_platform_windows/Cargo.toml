@@ -89,6 +89,8 @@ windows-registry.workspace = true
 [target.'cfg(target_os = "windows")'.dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }
 gpui_renderer_d3d11 = { workspace = true, features = ["test-support"] }
+# For a UI Automation client in tests, which sees what a screen reader sees.
+windows = { workspace = true, features = ["Win32_UI_Accessibility"] }
 
 [package.metadata.docs.rs]
 targets = ["x86_64-pc-windows-msvc"]

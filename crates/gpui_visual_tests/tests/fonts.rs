@@ -67,12 +67,25 @@ fn bundled_fonts_cover_every_script_sample() -> Result<()> {
     Ok(())
 }
 
-/// Characters no bundled font covers fall back to the tofu font, not to a font installed on
-/// the machine, even an emoji, which every platform has a font for. This also checks that the
-/// text system reads the tofu font's format 13 `cmap`.
-///
-/// Core Text draws some scripts, such as Linear B, with a system font even when the tofu font
-/// covers them (#470), so the samples are Private Use Area characters.
+/// Shape each sample separately. Core Text can keep drawing with the previous character's
+/// font even when it wouldn't pick that font for the next character on its own (#470).
+#[test]
+fn tofu_covers_bmp_and_supplementary_characters() -> Result<()> {
+    let (text_system, ui_font, tofu) = text_system()?;
+    for ch in [
+        '\u{10000}',
+        '\u{10001}',
+        '\u{16A0}',
+        '\u{E000}',
+        '\u{F0000}',
+    ] {
+        let drawn = characters_drawn_with(&*text_system, &ch.to_string(), ui_font, tofu);
+        assert_eq!(drawn, [ch], "expected U+{:04X} to draw as tofu", ch as u32);
+    }
+    Ok(())
+}
+
+/// Check that a run of uncovered characters stays in the tofu font, including an emoji.
 #[test]
 fn uncovered_characters_fall_back_to_the_tofu_font() -> Result<()> {
     let (text_system, ui_font, tofu) = text_system()?;

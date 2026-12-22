@@ -499,6 +499,15 @@ impl TestWindow {
         !result.propagate
     }
 
+    /// Returns the window control under the pointer using the platform hit-test callback.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn simulate_window_control_hit_test(&self) -> Option<WindowControlArea> {
+        let mut callback = self.0.lock().hit_test_window_control_callback.take()?;
+        let area = callback();
+        self.0.lock().hit_test_window_control_callback = Some(callback);
+        area
+    }
+
     /// Files currently being dragged out of this window, with whether each is a directory.
     pub fn external_drag_files(&self) -> Vec<(PathBuf, bool)> {
         self.0.lock().external_drag_files.clone()

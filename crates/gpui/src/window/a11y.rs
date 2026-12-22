@@ -238,6 +238,21 @@ impl A11y {
         self.active_flag.store(true, Ordering::SeqCst);
     }
 
+    /// Pushes a node whose bounds the window keeps, unless its id is taken: a
+    /// rejected duplicate must not overwrite the bounds of the node before it.
+    pub(crate) fn push_node(
+        &mut self,
+        id: NodeId,
+        node: accesskit::Node,
+        bounds: Bounds<Pixels>,
+    ) -> bool {
+        if !self.nodes.push(id, node) {
+            return false;
+        }
+        self.node_bounds.insert(id, bounds);
+        true
+    }
+
     pub(crate) fn set_focusable(&mut self, node_id: NodeId, focus_id: FocusId) {
         self.nodes.log.focusable(node_id, focus_id);
         self.focus_ids.insert(node_id, focus_id);

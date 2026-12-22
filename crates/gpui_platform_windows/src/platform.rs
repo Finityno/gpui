@@ -94,7 +94,6 @@ struct WindowsPlatformInner {
 
 pub(crate) struct WindowsPlatformState {
     callbacks: PlatformCallbacks,
-    menus: RefCell<Vec<OwnedMenu>>,
     jump_list: RefCell<JumpList>,
     // NOTE: standard cursor handles don't need to close.
     pub(crate) current_cursor: Cell<Option<HCURSOR>>,
@@ -130,8 +129,6 @@ struct PlatformCallbacks {
     quit: Cell<Option<Box<dyn FnMut() -> bool>>>,
     reopen: Cell<Option<Box<dyn FnMut()>>>,
     app_menu_action: Cell<Option<Box<dyn FnMut(&dyn Action)>>>,
-    will_open_app_menu: Cell<Option<Box<dyn FnMut()>>>,
-    validate_app_menu_command: Cell<Option<Box<dyn FnMut(&dyn Action) -> bool>>>,
     keyboard_layout_change: Cell<Option<Box<dyn FnMut()>>>,
     system_sleep: Cell<Option<Box<dyn FnMut()>>>,
     system_wake: Cell<Option<Box<dyn FnMut()>>>,
@@ -154,7 +151,6 @@ impl WindowsPlatformState {
             directx_devices: RefCell::new(directx_devices),
             recovery_nudge: RefCell::new(None),
             low_power_mode_enabled: Cell::new(false),
-            menus: RefCell::new(Vec::new()),
         }
     }
 }
@@ -206,6 +202,7 @@ impl Drop for PowerRequest {
 
 impl WindowsPlatform {
     pub fn new(headless: bool) -> Result<Self> {
+        keep_winrt_factories_loaded()?;
         unsafe {
             OleInitialize(None).context("unable to initialize Windows OLE")?;
         }
@@ -1122,22 +1119,12 @@ impl Platform for WindowsPlatform {
         )
     }
 
-    fn keyboard_mapper(&self) -> Rc<dyn PlatformKeyboardMapper> {
-        Rc::new(WindowsKeyboardMapper::new())
-    }
-
     fn on_keyboard_layout_change(&self, callback: Box<dyn FnMut()>) {
         self.inner
             .state
             .callbacks
             .keyboard_layout_change
             .set(Some(callback));
-    }
-
-    fn on_thermal_state_change(&self, _callback: Box<dyn FnMut()>) {}
-
-    fn thermal_state(&self) -> ThermalState {
-        ThermalState::Nominal
     }
 
     fn prevent_idle_sleep(&self, reason: &str) -> Task<Result<ActivityGuard>> {
@@ -1287,16 +1274,6 @@ impl Platform for WindowsPlatform {
 
     fn hide(&self) {}
 
-    // todo(windows)
-    fn hide_other_apps(&self) {
-        unimplemented!()
-    }
-
-    // todo(windows)
-    fn unhide_other_apps(&self) {
-        unimplemented!()
-    }
-
     fn displays(&self) -> Vec<Rc<dyn PlatformDisplay>> {
         WindowsDisplay::displays()
     }
@@ -1410,11 +1387,6 @@ impl Platform for WindowsPlatform {
         crate::dialog::show_dialog(owner, &self.foreground_executor, move |window| {
             file_save_dialog(directory, suggested_name, Some(window))
         })
-    }
-
-    fn can_select_mixed_files_and_dirs(&self) -> bool {
-        // The FOS_PICKFOLDERS flag toggles between "only files" and "only folders".
-        false
     }
 
     fn reveal_path(&self, path: &Path) {
@@ -1541,14 +1513,6 @@ impl Platform for WindowsPlatform {
             .on_response(&self.foreground_executor, callback);
     }
 
-    fn set_menus(&self, menus: Vec<Menu>, _keymap: &Keymap) {
-        *self.inner.state.menus.borrow_mut() = menus.into_iter().map(|menu| menu.owned()).collect();
-    }
-
-    fn get_menus(&self) -> Option<Vec<OwnedMenu>> {
-        Some(self.inner.state.menus.borrow().clone())
-    }
-
     fn set_dock_menu(&self, menus: Vec<MenuItem>, _keymap: &Keymap) {
         self.set_dock_menus(menus);
     }
@@ -1558,22 +1522,6 @@ impl Platform for WindowsPlatform {
             .state
             .callbacks
             .app_menu_action
-            .set(Some(callback));
-    }
-
-    fn on_will_open_app_menu(&self, callback: Box<dyn FnMut()>) {
-        self.inner
-            .state
-            .callbacks
-            .will_open_app_menu
-            .set(Some(callback));
-    }
-
-    fn on_validate_app_menu_command(&self, callback: Box<dyn FnMut(&dyn Action) -> bool>) {
-        self.inner
-            .state
-            .callbacks
-            .validate_app_menu_command
             .set(Some(callback));
     }
 
@@ -2323,6 +2271,26 @@ fn load_icon() -> Result<HICON> {
     Ok(HICON(handle.0))
 }
 
+/// `windows-core` caches agile WinRT factories for the process lifetime but
+/// doesn't keep COM alive if OLE is already initialized on first activation.
+/// Without a persistent MTA, the last `OleUninitialize` can unload the DLL
+/// behind a cached factory. Establish the MTA before allowing any activation:
+/// pinning it later cannot repair a stale pointer.
+/// See https://github.com/microsoft/windows-rs/issues/1169.
+fn keep_winrt_factories_loaded() -> Result<()> {
+    static PINNED: Mutex<bool> = Mutex::new(false);
+
+    let mut pinned = PINNED.lock();
+    if !*pinned {
+        // SAFETY: This runs during platform startup, outside DllMain and process
+        // shutdown. We intentionally never decrement the MTA usage count so it
+        // outlives every platform, just like the cached factories.
+        unsafe { CoIncrementMTAUsage() }.context("unable to keep WinRT factories loaded")?;
+        *pinned = true;
+    }
+    Ok(())
+}
+
 #[inline]
 fn should_auto_hide_scrollbars() -> Result<bool> {
     let ui_settings = UISettings::new()?;
@@ -2730,6 +2698,44 @@ mod tests {
                 "a\nb\nc\rd".to_string(),
                 vec![6],
             )),
+        );
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn test_winrt_factories_survive_sequential_platform_lifetimes() {
+        const CHILD_ENV: &str = "GPUI_WINRT_FACTORY_CHILD";
+        const COMPLETED: &str = "Both WinRT platform lifetimes completed";
+
+        if std::env::var_os(CHILD_ENV).is_some() {
+            for _ in 0..2 {
+                let _platform =
+                    super::WindowsPlatform::new(true).expect("WindowsPlatform::new(true)");
+                // Release UISettings before teardown, leaving only the cached factory.
+                super::should_auto_hide_scrollbars().expect("read scrollbar settings");
+            }
+            println!("{COMPLETED}");
+            return;
+        }
+
+        let exe = std::env::current_exe().expect("current test executable path");
+        let output = super::new_std_command(&exe)
+            .args([
+                "--exact",
+                "platform::tests::test_winrt_factories_survive_sequential_platform_lifetimes",
+                "--nocapture",
+            ])
+            .env(CHILD_ENV, "1")
+            .output()
+            .expect("failed to spawn isolated child test process");
+
+        // libtest also exits successfully when the exact filter matches no tests.
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains(COMPLETED),
+            "child test did not complete (status {:?})\nstdout:\n{stdout}\nstderr:\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr),
         );
     }
 }

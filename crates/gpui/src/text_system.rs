@@ -423,6 +423,49 @@ impl TextSystem {
         names
     }
 
+    pub(crate) fn platform(&self) -> &dyn PlatformTextSystem {
+        self.platform_text_system.as_ref()
+    }
+
+    /// Try the requested families in order before using the system fallback stack.
+    pub(crate) fn resolve_font_stack(
+        &self,
+        mut font: Font,
+        mut families: impl Iterator<Item = SharedString>,
+    ) -> Option<FontId> {
+        let mut ids = self.font_ids_by_font.upgradable_read();
+        let default_family = font.family.clone();
+        while let Some(family) = families.next() {
+            font.family = family;
+            let CachedFont::Direct(id) = self.lookup_font(&mut ids, &font) else {
+                continue;
+            };
+            let fallbacks = families
+                .map(|family| family.to_string())
+                .collect::<Vec<_>>();
+            if !fallbacks.is_empty() {
+                font.fallbacks = Some(FontFallbacks::from_fonts(fallbacks));
+                if let CachedFont::Direct(id) = self.lookup_font(&mut ids, &font) {
+                    return Some(id);
+                }
+            }
+            return Some(id);
+        }
+        std::iter::once(default_family)
+            .chain(
+                self.fallback_font_stack
+                    .iter()
+                    .map(|fallback| fallback.family.clone()),
+            )
+            .find_map(|family| {
+                font.family = family;
+                match self.lookup_font(&mut ids, &font) {
+                    CachedFont::Direct(id) => Some(id),
+                    CachedFont::Fallback(_) | CachedFont::Missing(_) => None,
+                }
+            })
+    }
+
     /// Add a font's data to the text system.
     ///
     /// Cached font resolution and line layouts are invalidated after installation.
@@ -791,6 +834,24 @@ impl TextSystem {
             .recommended_rendering_mode(font_id, font_size)
     }
 
+    fn lookup_font(
+        &self,
+        ids: &mut RwLockUpgradableReadGuard<'_, FxHashMap<Font, CachedFont>>,
+        font: &Font,
+    ) -> CachedFont {
+        if let Some(cached) = ids.get(font) {
+            return cached.clone();
+        }
+        let cached = match self.platform_text_system.font_id(font) {
+            Ok(id) => CachedFont::Direct(id),
+            Err(error) => CachedFont::Missing(Arc::new(error)),
+        };
+        ids.with_upgraded(|ids| {
+            ids.insert(font.clone(), cached.clone());
+        });
+        cached
+    }
+
     fn resolve_font_uncached(&self, font: &Font) -> FontId {
         let mut font_error = None;
         let font_id = {
@@ -801,20 +862,8 @@ impl TextSystem {
                 return *font_id;
             }
 
-            let mut lookup_font = |candidate: &Font| {
-                let cached = if let Some(cached) = font_ids.get(candidate) {
-                    cached.clone()
-                } else {
-                    let cached = match self.platform_text_system.font_id(candidate) {
-                        Ok(font_id) => CachedFont::Direct(font_id),
-                        Err(error) => CachedFont::Missing(Arc::new(error)),
-                    };
-                    font_ids.with_upgraded(|font_ids| {
-                        font_ids.insert(candidate.clone(), cached.clone());
-                    });
-                    cached
-                };
-                match cached {
+            let mut lookup_font =
+                |candidate: &Font| match self.lookup_font(&mut font_ids, candidate) {
                     CachedFont::Direct(font_id) => Some(font_id),
                     CachedFont::Fallback(_) => None,
                     CachedFont::Missing(error) => {
@@ -823,8 +872,7 @@ impl TextSystem {
                         }
                         None
                     }
-                }
-            };
+                };
 
             if let Some(font_id) = lookup_font(font) {
                 Some(font_id)
@@ -1316,7 +1364,7 @@ impl DerefMut for LineWrapperHandle {
 
 /// The degree of blackness or stroke thickness of a font. This value ranges from 100.0 to 900.0,
 /// with 400.0 as normal.
-#[derive(Clone, Copy, Debug, PartialEq, PartialOrd, Serialize, Deserialize, Add, Sub, FromStr)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, Add, Sub, FromStr)]
 #[serde(transparent)]
 pub struct FontWeight(pub f32);
 
@@ -1339,9 +1387,21 @@ impl Default for FontWeight {
     }
 }
 
+impl PartialEq for FontWeight {
+    fn eq(&self, other: &Self) -> bool {
+        canonical_float_bits(self.0) == canonical_float_bits(other.0)
+    }
+}
+
+impl PartialOrd for FontWeight {
+    fn partial_cmp(&self, other: &Self) -> Option<cmp::Ordering> {
+        Some(crate::geometry::canonical_float_cmp(self.0, other.0))
+    }
+}
+
 impl Hash for FontWeight {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        state.write_u32(u32::from_be_bytes(self.0.to_be_bytes()));
+        canonical_float_bits(self.0).hash(state);
     }
 }
 
@@ -1452,7 +1512,7 @@ pub struct GlyphId(pub u32);
 /// This struct identifies a specific glyph rendering configuration including
 /// font, size, subpixel positioning, and scale factor. It's used to look up
 /// cached raster bounds and sprite atlas entries.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 #[expect(missing_docs)]
 pub struct RenderGlyphParams {
     pub font_id: FontId,
@@ -1465,10 +1525,8 @@ pub struct RenderGlyphParams {
     pub dilation: u8,
 }
 
-impl Eq for RenderGlyphParams {}
-
-impl Hash for RenderGlyphParams {
-    fn hash<H: Hasher>(&self, state: &mut H) {
+impl RenderGlyphParams {
+    fn key(&self) -> impl Eq + Hash {
         let Self {
             font_id,
             glyph_id,
@@ -1479,14 +1537,30 @@ impl Hash for RenderGlyphParams {
             subpixel_rendering,
             dilation,
         } = self;
-        font_id.0.hash(state);
-        glyph_id.0.hash(state);
-        font_size.hash(state);
-        subpixel_variant.hash(state);
-        canonical_float_bits(*scale_factor).hash(state);
-        is_emoji.hash(state);
-        subpixel_rendering.hash(state);
-        dilation.hash(state);
+        (
+            font_id,
+            glyph_id,
+            font_size,
+            subpixel_variant,
+            canonical_float_bits(*scale_factor),
+            is_emoji,
+            subpixel_rendering,
+            dilation,
+        )
+    }
+}
+
+impl PartialEq for RenderGlyphParams {
+    fn eq(&self, other: &Self) -> bool {
+        self.key() == other.key()
+    }
+}
+
+impl Eq for RenderGlyphParams {}
+
+impl Hash for RenderGlyphParams {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.key().hash(state);
     }
 }
 

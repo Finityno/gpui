@@ -54,15 +54,15 @@ use crate::{
     Action, ActionBuildError, ActionRegistry, ActivationPolicy, ActivityGuard, Any, AnyView,
     AnyWindowHandle, AppContext, AppLifecyclePhase, Arena, ArenaBox, Asset, AssetSource,
     BackgroundExecutor, Bounds, ClipboardItem, ClipboardReadError, CursorStyle, DispatchPhase,
-    DisplayChanges, DisplayEvent, DisplayId, EventEmitter, ExternalDragPayload, FocusHandle,
-    FocusMap, ForegroundExecutor, Global, KeyBinding, KeyContext, Keymap, Keystroke, LayoutId,
-    Menu, MenuItem, MissingGlyph, OwnedMenu, PathPromptOptions, Pixels, Platform, PlatformDisplay,
-    PlatformKeyboardLayout, PlatformKeyboardMapper, Point, PowerMode, Priority, PromptBuilder,
-    PromptButton, PromptHandle, PromptLevel, Render, RenderImage, RenderablePromptHandle,
-    Reservation, SharedString, SubscriberSet, Subscription, SvgRenderer, SystemNotification,
-    SystemNotificationResponse, Task, TextRenderingMode, TextSystem, ThermalState, Window,
-    WindowAppearance, WindowButtonLayout, WindowHandle, WindowId, WindowInvalidator,
-    WindowingRequest,
+    DisplayChanges, DisplayEvent, DisplayId, EventEmitter, ExternalDragPayload, FileSystem,
+    FocusHandle, FocusMap, ForegroundExecutor, Global, KeyBinding, KeyContext, Keymap, Keystroke,
+    LayoutId, LocalFileSystem, Menu, MenuItem, MissingGlyph, PathPromptOptions, Pixels, Platform,
+    PlatformDisplay, PlatformKeyboardLayout, PlatformKeyboardMapper, Point, PowerMode, Priority,
+    PromptBuilder, PromptButton, PromptHandle, PromptLevel, Render, RenderImage,
+    RenderablePromptHandle, Reservation, SharedString, SubscriberSet, Subscription, SvgRenderer,
+    SystemNotification, SystemNotificationResponse, Task, TextRenderingMode, TextSystem,
+    ThermalState, Window, WindowAppearance, WindowButtonLayout, WindowHandle, WindowId,
+    WindowInvalidator, WindowingRequest,
     colors::{Colors, GlobalColors},
     hash, init_app_menus,
 };
@@ -273,7 +273,8 @@ impl Application {
         let mut context_lock = self.0.borrow_mut();
         let asset_source = Arc::new(asset_source);
         context_lock.asset_source = asset_source.clone();
-        context_lock.svg_renderer = SvgRenderer::new(asset_source);
+        context_lock.svg_renderer =
+            SvgRenderer::new(asset_source, context_lock.text_system.clone());
         drop(context_lock);
         self
     }
@@ -984,6 +985,7 @@ pub struct App {
     pub(crate) window_handles: FxHashMap<WindowId, AnyWindowHandle>,
     pub(crate) focus_handles: Arc<RwLock<FocusMap>>,
     pub(crate) keymap: Rc<RefCell<Keymap>>,
+    menus: RefCell<Option<Vec<Menu>>>,
     pub(crate) keyboard_layout: Box<dyn PlatformKeyboardLayout>,
     pub(crate) keyboard_mapper: Rc<dyn PlatformKeyboardMapper>,
     pub(crate) global_action_listeners:
@@ -1045,6 +1047,7 @@ pub struct App {
     // assets
     pub(crate) loading_assets: FxHashMap<(TypeId, u64), Box<dyn Any>>,
     asset_source: Arc<dyn AssetSource>,
+    file_system: Arc<dyn FileSystem>,
     pub(crate) svg_renderer: SvgRenderer,
     http_client: Arc<dyn HttpClient>,
 
@@ -1116,7 +1119,7 @@ impl App {
         let mut entities = EntityMap::new();
         entities.access_log.enabled = crate::window::view_retention::view_retention_from_environment();
         let keyboard_layout = platform.keyboard_layout();
-        let keyboard_mapper = platform.keyboard_mapper();
+        let keyboard_mapper = keyboard_layout.mapper();
         let power_mode = platform.power_mode();
 
         #[cfg(any(test, gpui_leak_detection))]
@@ -1127,20 +1130,21 @@ impl App {
             app: RefCell::new(App {
                 this: this.clone(),
                 platform: platform.clone(),
-                text_system,
+                text_system: text_system.clone(),
                 text_rendering_mode: Rc::new(Cell::new(TextRenderingMode::default())),
                 mode: GpuiMode::Production,
                 actions: Rc::new(ActionRegistry::default()),
                 pending_updates: 0,
                 active_drag: None,
                 platform_owned_drag: None,
+                file_system: Arc::new(LocalFileSystem::new(background_executor.clone())),
                 background_executor,
                 foreground_executor,
                 #[cfg(feature = "profiler")]
                 foreground_journal,
                 #[cfg(all(feature = "profiler", not(target_family = "wasm")))]
                 hang_monitor: None,
-                svg_renderer: SvgRenderer::new(asset_source.clone()),
+                svg_renderer: SvgRenderer::new(asset_source.clone(), text_system),
                 loading_assets: Default::default(),
                 asset_source,
                 http_client,
@@ -1158,6 +1162,7 @@ impl App {
                 window_handles: FxHashMap::default(),
                 focus_handles: Arc::new(RwLock::new(FocusMap::default())),
                 keymap: Rc::new(RefCell::new(Keymap::default())),
+                menus: RefCell::new(None),
                 keyboard_layout,
                 keyboard_mapper,
                 global_action_listeners: Default::default(),
@@ -1224,7 +1229,7 @@ impl App {
                 if let Some(app) = app.upgrade() {
                     let cx = &mut app.borrow_mut();
                     cx.keyboard_layout = cx.platform.keyboard_layout();
-                    cx.keyboard_mapper = cx.platform.keyboard_mapper();
+                    cx.keyboard_mapper = cx.keyboard_layout.mapper();
                     cx.keyboard_layout_observers
                         .clone()
                         .retain(move |callback| (callback)(cx));
@@ -2343,6 +2348,11 @@ impl App {
         self.restart_arguments = arguments;
     }
 
+    /// Returns the filesystem used to load images and external SVGs from paths.
+    pub(crate) fn file_system(&self) -> &Arc<dyn FileSystem> {
+        &self.file_system
+    }
+
     /// Returns the HTTP client for the application.
     pub fn http_client(&self) -> Arc<dyn HttpClient> {
         self.http_client.clone()
@@ -3233,12 +3243,13 @@ impl App {
     /// Sets the menu bar for this application. This will replace any existing menu bar.
     pub fn set_menus(&self, menus: impl IntoIterator<Item = Menu>) {
         let menus: Vec<Menu> = menus.into_iter().collect();
-        self.platform.set_menus(menus, &self.keymap.borrow());
+        self.platform.install_menus(&menus, &self.keymap.borrow());
+        self.menus.replace(Some(menus));
     }
 
-    /// Gets the menu bar for this application.
-    pub fn get_menus(&self) -> Option<Vec<OwnedMenu>> {
-        self.platform.get_menus()
+    /// Returns the last menu bar passed to [`Self::set_menus`], or `None` if never set.
+    pub fn get_menus(&self) -> Option<Vec<Menu>> {
+        self.menus.borrow().clone()
     }
 
     /// Sets the right click menu for the app icon in the dock

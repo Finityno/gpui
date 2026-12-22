@@ -123,8 +123,9 @@ Follow `CONTRIBUTING.md` and `.github/pull_request_template.md`.
   keep it and update it only where the change has moved on. Add `Closes #N` for
   each resolved issue. Public API changes must link the prior discussion.
 - **Testing:** list the checks you actually ran, the platforms and display
-  backends they ran on, and any gaps. Visual changes need screenshots or a
-  video; stop and ask the user for them if none were provided.
+  backends they ran on, and any gaps. For visual changes, include screenshots
+  or a video if available. Otherwise, ask the user to attach them to the PR
+  and continue without waiting for a reply.
 - **Self-review:** tick a box only after the user has confirmed it. Leave it
   unticked otherwise.
 - If the user isn't a GPUI maintainer, confirm the CLA is signed and that

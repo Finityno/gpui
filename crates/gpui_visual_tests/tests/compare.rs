@@ -8,7 +8,7 @@ use std::{
 use anyhow::Result;
 use gpui_visual_tests::{
     ImageEntry, Manifest, Platform,
-    compare::{Finding, Report, Thresholds, compare_render_sets},
+    compare::{Finding, Report, Shares, Thresholds, compare_render_sets},
 };
 use image::{Rgba, RgbaImage};
 
@@ -242,5 +242,65 @@ fn cross_platform_differences_within_the_margin_pass() -> Result<()> {
         "{:?}",
         report.findings
     );
+    Ok(())
+}
+
+#[test]
+fn every_image_of_a_platform_pair_records_its_shares() -> Result<()> {
+    let directory = directory("platform_pairs");
+    write_set(&directory.join("baseline"), "linux", &[("a.png", image(0))]);
+    write_set(
+        &directory.join("baseline"),
+        "macos",
+        &[("a.png", image(100))],
+    );
+    write_set(&directory.join("current"), "linux", &[("a.png", image(0))]);
+    write_set(
+        &directory.join("current"),
+        "macos",
+        &[("a.png", image(105))],
+    );
+    let report = compare(&directory)?;
+
+    let [pair] = report.platform_pairs.as_slice() else {
+        panic!("expected one pair: {:?}", report.platform_pairs);
+    };
+    assert_eq!(
+        (pair.platforms.0.to_string(), pair.platforms.1.to_string()),
+        ("linux".to_string(), "macos".to_string())
+    );
+    assert_eq!(
+        pair.images.get("a.png"),
+        Some(&Shares {
+            baseline: 0.01,
+            current: 0.0105,
+        })
+    );
+    Ok(())
+}
+
+#[test]
+fn the_json_report_marks_which_findings_fail() -> Result<()> {
+    let directory = directory("json_failures");
+    write_set(&directory.join("baseline"), "linux", &[("a.png", image(0))]);
+    write_set(
+        &directory.join("current"),
+        "linux",
+        &[("a.png", image(1)), ("b.png", image(0))],
+    );
+    let report = serde_json::to_value(compare(&directory)?)?;
+
+    let findings: Vec<(&str, bool)> = report["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|finding| {
+            (
+                finding["kind"].as_str().unwrap(),
+                finding["failure"].as_bool().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(findings, [("image_added", false), ("image_changed", true)]);
     Ok(())
 }

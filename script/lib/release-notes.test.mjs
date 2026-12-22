@@ -47,6 +47,39 @@ function fixture(t) {
   return { write, read, notes, commit, run, cwd };
 }
 
+test("range preview collects new fragments across a release, not checkout history", (t) => {
+  const { write, notes, commit, run, cwd } = fixture(t);
+  const old = "release_notes/breaking/old.md";
+  write(old, "gpui: Existing change.");
+  commit("Existing (#1)");
+  const base = run("git", "rev-parse", "HEAD").trim();
+  write(old, "gpui: Existing change clarified.");
+  write(fragment, "gpui: Draft.");
+  commit("Add API (#2)");
+  write(fragment, "gpui: [Migrate](#migration).\n\n## Steps\n\nCall `new`.");
+  commit("Clarify (#3)");
+  notes("release", "0.4.0", "--date", "2027-01-15");
+  commit("Release");
+  write(fragment, "gpui: Next change.");
+  const dropped = "release_notes/breaking/dropped.md";
+  write(dropped, "gpui: Withdrawn.");
+  commit("Next (#4)");
+  rmSync(join(cwd, dropped));
+  commit("Withdraw");
+  const target = run("git", "rev-parse", "HEAD").trim();
+  const preview = notes("preview", `${base}..HEAD`);
+  assert.match(preview, /### Steps \{#new-api\}\n\nCall `new`/);
+  assert.match(preview, /gpui: Next change/);
+  assert.doesNotMatch(preview, /Existing|Draft|Older|Withdrawn|0\.4\.0/);
+  write(fragment, "gpui: Later.");
+  commit("Later (#5)");
+  write(fragment, "Invalid working copy");
+  assert.equal(notes("preview", `${base}..${target}`), preview);
+  assert.doesNotMatch(notes("preview", "HEAD..HEAD"), /gpui:/);
+  assert.throws(() => notes("preview", `HEAD..${base}`), /ancestor/);
+  assert.throws(() => notes("preview", "HEAD...HEAD"), /OLD\.\.NEW/);
+});
+
 test("release refuses to omit tracked fragments in a sparse checkout", (t) => {
   const { write, read, notes, commit, run, cwd } = fixture(t);
   mkdirSync(join(cwd, "release_notes/fixed"));

@@ -58,6 +58,8 @@ When preparing your PR:
 - **Keep each PR about one thing**, leaving unrelated features and refactoring for another PR.
 - **Sign the [Contributor License Agreement](https://zed.dev/cla)** so that your contribution can be merged.
 
+Maintainers cutting a release should follow the [GPUI release runbook](./RELEASING.md).
+
 ### Pull request titles
 
 We squash-merge pull requests, so the PR title becomes the commit subject on `main`.

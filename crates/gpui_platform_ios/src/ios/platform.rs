@@ -17,10 +17,9 @@ use futures::{
     channel::{mpsc, oneshot},
 };
 use gpui::{
-    Action, AnyWindowHandle, AppLifecyclePhase, ClipboardItem, CursorStyle, DummyKeyboardMapper,
-    ForegroundExecutor, Keymap, Menu, MenuItem, PathPromptOptions, Platform, PlatformDisplay,
-    PlatformKeyboardLayout, PlatformKeyboardMapper, PlatformTextSystem, PlatformWindow, PowerMode,
-    Result, Task, ThermalState, WindowAppearance, WindowParams,
+    AnyWindowHandle, AppLifecyclePhase, ClipboardItem, CursorStyle, ForegroundExecutor,
+    PathPromptOptions, Platform, PlatformDisplay, PlatformKeyboardLayout, PlatformTextSystem,
+    PlatformWindow, PowerMode, Result, Task, ThermalState, WindowAppearance, WindowParams,
 };
 use gpui_platform_apple::{
     AppleDispatcher, keychain, main_thread_marker,
@@ -224,14 +223,6 @@ impl Platform for IosPlatform {
         // iOS apps cannot hide themselves
     }
 
-    fn hide_other_apps(&self) {
-        // Not applicable on iOS
-    }
-
-    fn unhide_other_apps(&self) {
-        // Not applicable on iOS
-    }
-
     fn displays(&self) -> Vec<Rc<dyn PlatformDisplay>> {
         IosDisplay::all()
             .map(|display| Rc::new(display) as Rc<dyn PlatformDisplay>)
@@ -336,10 +327,6 @@ impl Platform for IosPlatform {
         rx
     }
 
-    fn can_select_mixed_files_and_dirs(&self) -> bool {
-        false
-    }
-
     fn reveal_path(&self, _path: &Path) {
         // iOS doesn't have a file manager like Finder
     }
@@ -359,10 +346,6 @@ impl Platform for IosPlatform {
         // iOS handles app reopening through scene lifecycle
     }
 
-    fn on_system_wake(&self, _callback: Box<dyn FnMut()>) {}
-
-    fn on_system_sleep(&self, _callback: Box<dyn FnMut()>) {}
-
     fn prevent_idle_sleep(&self, _reason: &str) -> Task<Result<gpui::ActivityGuard>> {
         Task::ready(Err(anyhow!(
             "Idle sleep prevention is not implemented for iOS"
@@ -375,27 +358,6 @@ impl Platform for IosPlatform {
 
     fn on_memory_warning(&self, callback: Box<dyn FnMut()>) {
         self.0.application.memory_warning.set(callback);
-    }
-
-    fn set_menus(&self, _menus: Vec<Menu>, _keymap: &Keymap) {
-        // iOS doesn't have a menu bar
-        // Could potentially integrate with UIMenuBuilder for context menus
-    }
-
-    fn set_dock_menu(&self, _menu: Vec<MenuItem>, _keymap: &Keymap) {
-        // iOS doesn't have a dock menu
-    }
-
-    fn on_app_menu_action(&self, _callback: Box<dyn FnMut(&dyn Action)>) {
-        // Not applicable on iOS
-    }
-
-    fn on_will_open_app_menu(&self, _callback: Box<dyn FnMut()>) {
-        // Not applicable on iOS
-    }
-
-    fn on_validate_app_menu_command(&self, _callback: Box<dyn FnMut(&dyn Action) -> bool>) {
-        // Not applicable on iOS
     }
 
     fn app_path(&self) -> Result<PathBuf> {
@@ -487,10 +449,6 @@ impl Platform for IosPlatform {
 
     fn keyboard_layout(&self) -> Box<dyn PlatformKeyboardLayout> {
         Box::new(IosKeyboardLayout)
-    }
-
-    fn keyboard_mapper(&self) -> Rc<dyn PlatformKeyboardMapper> {
-        Rc::new(DummyKeyboardMapper)
     }
 }
 

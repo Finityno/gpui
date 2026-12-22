@@ -16,6 +16,24 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  extra-tests:
+    if: github.repository == 'zed-industries/gpui'
+    name: Examples, Web and hot reload tests (Linux)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/ci-setup
+      - uses: ./.github/actions/linux-deps
+      - name: Run Web unit tests on the host
+        run: cargo test --locked -p gpui_platform_web --lib
+      - name: Run example tests
+        run: cargo test --locked -p gpui --examples --features test-support
+      - name: Run hot reload tests
+        run: 'cargo test --locked -p gpui --lib --features hot-reload hot_reload::'
+
   platform:
     if: github.repository == 'zed-industries/gpui'
     uses: ./.github/workflows/platform.yml

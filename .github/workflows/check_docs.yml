@@ -12,6 +12,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: check-docs-pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
 jobs:
   formatting-and-links:
     runs-on: ubuntu-latest

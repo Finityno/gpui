@@ -14,7 +14,12 @@ const migrationUrl = "https://gpui.rs/docs/reference/migrations/#";
 const attribution =
   / \(\[#(\d+)\]\(https:\/\/github\.com\/zed-industries\/gpui\/pull\/\1\)\)$/;
 
-function parseFragment(path, slug, source) {
+export function parseFragment(path, source) {
+  const [, category, name, extra] = path.split("/");
+  if (!categories.has(category))
+    throw new Error(`${path}: unexpected release note category`);
+  const slug = /^([a-z0-9]+(?:-[a-z0-9]+)*)\.md$/.exec(name)?.[1];
+  if (!slug || extra) throw new Error(`${path}: expected kebab-case.md`);
   const [paragraph, ...rest] = source.trim().split(/\n[ \t]*\n/);
   const summary = paragraph.replace(/\s*\n\s*/g, " ");
   const crate = /^([a-z][a-z0-9_-]*(?:, [a-z][a-z0-9_-]*)*): \S/.exec(
@@ -55,6 +60,7 @@ function parseFragment(path, slug, source) {
   }
   return {
     path,
+    category,
     crate,
     slug,
     migration,
@@ -108,22 +114,15 @@ export function readRelease(root) {
       throw new Error(`${folder}: unexpected release note category`);
     for (const file of list(folder)) {
       const path = `${folder}/${file.name}`;
-      const slug = /^([a-z0-9]+(?:-[a-z0-9]+)*)\.md$/.exec(file.name)?.[1];
-      if (!file.isFile() || !slug)
-        throw new Error(`${path}: expected kebab-case.md`);
-      const fragment = parseFragment(path, slug, read(path));
+      if (!file.isFile()) throw new Error(`${path}: expected kebab-case.md`);
+      const fragment = parseFragment(path, read(path));
       const summary = fragment.summary.replace(attribution, "");
       if (summaries.has(summary)) throw new Error(`${path}: duplicate summary`);
       summaries.add(summary);
       if (fragment.migration) checkHeadings(path, fragment.migration, ids);
-      fragments.push({ ...fragment, category: dir.name });
+      fragments.push(fragment);
     }
   }
-  fragments.sort(
-    (a, b) =>
-      a.crate.localeCompare(b.crate, "en") ||
-      a.slug.localeCompare(b.slug, "en"),
-  );
   return { notes, guide, fragments };
 }
 
@@ -149,12 +148,17 @@ function insert(source, heading, content) {
   );
 }
 
-export function renderRelease({ notes, guide, fragments }, release) {
+export function renderSections(fragments, release) {
+  const sorted = fragments.toSorted(
+    (a, b) =>
+      a.crate.localeCompare(b.crate, "en") ||
+      a.slug.localeCompare(b.slug, "en"),
+  );
   const sections = [];
   const migrations = [];
   for (const [category, title] of categories) {
     const bullets = [];
-    for (const fragment of fragments.filter((f) => f.category === category)) {
+    for (const fragment of sorted.filter((f) => f.category === category)) {
       let summary = fragment.summary;
       if (release && !attribution.test(summary)) {
         const pr = release.pullRequest(fragment.path);
@@ -173,12 +177,13 @@ export function renderRelease({ notes, guide, fragments }, release) {
         `${title} {#v${release.version.replaceAll(".", "-")}}`,
       );
   }
+  return { notes: sections.join("\n\n"), guide: migrations.join("\n\n") };
+}
+
+export function renderRelease({ notes, guide, fragments }, release) {
+  const content = renderSections(fragments, release);
   return {
-    notes: insert(notes, "## Unreleased", sections.join("\n\n")),
-    guide: insert(
-      guide,
-      "## Unreleased {#unreleased}",
-      migrations.join("\n\n"),
-    ),
+    notes: insert(notes, "## Unreleased", content.notes),
+    guide: insert(guide, "## Unreleased {#unreleased}", content.guide),
   };
 }
