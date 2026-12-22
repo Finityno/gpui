@@ -199,6 +199,8 @@ pub struct Scene {
     step_hold: Option<std::time::Duration>,
     /// What [`Self::lift_stepped_quads`] took out of the scene.
     lifted_quads: Vec<LiftedQuad>,
+    /// Why the last [`Self::lift_stepped_quads`] left a blinking quad in.
+    lift_refusal: Option<&'static str>,
     /// Moves referenced by each primitive's transition id (`pad`, or the
     /// background's transition bits for quads).
     pub(crate) transitions: Vec<SceneTransition>,
@@ -288,6 +290,7 @@ impl Scene {
         self.shimmer_hold = std::time::Duration::ZERO;
         self.step_hold = None;
         self.lifted_quads.clear();
+        self.lift_refusal = None;
         self.loop_damage.take();
     }
 
@@ -1650,18 +1653,26 @@ impl Scene {
     /// Returns whether the quads were taken out.
     pub fn lift_stepped_quads(&mut self) -> bool {
         self.restore_lifted_quads();
+        self.lift_refusal = None;
         let settled = self.transitioned.is_empty()
             || self.transitions_end_at
                 .is_none_or(|end| self.last_advanced_at.is_some_and(|at| at >= end));
-        if self.step_hold.is_none() || !settled || !self.only_quads_loop() {
+        if self.step_hold.is_none() {
+            return false;
+        }
+        if !settled || !self.only_quads_loop() {
+            self.lift_refusal = Some("something else animates");
             return false;
         }
         for position in 0..self.animated_quads.len() {
-            let Some(lifted) = self.liftable_quad(self.animated_quads[position]) else {
-                self.lifted_quads.clear();
-                return false;
-            };
-            self.lifted_quads.push(lifted);
+            match self.liftable_quad(self.animated_quads[position]) {
+                Ok(lifted) => self.lifted_quads.push(lifted),
+                Err(refusal) => {
+                    self.lifted_quads.clear();
+                    self.lift_refusal = Some(refusal);
+                    return false;
+                }
+            }
         }
         for lifted in &self.lifted_quads {
             let background = &mut self.quads[lifted.index as usize].background;
@@ -1675,6 +1686,12 @@ impl Scene {
         &self.lifted_quads
     }
 
+    /// Why the last [`Self::lift_stepped_quads`] left a blinking quad in, for
+    /// the present trace: the window presents at every step until it is gone.
+    pub(crate) fn lift_refusal(&self) -> Option<&'static str> {
+        self.lift_refusal
+    }
+
     /// Puts the lifted quads back as they were.
     pub fn restore_lifted_quads(&mut self) {
         for lifted in self.lifted_quads.drain(..) {
@@ -1682,31 +1699,53 @@ impl Scene {
         }
     }
 
-    fn liftable_quad(&self, index: u32) -> Option<LiftedQuad> {
+    fn liftable_quad(&self, index: u32) -> Result<LiftedQuad, &'static str> {
         let quad = &self.quads[index as usize];
         let animation = quad.background.time_animation();
-        let animation = self.quad_animations.get((animation as usize).wrapping_sub(1))?;
-        let cycle = animation.opacity.filter(|_| animation.offset.is_none())?;
-        let mut color = animation.background.as_solid()?;
+        let animation = self
+            .quad_animations
+            .get((animation as usize).wrapping_sub(1))
+            .ok_or("no animation")?;
+        let cycle = animation
+            .opacity
+            .filter(|_| animation.offset.is_none())
+            .ok_or("it moves")?;
+        let mut color = animation.background.as_solid().ok_or("not one color")?;
         let transition = quad.background.time_transition();
         if transition != 0 {
-            color.a *= self.transition_states.get(transition as usize - 1)?.1;
+            color.a *= self
+                .transition_states
+                .get(transition as usize - 1)
+                .ok_or("no transition")?
+                .1;
         }
-        let plain = color.a >= 1.0
-            && !quad.background.is_glass_content()
-            && quad.border_widths == Edges::default()
-            && !quad.has_rounded_corners()
-            && cycle.steps()?.iter().all(|&(_, opacity)| opacity == 0.0 || opacity == 1.0)
-            && core_is_fully_covered(quad, &self.rounded_clips);
         let shown = quad.bounds.intersect(&quad.content_mask.bounds);
         let edges = [shown.left(), shown.top(), shown.right(), shown.bottom()];
-        if !plain || shown.is_empty() || edges.iter().any(|edge| edge.0.fract() != 0.0)
-            || self.is_painted_over(index, &shown)
-        {
-            return None;
+        let steps_fully = cycle
+            .steps()
+            .is_some_and(|steps| steps.iter().all(|&(_, opacity)| opacity == 0.0 || opacity == 1.0));
+        let refusal = if color.a < 1.0 {
+            Some("translucent")
+        } else if quad.background.is_glass_content() {
+            Some("glass content")
+        } else if quad.border_widths != Edges::default() || quad.has_rounded_corners() {
+            Some("bordered or rounded")
+        } else if !steps_fully {
+            Some("it fades")
+        } else if !core_is_fully_covered(quad, &self.rounded_clips) {
+            Some("cut by a rounded clip")
+        } else if shown.is_empty() {
+            Some("clipped away")
+        } else if edges.iter().any(|edge| edge.0.fract() != 0.0) {
+            Some("between pixels")
+        } else {
+            self.painted_over_by(index, &shown)
+        };
+        if let Some(refusal) = refusal {
+            return Err(refusal);
         }
         let [left, top, right, bottom] = edges.map(|edge| DevicePixels(edge.0 as i32));
-        Some(LiftedQuad {
+        Ok(LiftedQuad {
             index,
             painted: quad.background,
             bounds: Bounds::from_corners(crate::point(left, top), crate::point(right, bottom)),
@@ -1715,10 +1754,10 @@ impl Scene {
         })
     }
 
-    /// Whether anything may be drawn over `area` after the quad at `index`.
+    /// What may be drawn over `area` after the quad at `index`, if anything.
     /// Primitives of its own order count too: outside a layer they never
     /// overlap it, and inside one some are drawn after it.
-    fn is_painted_over(&self, index: u32, area: &Bounds<ScaledPixels>) -> bool {
+    fn painted_over_by(&self, index: u32, area: &Bounds<ScaledPixels>) -> Option<&'static str> {
         let order = self.quads[index as usize].order;
         let covers = |at: DrawOrder, reach: Bounds<ScaledPixels>, mask: &ContentMask<ScaledPixels>| {
             at >= order && reach.intersect(&mask.bounds).intersects(area)
@@ -1727,35 +1766,46 @@ impl Scene {
         let sprite_reach = |bounds: Bounds<ScaledPixels>, transformation: &TransformationMatrix, mask: &ContentMask<ScaledPixels>| {
             if *transformation == TransformationMatrix::unit() { bounds } else { mask.bounds }
         };
-        self.shadows.iter().any(|shadow| {
+        if self.shadows.iter().any(|shadow| {
             let reach = if shadow.inset != 0 {
                 shadow.element_bounds
             } else {
                 shadow.bounds.dilate(ScaledPixels(3.0 * shadow.blur_radius.0))
             };
             covers(shadow.order, reach, &shadow.content_mask)
-        })
-            || self.quads.iter().enumerate().any(|(other, quad)| {
-                other != index as usize && covers(quad.order, quad.bounds, &quad.content_mask)
-            })
-            || self.paths.iter().any(|path| covers(path.order, path.bounds, path.content_mask()))
-            || self.underlines.iter().any(|underline| {
-                covers(underline.order, underline.bounds, &underline.content_mask)
-            })
-            || self.monochrome_sprites.iter().any(|sprite| {
-                covers(sprite.order, sprite_reach(sprite.bounds, &sprite.transformation, &sprite.content_mask), &sprite.content_mask)
-            })
-            || self.subpixel_sprites.iter().any(|sprite| {
-                covers(sprite.order, sprite_reach(sprite.bounds, &sprite.transformation, &sprite.content_mask), &sprite.content_mask)
-            })
-            || self.polychrome_sprites.iter().any(|sprite| {
-                covers(sprite.order, sprite.bounds, &sprite.content_mask)
-            })
-            || self.surfaces.iter().any(|surface| {
-                covers(surface.order, surface.bounds, &surface.content_mask)
-            })
-            || self.backdrop_blurs.iter().any(|blur| covers(blur.order, blur.bounds, &blur.content_mask))
-            || self.native_views.iter().any(|view| covers(view.order, view.bounds, &view.content_mask))
+        }) {
+            Some("under a shadow")
+        } else if self.quads.iter().enumerate().any(|(other, quad)| {
+            other != index as usize
+                && covers(quad.order, quad.bounds, &quad.content_mask)
+                && !leaves_unpainted(quad, area)
+        }) {
+            Some("under a quad")
+        } else if self.paths.iter().any(|path| covers(path.order, path.bounds, path.content_mask())) {
+            Some("under a path")
+        } else if self.underlines.iter().any(|underline| {
+            covers(underline.order, underline.bounds, &underline.content_mask)
+        }) {
+            Some("under an underline")
+        } else if self.monochrome_sprites.iter().any(|sprite| {
+            covers(sprite.order, sprite_reach(sprite.bounds, &sprite.transformation, &sprite.content_mask), &sprite.content_mask)
+        }) || self.subpixel_sprites.iter().any(|sprite| {
+            covers(sprite.order, sprite_reach(sprite.bounds, &sprite.transformation, &sprite.content_mask), &sprite.content_mask)
+        }) {
+            Some("under a glyph or icon")
+        } else if self.polychrome_sprites.iter().any(|sprite| {
+            covers(sprite.order, sprite.bounds, &sprite.content_mask)
+        }) || self.surfaces.iter().any(|surface| {
+            covers(surface.order, surface.bounds, &surface.content_mask)
+        }) {
+            Some("under an image")
+        } else if self.backdrop_blurs.iter().any(|blur| covers(blur.order, blur.bounds, &blur.content_mask)) {
+            Some("under a blur")
+        } else if self.native_views.iter().any(|view| covers(view.order, view.bounds, &view.content_mask)) {
+            Some("under a native view")
+        } else {
+            None
+        }
     }
 
     /// Which finished frame this scene holds; see [`Self::content_id`]'s
@@ -1945,21 +1995,23 @@ impl Scene {
             PaintedPath::draws_the_same,
             |path| Some((path.paint.bounds, &path.paint.content_mask)),
         )?;
+        let (old_sprites, sprites) = without_common_bits(&old.monochrome_sprites, &self.monochrome_sprites);
         changed.compare(
-            &old.monochrome_sprites,
-            &self.monochrome_sprites,
+            old_sprites,
+            sprites,
             |sprite| (sprite.order, sprite.tile.texture_id.index, sprite.tile.tile_id.0),
-            PartialEq::eq,
+            same_sprite,
             |sprite| {
                 (sprite.transformation == TransformationMatrix::unit())
                     .then_some((sprite.bounds, &sprite.content_mask))
             },
         )?;
+        let (old_sprites, sprites) = without_common_bits(&old.subpixel_sprites, &self.subpixel_sprites);
         changed.compare(
-            &old.subpixel_sprites,
-            &self.subpixel_sprites,
+            old_sprites,
+            sprites,
             |sprite| (sprite.order, sprite.tile.texture_id.index, sprite.tile.tile_id.0),
-            PartialEq::eq,
+            same_sprite,
             |sprite| {
                 (sprite.transformation == TransformationMatrix::unit())
                     .then_some((sprite.bounds, &sprite.content_mask))
@@ -2659,6 +2711,50 @@ fn core_is_fully_covered(quad: &Quad, rounded_clips: &[RoundedClipNode]) -> bool
     true
 }
 
+/// Whether `area` is in the part of `quad` that paints nothing: inside the
+/// border of a box without a fill. Every bordered element paints one over its
+/// children, and there the shaders blend a background of alpha 0, which leaves
+/// each byte as it was.
+///
+/// Inside the outer edge by the border's width plus the antialiasing ramp and
+/// a margin (see [`core_is_fully_covered`]), a pixel is past the inner edge
+/// too. That edge is only approximated around corners with sides of different
+/// widths, so those count as painted.
+fn leaves_unpainted(quad: &Quad, area: &Bounds<ScaledPixels>) -> bool {
+    const PRECISE: f32 = 262144.0;
+    const CLEAR_OF_THE_BORDER: f32 = 0.75;
+    // The shaders dither gradients, which can make alpha 0 a faint fill. An
+    // animated background is only invisible for now.
+    let empty = quad.background.as_solid().is_some_and(|fill| fill.is_transparent())
+        && quad.background.time_animation() == 0;
+    if !empty {
+        return false;
+    }
+    let bounds = &quad.bounds;
+    if [bounds.left(), bounds.top(), bounds.right(), bounds.bottom()]
+        .into_iter()
+        .any(|edge| edge.0.abs() >= PRECISE)
+    {
+        return false;
+    }
+    let widths = &quad.border_widths;
+    let even = widths.top == widths.right && widths.top == widths.bottom && widths.top == widths.left;
+    if quad.has_rounded_corners() && !even {
+        return false;
+    }
+    let widest = widths.top.0.max(widths.right.0).max(widths.bottom.0).max(widths.left.0);
+    [
+        (area.left(), area.top()),
+        (area.right(), area.top()),
+        (area.left(), area.bottom()),
+        (area.right(), area.bottom()),
+    ]
+    .into_iter()
+    .all(|(x, y)| {
+        rounded_rect_sdf(x.0, y.0, bounds, &quad.corner_radii) <= -(widest + CLEAR_OF_THE_BORDER)
+    })
+}
+
 /// The rectangles the backends' `opaque_quad_core` may draw for `quad`: its
 /// bounds when unrounded, otherwise the band clear of the top and bottom
 /// corner arcs and the band clear of the left and right ones (a backend
@@ -2792,6 +2888,85 @@ fn without_common_ends<'a, T>(
     let start = old.iter().zip(new).take_while(|(old, new)| same(old, new)).count();
     let (old, new) = (&old[start..], &new[start..]);
     let end = old.iter().rev().zip(new.iter().rev()).take_while(|(old, new)| same(old, new)).count();
+    (&old[..old.len() - end], &new[..new.len() - end])
+}
+
+/// Glyph sprites, of which a frame has thousands, almost all of them where
+/// they were: comparing those a field at a time costs more than anything else
+/// in telling two scenes apart.
+///
+/// # Safety
+///
+/// Every byte of a value is initialized: the type is `repr(C)` and as large as
+/// its fields together, which leaves no room for padding.
+unsafe trait WithoutPadding: Copy {}
+
+const _: () = {
+    // Every field is made of 32-bit integers, floats and `repr(C)` enums.
+    assert!(size_of::<AtlasTile>() == 32);
+    assert!(size_of::<SpriteEffect>() == 64);
+    assert!(size_of::<MonochromeSprite>() == 184 && align_of::<MonochromeSprite>() == 4);
+    assert!(size_of::<SubpixelSprite>() == 184 && align_of::<SubpixelSprite>() == 4);
+};
+
+// SAFETY: its fields take 8 (order, pad), 32 (tile), 16 (bounds), 16 (mask),
+// 16 (color), 64 (effect), 24 (transformation) and 8 (clips) bytes, which are
+// the 184 it has.
+unsafe impl WithoutPadding for MonochromeSprite {}
+// SAFETY: as for `MonochromeSprite`, whose fields it has.
+unsafe impl WithoutPadding for SubpixelSprite {}
+
+fn same_sprite<T: WithoutPadding + PartialEq>(old: &T, new: &T) -> bool {
+    same_bits(std::slice::from_ref(old), std::slice::from_ref(new)) || old == new
+}
+
+fn words_of<T: WithoutPadding>(items: &[T]) -> &[u32] {
+    const { assert!(align_of::<T>() == align_of::<u32>() && size_of::<T>().is_multiple_of(4)) };
+    // SAFETY: the slice covers exactly the memory of `items`, borrowed for as
+    // long, which is aligned as a `u32` is and whose size is a multiple of
+    // one's, as asserted above. All of it is initialized by the contract of
+    // `WithoutPadding`, and any 32 bits are a `u32`.
+    unsafe { std::slice::from_raw_parts(items.as_ptr().cast(), size_of_val(items) / 4) }
+}
+
+/// Whether `old` and `new`, as many of each, are the same bits.
+fn same_bits<T: WithoutPadding>(old: &[T], new: &[T]) -> bool {
+    // Without stopping at the first difference, which lets the compiler take
+    // many words at once.
+    let words = words_of(old).iter().zip(words_of(new));
+    words.fold(0, |differing, (old, new)| differing | (old ^ new)) == 0
+}
+
+/// `old` and `new` without the items both start with, and both end with, bit
+/// for bit. Items that are equal and yet not the same bits stay.
+fn without_common_bits<'a, T: WithoutPadding>(
+    old: &'a [T],
+    new: &'a [T],
+) -> (&'a [T], &'a [T]) {
+    const TOGETHER: usize = 32;
+    let same = same_bits::<T>;
+    let shorter = old.len().min(new.len());
+    let mut start = 0;
+    while start + TOGETHER <= shorter
+        && same(&old[start..start + TOGETHER], &new[start..start + TOGETHER])
+    {
+        start += TOGETHER;
+    }
+    while start < shorter && same(&old[start..=start], &new[start..=start]) {
+        start += 1;
+    }
+    let (old, new) = (&old[start..], &new[start..]);
+    let shorter = shorter - start;
+    let mut end = 0;
+    let from_end = |items: &'a [T], end: usize, count: usize| {
+        &items[items.len() - end - count..items.len() - end]
+    };
+    while end + TOGETHER <= shorter && same(from_end(old, end, TOGETHER), from_end(new, end, TOGETHER)) {
+        end += TOGETHER;
+    }
+    while end < shorter && same(from_end(old, end, 1), from_end(new, end, 1)) {
+        end += 1;
+    }
     (&old[..old.len() - end], &new[..new.len() - end])
 }
 
@@ -3953,6 +4128,43 @@ mod tests {
         assert!(!scene.rebuilt_damage(old.content_id(), None, viewport, &mut damage));
     }
 
+    /// What is left of two lists of glyphs without the bits they share at
+    /// both ends is what comparing them one by one leaves.
+    #[test]
+    fn glyphs_share_their_bits_where_they_are_equal() {
+        use rand::{Rng, SeedableRng};
+        let glyph = |tile: u32| {
+            let mut glyph = shimmering_glyph(0);
+            glyph.tile.tile_id = crate::TileId(tile);
+            glyph
+        };
+        for seed in 0..400u64 {
+            let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
+            let old = (0..rng.random_range(0..150)).map(|_| glyph(rng.random_range(0..3))).collect::<Vec<_>>();
+            let mut new = old.clone();
+            for _ in 0..rng.random_range(0..3) {
+                let at = rng.random_range(0..=new.len());
+                match rng.random_range(0..4) {
+                    0 => new.insert(at, glyph(rng.random_range(0..3))),
+                    1 if at < new.len() => _ = new.remove(at),
+                    2 if at < new.len() => new[at].clip_padding += 1,
+                    3 => new.truncate(at),
+                    _ => {}
+                }
+            }
+            let left = without_common_bits(&old, &new);
+            assert_eq!(left, without_common_ends(&old, &new, PartialEq::eq), "seed {seed}");
+        }
+        // Equal, and yet not the same bits: kept, for the comparison to find.
+        let mut negative = glyph(0);
+        negative.bounds.origin.x = ScaledPixels(-0.);
+        let mut positive = negative;
+        positive.bounds.origin.x = ScaledPixels(0.);
+        assert_eq!(negative, positive);
+        let (old, new) = without_common_bits(std::slice::from_ref(&negative), std::slice::from_ref(&positive));
+        assert_eq!((old.len(), new.len()), (1, 1));
+    }
+
     /// Sorting keys and permuting in place gives what a stable sort by the
     /// same key gives, for inputs with many equal keys, already sorted runs,
     /// and fixed points.
@@ -4611,6 +4823,54 @@ mod tests {
         scene.insert_opacity_cycled_quad(caret_quad(), blink);
         scene.pop_layer();
         assert!(!lifts(scene), "a glyph in its layer");
+    }
+
+    /// A bordered element paints its border over its children, as a quad with
+    /// nothing in the middle.
+    #[test]
+    fn a_caret_inside_a_border_is_lifted() {
+        let blink = OpacityCycle::blink(std::time::Duration::from_millis(500), gpui_scheduler::Instant::now());
+        let border = |change: fn(&mut Quad)| {
+            let mut scene = blinking_caret(blink, |_| {});
+            let mut quad = Quad {
+                bounds: scaled_bounds(4., 4., 80., 80.),
+                content_mask: ContentMask { bounds: scaled_bounds(0., 0., 100., 100.) },
+                border_color: crate::white(),
+                border_widths: Edges::all(ScaledPixels(2.)),
+                corner_radii: Corners::all(ScaledPixels(12.)),
+                ..Default::default()
+            };
+            change(&mut quad);
+            scene.insert_primitive(quad);
+            scene
+        };
+        assert!(lifts(border(|_| {})));
+        assert!(lifts(border(|quad| {
+            quad.corner_radii = Corners::default();
+            quad.border_widths = Edges { bottom: ScaledPixels(2.), ..Default::default() };
+        })), "only an underline");
+        let covering: [(&str, fn(&mut Quad)); 6] = [
+            ("touching it", |quad| quad.border_widths = Edges::all(ScaledPixels(6.))),
+            ("a corner reaching it", |quad| quad.corner_radii = Corners::all(ScaledPixels(40.))),
+            ("beside it", |quad| quad.bounds.origin.x = ScaledPixels(12.)),
+            ("around a faint fill", |quad| quad.background = Background::from(crate::white().opacity(0.01))),
+            ("around a gradient, which is dithered", |quad| {
+                let clear = |at| crate::linear_color_stop(crate::transparent_black(), at);
+                quad.background = crate::linear_gradient(90., clear(0.), clear(1.));
+            }),
+            ("uneven around corners", |quad| quad.border_widths.top = ScaledPixels(1.)),
+        ];
+        for (what, change) in covering {
+            assert!(!lifts(border(change)), "{what}");
+        }
+
+        let off_since = gpui_scheduler::Instant::now() - std::time::Duration::from_secs(90);
+        let mut scene = blinking_caret(blink, |_| {});
+        scene.insert_opacity_cycled_quad(
+            Quad { bounds: scaled_bounds(4., 4., 80., 80.), ..caret_quad() },
+            OpacityCycle::blink(std::time::Duration::from_secs(60), off_since),
+        );
+        assert!(!lifts(scene), "a blinking fill that is only invisible for now");
     }
 
     #[test]

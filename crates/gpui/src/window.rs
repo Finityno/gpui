@@ -5558,7 +5558,8 @@ impl Window {
             self.scene_animates.set(false);
         }
         if let Some(trace) = self.rendered_frame.scene.present_trace.take() {
-            trace.record(format_args!("scene={} lifted={lifted_quads} {report:?}", self.rendered_frame.scene.content_id()));
+            let refusal = self.rendered_frame.scene.lift_refusal().unwrap_or("none");
+            trace.record(format_args!("scene={} lifted={lifted_quads} not_lifted={refusal:?} {report:?}", self.rendered_frame.scene.content_id()));
         }
         // A draw that bailed before rendering (no drawable, a render error)
         // marked nothing, so the scene's tiles are no newer than they were.
@@ -5978,7 +5979,12 @@ impl Window {
                 let previous_rounded_clip = self.rounded_clip.clone();
                 let previous_gpu_clip = self.next_frame.scene.current_rounded_clip;
                 self.install_rounded_clip(rounded_clip);
-                let prepaint_start = self.prepaint_index();
+                if element.is_none() {
+                    let records =
+                        self.next_frame.deferred_draws[deferred_draw_ix].retained_records.clone();
+                    self.keep_deferred_layout_states(records);
+                }
+                let mut prepaint_start = self.prepaint_index();
                 let records_start = self.retained_records_len();
                 let retained_records = if let Some(mut element) = element {
                     let recording = self.begin_deferred_view(&enclosing_views, cx);
@@ -6021,7 +6027,8 @@ impl Window {
                     } else {
                         None
                     };
-                    if let Some((rebuilt, accessed_entities)) = rebuilt {
+                    if let Some(((rebuilt, start), accessed_entities)) = rebuilt {
+                        prepaint_start = start;
                         let deferred_draw = &mut self.next_frame.deferred_draws[deferred_draw_ix];
                         deferred_draw.rebuilt = Some(rebuilt);
                         deferred_draw.accessed_entities = accessed_entities;
@@ -13224,6 +13231,55 @@ mod tests {
                 assert!(deadlines[0] >= shown_at + interval, "not before the step");
             }
         }
+    }
+
+    /// A caret in a message box as an app draws one: floating over the page,
+    /// frosted, rounded and bordered.
+    struct Composer(crate::OpacityCycle);
+
+    impl Render for Composer {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let caret = cx.new(|_| BlinkingCaret(self.0));
+            let frost = crate::canvas(|_, _, _| (), |bounds, _, window, _| {
+                window.paint_layer(bounds, |window| {
+                    window.paint_backdrop_blur(bounds, Corners::all(px(20.)), px(24.), 1.4);
+                });
+            });
+            div().size_full().bg(crate::black()).child(crate::deferred(
+                div()
+                    .absolute().left(px(10.)).top(px(6.)).w(px(300.)).h(px(80.))
+                    .child(frost.absolute().size_full())
+                    .child(div().size_full().rounded(px(20.)).overflow_hidden().child(
+                        div()
+                            .size_full()
+                            .rounded(px(20.))
+                            .overflow_hidden()
+                            .border_1()
+                            .border_color(crate::white().opacity(0.1))
+                            .bg(crate::white().opacity(0.05))
+                            .child(caret),
+                    )),
+            ))
+        }
+    }
+
+    #[gpui::test]
+    fn a_caret_in_a_frosted_bordered_box_asks_for_no_frames(cx: &mut TestAppContext) {
+        let blink = crate::OpacityCycle::blink(Duration::from_secs(30), std::time::Instant::now());
+        let window = cx.add_window(|_, _| Composer(blink));
+        let test_window = cx.test_window(window.into());
+        test_window.accept_frame_deadlines();
+        test_window.show_lifted_quads();
+        test_window.simulate_active_status_change(true);
+        window.update(cx, |_, window, _| window.refresh()).unwrap();
+        test_window.simulate_frame_request(RequestFrameOptions::default());
+        window.update(cx, |_, window, _| {
+            assert_eq!(window.rendered_frame.scene.lift_refusal(), None);
+        }).unwrap();
+        assert_eq!(test_window.lifted_quads(), 1);
+        let asked = test_window.frame_deadlines().len();
+        test_window.simulate_frame_request(RequestFrameOptions::default());
+        assert_eq!(test_window.frame_deadlines().len(), asked);
     }
 
     #[gpui::test]
