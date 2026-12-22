@@ -552,6 +552,8 @@ fn paint_line(
         align_width,
         wrap_boundaries,
     );
+    // Everything painted from here to `end_glyph_line` stays under one content
+    // mask: when much changes, the line is redrawn by the mask of its first glyph.
     let start = window.glyph_watermark();
     let painted = window.paint_layer(line_bounds, |window| {
         let glyphs_key = glyphs_layout.and_then(|layout| {

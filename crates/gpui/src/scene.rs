@@ -3040,6 +3040,9 @@ const MAX_LISTED_CHANGES: usize = if cfg!(test) { 16 } else { 256 };
 /// scene, telling which changed costs more than it saves: most of them moved,
 /// and all of them are redrawn. An edit moves the rest of its line at most.
 const MAX_CHANGED_GLYPHS: usize = if cfg!(test) { 48 } else { 1024 };
+/// How many are still looked at one by one in a frame with more than that:
+/// the smaller edits beside a text that scrolls.
+const MAX_GLYPHS_BESIDE: usize = MAX_CHANGED_GLYPHS / 4;
 
 /// Whether to compare the next scene after `fruitless` comparisons in a row.
 ///
@@ -3069,8 +3072,6 @@ struct ChangedBounds {
     /// The largest rectangle in `by_mask`. Changed or not, what draws inside
     /// it is redrawn, so it needs no comparing: most of a column that scrolls.
     covered: Bounds<ScaledPixels>,
-    /// How many glyphs were looked at one by one.
-    glyphs: usize,
 }
 
 impl ChangedBounds {
@@ -3219,6 +3220,9 @@ impl ChangedBounds {
     /// the order they were painted in, and that is what orders two glyphs of
     /// one draw order and tile, all other orders being part of what matches.
     ///
+    /// Past [`MAX_CHANGED_GLYPHS`] of which nothing is known, most of them are
+    /// added unseen, and those in `lines` by what masks them.
+    ///
     /// This holds while every glyph painted is drawn, as `Scene::finish` does.
     /// One of `old` that was left out would count as shown already.
     fn compare_glyphs<T: WithoutPadding + PartialEq>(
@@ -3237,6 +3241,18 @@ impl ChangedBounds {
         for run in copied.iter().filter(|run| run.shifted) {
             self.add_masked(mask(&new[run.to]));
         }
+        // What lies between the runs, without the ends it has in common.
+        let mut unknown: smallvec::SmallVec<[[Range<usize>; 2]; 16]> = smallvec::SmallVec::new();
+        let mut note_between = |old_range: Range<usize>, new_range: Range<usize>| {
+            if old_range.is_empty() && new_range.is_empty() {
+                return;
+            }
+            let (start, end) = common_bits(&old[old_range.clone()], &new[new_range.clone()], &clipped, &loops);
+            let left = [old_range.start + start..old_range.end - end, new_range.start + start..new_range.end - end];
+            if !left.iter().all(Range::is_empty) {
+                unknown.push(left);
+            }
+        };
         let (mut old_done, mut new_done) = (0, 0);
         for run in copied {
             // Painted before one it used to come after: compared below, with
@@ -3245,8 +3261,7 @@ impl ChangedBounds {
                 continue;
             }
             let glyphs = &new[run.to..run.to + run.count];
-            let between = [old_done..run.from, new_done..run.to];
-            self.compare_between([old, new], lines, between, &clipped, &loops, &mask, &extent)?;
+            note_between(old_done..run.from, new_done..run.to);
             if !run.shifted && glyphs.first().is_some_and(&clipped) {
                 for glyph in glyphs {
                     let (bounds, mask) = extent(glyph)?;
@@ -3255,35 +3270,39 @@ impl ChangedBounds {
             }
             (old_done, new_done) = (run.from + run.count, run.to + run.count);
         }
-        let between = [old_done..old.len(), new_done..new.len()];
-        self.compare_between([old, new], lines, between, &clipped, &loops, &mask, &extent)
+        note_between(old_done..old.len(), new_done..new.len());
+
+        let glyphs = |[old, new]: &[Range<usize>; 2]| old.len() + new.len();
+        let mut left: usize = unknown.iter().map(glyphs).sum();
+        if left > MAX_CHANGED_GLYPHS {
+            // The most at once first: what masks those covers others.
+            unknown.sort_unstable_by_key(|between| std::cmp::Reverse(glyphs(between)));
+        }
+        let one_by_one = if left > MAX_CHANGED_GLYPHS { MAX_GLYPHS_BESIDE } else { MAX_CHANGED_GLYPHS };
+        for between in unknown {
+            if left > one_by_one {
+                left -= glyphs(&between);
+                let [old_range, new_range] = between;
+                self.add_all(old, lines[0], old_range, &mask, &extent)?;
+                self.add_all(new, lines[1], new_range, &mask, &extent)?;
+            } else {
+                self.compare_between([old, new], between, &clipped, &loops, &extent)?;
+            }
+        }
+        Some(())
     }
 
-    /// Adds where the glyphs `between` differ, of which nothing is known: all between a
-    /// common start and a common end, except that of as many in both those
-    /// that match one by one stay out. Past [`MAX_CHANGED_GLYPHS`] of them in
-    /// all, all of them are added, and `lines` by what masks them.
+    /// Adds where the glyphs `between` differ, of which nothing is known: all
+    /// of them, except that of as many in both those that match one by one
+    /// stay out.
     fn compare_between<T: WithoutPadding + PartialEq>(
         &mut self,
         [old, new]: [&[T]; 2],
-        [old_lines, new_lines]: [&[Range<usize>]; 2],
         [old_range, new_range]: [Range<usize>; 2],
         clipped: &impl Fn(&T) -> bool,
         loops: &impl Fn(&T) -> bool,
-        mask: &impl Fn(&T) -> &ContentMask<ScaledPixels>,
         extent: &impl Fn(&T) -> Option<(Bounds<ScaledPixels>, &ContentMask<ScaledPixels>)>,
     ) -> Option<()> {
-        if old_range.is_empty() && new_range.is_empty() {
-            return Some(());
-        }
-        let (start, end) = common_bits(&old[old_range.clone()], &new[new_range.clone()], clipped, loops);
-        let old_range = old_range.start + start..old_range.end - end;
-        let new_range = new_range.start + start..new_range.end - end;
-        self.glyphs += old_range.len() + new_range.len();
-        if self.glyphs > MAX_CHANGED_GLYPHS {
-            self.add_all(old, old_lines, old_range, mask, extent)?;
-            return self.add_all(new, new_lines, new_range, mask, extent);
-        }
         let (old, new) = (&old[old_range], &new[new_range]);
         let one_by_one = old.len() == new.len();
         for (index, glyph) in old.iter().chain(new).enumerate() {
