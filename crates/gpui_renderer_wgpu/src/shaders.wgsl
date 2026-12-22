@@ -456,34 +456,23 @@ fn gradient_color(background: Background, position: vec2<f32>, bounds: Bounds,
         case 1u: {
             // Linear gradient background.
             // -90 degrees to match the CSS gradient angle.
-            let angle = background.gradient_angle_or_pattern_height;
-            let radians = (angle % 360.0 - 90.0) * M_PI_F / 180.0;
-            var direction = vec2<f32>(cos(radians), sin(radians));
-            let stop0_percentage = background.colors[0].percentage;
-            let stop1_percentage = background.colors[1].percentage;
-
-            // Expand the short side to be the same as the long side
-            if (bounds.size.x > bounds.size.y) {
-                direction.y *= bounds.size.y / bounds.size.x;
-            } else {
-                direction.x *= bounds.size.x / bounds.size.y;
+            let radians = (background.gradient_angle_or_pattern_height % 360.0 - 90.0)
+                * (M_PI_F / 180.0);
+            let direction = vec2<f32>(cos(radians), sin(radians));
+            // Project the box onto the gradient direction to find the full span.
+            let extent = dot(abs(direction), bounds.size);
+            var t = 0.0;
+            if (extent > 0.0) {
+                let center = bounds.origin + bounds.size * 0.5;
+                let progress = 0.5 + dot(position - center, direction) / extent;
+                let start = background.colors[0].percentage;
+                let end = background.colors[1].percentage;
+                if (end > start) {
+                    t = saturate((progress - start) / (end - start));
+                } else {
+                    t = step(start, progress);
+                }
             }
-
-            // Get the t value for the linear gradient with the color stop percentages.
-            let half_size = bounds.size / 2.0;
-            let center = bounds.origin + half_size;
-            let center_to_point = position - center;
-            var t = dot(center_to_point, direction) / length(direction);
-            // Check the direct to determine the use x or y
-            if (abs(direction.x) > abs(direction.y)) {
-                t = (t + half_size.x) / bounds.size.x;
-            } else {
-                t = (t + half_size.y) / bounds.size.y;
-            }
-
-            // Adjust t based on the stop percentages
-            t = (t - stop0_percentage) / (stop1_percentage - stop0_percentage);
-            t = clamp(t, 0.0, 1.0);
 
             switch (background.color_space) {
                 default: {

@@ -378,30 +378,20 @@ float4 gradient_color(Background background,
             float radians = (fmod(gradient_angle, 360.0) - 90.0) * (M_PI_F / 180.0);
             float2 direction = float2(cos(radians), sin(radians));
 
-            // Expand the short side to be the same as the long side
-            if (bounds.size.x > bounds.size.y) {
-                direction.y *= bounds.size.y / bounds.size.x;
-            } else {
-                direction.x *=  bounds.size.x / bounds.size.y;
+            // Project the box onto the gradient direction to find the full span.
+            float extent = dot(abs(direction), bounds.size);
+            float t = 0.0;
+            if (extent > 0.0) {
+                float2 center = bounds.origin + bounds.size * 0.5;
+                float progress = 0.5 + dot(position - center, direction) / extent;
+                float start = background.colors[0].percentage;
+                float end = background.colors[1].percentage;
+                if (end > start) {
+                    t = saturate((progress - start) / (end - start));
+                } else {
+                    t = step(start, progress);
+                }
             }
-
-            // Get the t value for the linear gradient with the color stop percentages.
-            float2 half_size = bounds.size * 0.5;
-            float2 center = bounds.origin + half_size;
-            float2 center_to_point = position - center;
-            float t = dot(center_to_point, direction) / length(direction);
-            // Check the direct to determine the use x or y
-            if (abs(direction.x) > abs(direction.y)) {
-                t = (t + half_size.x) / bounds.size.x;
-            } else {
-                t = (t + half_size.y) / bounds.size.y;
-            }
-
-            // Adjust t based on the stop percentages
-            t = (t - background.colors[0].percentage)
-                / (background.colors[1].percentage
-                - background.colors[0].percentage);
-            t = clamp(t, 0.0, 1.0);
 
             switch (background.color_space) {
                 case 0:

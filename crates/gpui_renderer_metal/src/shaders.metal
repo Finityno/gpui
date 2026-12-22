@@ -1843,30 +1843,21 @@ float4 fill_color(Background background,
       float radians = (fmod(gradient_angle, 360.0) - 90.0) * (M_PI_F / 180.0);
       float2 direction = float2(cos(radians), sin(radians));
 
-      // Expand the short side to be the same as the long side
-      if (bounds.size.width > bounds.size.height) {
-          direction.y *= bounds.size.height / bounds.size.width;
-      } else {
-          direction.x *=  bounds.size.width / bounds.size.height;
+      // Project the box onto the gradient direction to find the full span.
+      float2 size = float2(bounds.size.width, bounds.size.height);
+      float extent = dot(abs(direction), size);
+      float t = 0.0;
+      if (extent > 0.0) {
+        float2 center = float2(bounds.origin.x, bounds.origin.y) + size * 0.5;
+        float progress = 0.5 + dot(position - center, direction) / extent;
+        float start = background.colors[0].percentage;
+        float end = background.colors[1].percentage;
+        if (end > start) {
+          t = saturate((progress - start) / (end - start));
+        } else {
+          t = step(start, progress);
+        }
       }
-
-      // Get the t value for the linear gradient with the color stop percentages.
-      float2 half_size = float2(bounds.size.width, bounds.size.height) / 2.;
-      float2 center = float2(bounds.origin.x, bounds.origin.y) + half_size;
-      float2 center_to_point = position - center;
-      float t = dot(center_to_point, direction) / length(direction);
-      // Check the direction to determine whether to use x or y
-      if (abs(direction.x) > abs(direction.y)) {
-          t = (t + half_size.x) / bounds.size.width;
-      } else {
-          t = (t + half_size.y) / bounds.size.height;
-      }
-
-      // Adjust t based on the stop percentages
-      t = (t - background.colors[0].percentage)
-        / (background.colors[1].percentage
-        - background.colors[0].percentage);
-      t = clamp(t, 0.0, 1.0);
 
       switch (background.color_space) {
         case 0:
