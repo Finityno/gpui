@@ -11420,6 +11420,44 @@ mod tests {
         );
     }
 
+    /// Every line is named however many share a frame, and a refresh from an
+    /// async context is counted under the line that made it.
+    #[cfg(feature = "profiler")]
+    #[gpui::test]
+    fn test_no_cause_of_a_frame_is_dropped(cx: &mut TestAppContext) {
+        let window = cx.add_window(|_, _| EmptyView);
+        cx.run_until_parked();
+        let entity = window.root(cx).unwrap().entity_id();
+        let first = line!() + 2;
+        cx.update(|cx| {
+            cx.notify(entity);
+            cx.notify(entity);
+            cx.notify(entity);
+            cx.notify(entity);
+            cx.notify(entity);
+            cx.notify(entity);
+            cx.notify(entity);
+            cx.notify(entity);
+            cx.notify(entity);
+            cx.notify(entity);
+        });
+        cx.to_async().refresh();
+        let refresh = line!() - 1;
+        cx.run_until_parked();
+
+        let causes = window
+            .update(cx, |_, window, _| window.frame_causes())
+            .unwrap();
+        for line in (first..first + 10).chain([refresh]) {
+            assert!(
+                causes
+                    .iter()
+                    .any(|cause| cause.location.file() == file!() && cause.location.line() == line),
+                "line {line} is missing from {causes:?}"
+            );
+        }
+    }
+
     #[cfg(feature = "profiler")]
     #[gpui::test]
     fn test_throttled_input_records_no_input_latency(cx: &mut TestAppContext) {

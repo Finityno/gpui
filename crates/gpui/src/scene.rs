@@ -1612,9 +1612,30 @@ impl Scene {
             rotating: self.rotating_monochrome_sprites.len(),
             shimmer: self.animated_monochrome_sprites.len() + self.animated_subpixel_sprites.len(),
             cycling: self.animated_quads.len(),
-            transitions: self.transitions.len(),
+            transitions: self.unfinished_transitions(gpui_scheduler::Instant::now()),
             moving: self.offset_quads.len(),
         }
+    }
+
+    /// How many transitions still move something this scene draws at `now`.
+    /// One that has landed stays registered until the next draw, and one
+    /// pushed around nothing never shows.
+    fn unfinished_transitions(&self, now: gpui_scheduler::Instant) -> usize {
+        let mut shown = vec![false; self.transitions.len()];
+        for primitive in &self.transitioned {
+            let mut id = primitive.transition;
+            while let Some(index) = (id as usize).checked_sub(1) {
+                if std::mem::replace(&mut shown[index], true) {
+                    break;
+                }
+                id = self.transitions[index].parent;
+            }
+        }
+        self.transitions
+            .iter()
+            .zip(shown)
+            .filter(|(transition, shown)| *shown && transition.transition.ends_at() > now)
+            .count()
     }
 
     /// Takes the quads that blink out of this scene, for a platform that shows
@@ -4332,6 +4353,29 @@ mod tests {
         assert!(!landed.easing(|progress| progress * 0.5).rests_at_identity_by(now));
         assert!(!landed.opacity_span(0., 2.).rests_at_identity_by(now));
         assert!(!landed.rests_at_identity_by(now - std::time::Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn only_transitions_still_moving_something_are_counted() {
+        let started_at = gpui_scheduler::Instant::now();
+        let halfway = started_at + std::time::Duration::from_millis(50);
+        let landed = started_at + std::time::Duration::from_millis(100);
+        let mut scene = Scene::default();
+        let Some(outer) = scene.push_transition(rolling_in(started_at)) else {
+            panic!("a first transition always fits");
+        };
+        let Some(inner) = scene.push_transition(sliding(started_at, outer)) else {
+            panic!("a second transition always fits");
+        };
+        // Pushed around nothing.
+        assert!(scene.push_transition(rolling_in(started_at)).is_some());
+        scene.set_current_transition(inner);
+        scene.insert_primitive(shimmering_glyph(0));
+        scene.set_current_transition(0);
+        scene.finish();
+
+        assert_eq!(scene.unfinished_transitions(halfway), 2, "the one shown and the one around it");
+        assert_eq!(scene.unfinished_transitions(landed), 0);
     }
 
     #[test]

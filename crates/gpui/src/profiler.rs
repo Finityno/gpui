@@ -843,16 +843,13 @@ fn clear_trace_buffers() {
     }
 }
 
-/// How many different places one frame is counted under.
-#[cfg(feature = "profiler")]
-const CAUSES_PER_FRAME: usize = 8;
-
 /// The places that asked for the next frame, each once, in the order they
-/// first did. Those past [`CAUSES_PER_FRAME`] are only known to exist.
+/// first did. Usually one or two, and never more than there are such calls in
+/// the code.
 #[cfg(feature = "profiler")]
 #[derive(Default)]
 pub(crate) struct CausesOfFrame {
-    callers: heapless::Vec<&'static Location<'static>, CAUSES_PER_FRAME>,
+    callers: SmallVec<[&'static Location<'static>; 8]>,
 }
 
 #[cfg(feature = "profiler")]
@@ -864,7 +861,7 @@ impl CausesOfFrame {
             .iter()
             .any(|known| std::ptr::eq(*known, caller) || *known == caller)
         {
-            self.callers.push(caller).ok();
+            self.callers.push(caller);
         }
     }
 }

@@ -1562,7 +1562,12 @@ impl App {
     /// multiple times in an update cycle and still result in a single redraw.
     #[track_caller]
     pub fn refresh_windows(&mut self) {
-        self.pending_effects.push_back(Effect::RefreshWindows { caller: Location::caller() });
+        self.refresh_windows_from(Location::caller());
+    }
+
+    /// [`Self::refresh_windows`] on behalf of `caller`.
+    pub(crate) fn refresh_windows_from(&mut self, caller: &'static Location<'static>) {
+        self.pending_effects.push_back(Effect::RefreshWindows { caller });
     }
 
     /// Returns whether a window's last frame read this entity without drawing it as a view.
