@@ -11,9 +11,9 @@ on:
       - 'crates/gpui/src/color.rs'
       - 'crates/gpui/src/window.rs'
       - 'crates/gpui/src/platform.rs'
-      - 'crates/gpui_platform_apple/src/metal_renderer.rs'
-      - 'crates/gpui_platform_apple/src/shaders.metal'
-      - 'crates/gpui_platform_apple/build.rs'
+      - 'crates/gpui_renderer_metal/src/metal_renderer.rs'
+      - 'crates/gpui_renderer_metal/src/shaders.metal'
+      - 'crates/gpui_renderer_metal/build.rs'
       - 'crates/gpui_renderer_d3d11/src/shaders.hlsl'
       - 'crates/gpui_renderer_d3d11/build.rs'
       - '.github/workflows/publish_shaders.yml'
@@ -141,12 +141,12 @@ jobs:
         run: |
           set -euo pipefail
           out_dir="$(
-            cargo check --locked --release -p gpui_platform_apple --message-format=json \
-              | jq -r 'select(.reason == "build-script-executed" and (.package_id | contains("gpui_platform_apple"))) | .out_dir' \
+            cargo check --locked --release -p gpui_renderer_metal --message-format=json \
+              | jq -r 'select(.reason == "build-script-executed" and (.package_id | contains("gpui_renderer_metal"))) | .out_dir' \
               | tail -n 1
           )"
           if [[ -z "$out_dir" ]]; then
-            echo "Could not find build-script OUT_DIR for gpui_platform_apple" >&2
+            echo "Could not find build-script OUT_DIR for gpui_renderer_metal" >&2
             exit 1
           fi
 
@@ -191,5 +191,5 @@ jobs:
             --latest=false \
             --target "$GITHUB_SHA" \
             --title "GPUI Precompiled Metal Shaders (${HASH12})" \
-            --notes "Precompiled macOS Metal shaders for \`gpui_platform_apple\` (input digest \`${DIGEST}\`, archive sha256 \`${ARCHIVE_SHA}\`)." \
+            --notes "Precompiled macOS Metal shaders for \`gpui_renderer_metal\` (input digest \`${DIGEST}\`, archive sha256 \`${ARCHIVE_SHA}\`)." \
             "$ARCHIVE" "${ARCHIVE}.sha256"

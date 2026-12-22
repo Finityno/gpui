@@ -2650,7 +2650,7 @@ mod tests {
         let step = format!("1.0 / {}.0", MAX_DEPTH_PARTITIONED_QUADS + 1);
         assert_eq!(step, "1.0 / 65535.0");
         for (name, source) in [
-            ("metal", include_str!("../../gpui_platform_apple/src/shaders.metal")),
+            ("metal", include_str!("../../gpui_renderer_metal/src/shaders.metal")),
             ("hlsl", include_str!("../../gpui_renderer_d3d11/src/shaders.hlsl")),
             ("wgsl", include_str!("../../gpui_renderer_wgpu/src/shaders.wgsl")),
         ] {

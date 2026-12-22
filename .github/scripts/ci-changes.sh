@@ -70,7 +70,7 @@ classify() {
         # reaches the hosts and smokes that compile it.
         crates/gpui_platform_linux/*) native_linux=true linux=true ;;
         crates/gpui_platform_windows/* | crates/gpui_renderer_d3d11/*) native_windows=true windows=true backend=windows ;;
-        crates/gpui_platform_macos/* | crates/gpui_platform_apple/*) native_macos=true backend=macos ;;
+        crates/gpui_platform_macos/* | crates/gpui_platform_apple/* | crates/gpui_renderer_metal/*) native_macos=true backend=macos ;;
 
         # The iOS simulator smoke runs in daily.yml instead of on pull requests.
         crates/gpui_platform_ios/*) backend=ios ;;
