@@ -1602,7 +1602,7 @@ impl Scene {
     /// so that showing it above everything gives the pixels drawing it would.
     /// Returns whether the quads were taken out.
     pub fn lift_stepped_quads(&mut self) -> bool {
-        self.lifted_quads.clear();
+        self.restore_lifted_quads();
         let settled = self.transitioned.is_empty()
             || self.transitions_end_at
                 .is_none_or(|end| self.last_advanced_at.is_some_and(|at| at >= end));
@@ -4426,6 +4426,7 @@ mod tests {
         scene.advance_time_animations();
         let painted = scene.quads.clone();
         let lifted = scene.lift_stepped_quads();
+        assert_eq!(scene.lift_stepped_quads(), lifted, "lifting again starts over");
         assert_eq!(lifted, !scene.lifted_quads().is_empty());
         for quad in &scene.quads {
             if quad.background.time_animation() != 0 && lifted {
@@ -4449,6 +4450,12 @@ mod tests {
         };
         for (milliseconds, opacity) in [(1, 1.), (499, 1.), (501, 0.), (999, 0.), (1_001, 1.), (1_501, 0.)] {
             assert_eq!(at(milliseconds), opacity, "{milliseconds} ms after it became visible");
+        }
+        // The first animation of a process can have started before the clock.
+        if let Some(earlier) = epoch.checked_sub(std::time::Duration::from_millis(300)) {
+            let blink = OpacityCycle::blink(interval, earlier);
+            assert_eq!(blink.opacity_at(0.1 + blink.phase), 1.0, "400 ms after it became visible");
+            assert_eq!(blink.opacity_at(0.3 + blink.phase), 0.0, "600 ms after it became visible");
         }
         assert_eq!(blink.steps().as_deref(), Some(&[(0.0, 1.0), (0.5, 0.0)][..]));
         assert_eq!(blink, OpacityCycle::blink(interval, since), "drawn again, it is the same blink");
