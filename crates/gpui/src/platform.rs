@@ -2966,6 +2966,13 @@ pub struct PlatformInputHandler {
     focus_id: Option<crate::FocusId>,
 }
 
+/// IME input can arrive without a character-producing key press.
+fn hide_cursor_for_text_input(text: &str, cx: &App) {
+    if !text.is_empty() && cx.cursor_hide_mode.hides_on_typing() {
+        cx.platform.hide_cursor_until_mouse_moves();
+    }
+}
+
 #[expect(missing_docs)]
 #[cfg_attr(
     all(
@@ -3035,9 +3042,18 @@ impl PlatformInputHandler {
     pub fn replace_text_in_range(&mut self, replacement_range: Option<Range<usize>>, text: &str) {
         self.cx
             .update(|window, cx| {
+                hide_cursor_for_text_input(text, cx);
                 self.handler
                     .replace_text_in_range(replacement_range, text, window, cx);
             })
+            .ok();
+    }
+
+    /// Commits an existing composition in response to a pointer press, without
+    /// treating the pending text as new typing.
+    pub fn commit_text_on_pointer_press(&mut self, text: &str) {
+        self.cx
+            .update(|window, cx| self.handler.replace_text_in_range(None, text, window, cx))
             .ok();
     }
 
@@ -3049,6 +3065,7 @@ impl PlatformInputHandler {
     ) {
         self.cx
             .update(|window, cx| {
+                hide_cursor_for_text_input(new_text, cx);
                 self.handler.replace_and_mark_text_in_range(
                     range_utf16,
                     new_text,
