@@ -19,7 +19,6 @@
 // https://freedesktop.org/wiki/ClipboardManager/
 
 use std::{
-    borrow::Cow,
     cell::RefCell,
     collections::hash_map::Entry,
     sync::{
@@ -47,6 +46,7 @@ use x11rb::{
     wrapper::ConnectionExt as _,
 };
 
+use crate::linux::platform::clipboard_image;
 use gpui::{ClipboardImagePreferences, ClipboardItem, Image, ImageFormat};
 use gpui_util::collections::{FxHashMap, FxHashSet};
 
@@ -1150,45 +1150,49 @@ impl Clipboard {
         Ok(Self { inner: ctx })
     }
 
-    pub(crate) fn set_text(
+    pub(crate) fn set(
         &self,
-        message: Cow<'_, str>,
-        html: Option<&str>,
+        item: &ClipboardItem,
         selection: ClipboardKind,
         wait: WaitConfig,
     ) -> Result<()> {
-        let mut data = vec![ClipboardData {
-            bytes: message.into_owned().into_bytes(),
-            format: self.inner.atoms.UTF8_STRING,
-        }];
-        if let Some(html) = html {
-            for format in [self.inner.atoms.HTML_MIME, self.inner.atoms.HTML_UTF8_MIME, self.inner.atoms.HTML_UTF8_UPPER_MIME] {
-                data.push(ClipboardData { bytes: html.as_bytes().to_vec(), format });
+        let mut data = Vec::new();
+        if let ClipboardKind::Clipboard = selection
+            && let Some(image) = clipboard_image(item)
+        {
+            let format = self
+                .inner
+                .server
+                .conn
+                .intern_atom(false, image.format.mime_type().as_bytes())
+                .map_err(into_unknown)?
+                .reply()
+                .map_err(into_unknown)?
+                .atom;
+            data.push(ClipboardData {
+                bytes: image.bytes.clone(),
+                format,
+            });
+        }
+        let text = item.text();
+        if text.is_some() || data.is_empty() {
+            data.push(ClipboardData {
+                bytes: text.unwrap_or_default().into_bytes(),
+                format: self.inner.atoms.UTF8_STRING,
+            });
+        }
+        if let Some(html) = item.html() {
+            for format in [
+                self.inner.atoms.HTML_MIME,
+                self.inner.atoms.HTML_UTF8_MIME,
+                self.inner.atoms.HTML_UTF8_UPPER_MIME,
+            ] {
+                data.push(ClipboardData {
+                    bytes: html.as_bytes().to_vec(),
+                    format,
+                });
             }
         }
-        self.inner.write(data, selection, wait)
-    }
-
-    #[allow(unused)]
-    pub(crate) fn set_image(
-        &self,
-        image: Image,
-        selection: ClipboardKind,
-        wait: WaitConfig,
-    ) -> Result<()> {
-        let format = self
-            .inner
-            .server
-            .conn
-            .intern_atom(false, image.format.mime_type().as_bytes())
-            .map_err(into_unknown)?
-            .reply()
-            .map_err(into_unknown)?
-            .atom;
-        let data = vec![ClipboardData {
-            bytes: image.bytes,
-            format,
-        }];
         self.inner.write(data, selection, wait)
     }
 

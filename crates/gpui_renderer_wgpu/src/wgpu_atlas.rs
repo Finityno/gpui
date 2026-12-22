@@ -6,6 +6,7 @@ use gpui::{
     PlatformAtlas, Point, RenderMemoryGauge, RenderMemoryLedger, Scene, Size, TileId,
 };
 use gpui_util::collections::FxHashMap;
+#[cfg(not(target_family = "wasm"))]
 use parking_lot::Mutex;
 use std::{borrow::Cow, cell::RefCell, ops, sync::Arc};
 #[cfg(not(target_family = "wasm"))]

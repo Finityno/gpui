@@ -189,7 +189,8 @@ impl PlatformWindow for HeadlessWindow {
 
     fn on_appearance_changed(&self, _callback: Box<dyn FnMut()>) {}
 
-    fn draw(&self, _scene: &Scene) {}
+    fn draw(&self, _scene: &Scene) {
+    }
 
     fn sprite_atlas(&self) -> Rc<dyn PlatformAtlas> {
         Rc::new(HeadlessAtlas::default())
