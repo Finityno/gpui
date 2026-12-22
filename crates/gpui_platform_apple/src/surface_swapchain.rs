@@ -49,7 +49,7 @@ pub(crate) const SURFACE_IDLE_AFTER: Duration = Duration::from_millis(1500);
 /// Which frame a surface holds.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(crate) struct HeldFrame {
-    pub(crate) upload_generation: Option<u64>,
+    pub(crate) reuse_generation: Option<u64>,
     pub(crate) content_id: u64,
     /// When the scene's time animations were advanced for it, which says
     /// where its transitions drew what they carry.
@@ -382,7 +382,7 @@ mod tests {
     const SIZE: Size<DevicePixels> = Size { width: DevicePixels(200), height: DevicePixels(120) };
 
     fn frame(content_id: u64) -> HeldFrame {
-        HeldFrame { upload_generation: None, content_id, advanced_at: None }
+        HeldFrame { reuse_generation: None, content_id, advanced_at: None }
     }
 
     fn swapchain() -> anyhow::Result<(SurfaceSwapchain, Retained<ProtocolObject<dyn MTLDevice>>)> {
