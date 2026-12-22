@@ -7491,7 +7491,7 @@ mod partial_present_tests {
         draw(&mut renderer, &old, &previous, None);
         for x in [Some(6.), Some(55.25), Some(55.25), None] {
             let mut scene = scene_at(x);
-            scene.compare_static_quads(&old);
+            scene.compare_static_quads(&old, SIZE);
             assert!(!scene.rebuilt_damage(scene.content_id(), old.last_advanced_at(), SIZE, &mut renderer.damage_rects));
             assert!(!scene.rebuilt_damage(old.content_id(), None, SIZE, &mut renderer.damage_rects));
             assert!(scene.rebuilt_damage(old.content_id(), old.last_advanced_at(), SIZE, &mut renderer.damage_rects));
@@ -7504,13 +7504,13 @@ mod partial_present_tests {
             old = scene;
         }
         let mut pulse = pulsing_scene();
-        pulse.compare_static_quads(&old);
+        pulse.compare_static_quads(&old, SIZE);
         assert!(!pulse.rebuilt_damage(old.content_id(), old.last_advanced_at(), SIZE, &mut renderer.damage_rects), "a blur came");
         pulse.advance_time_animations();
         let previous = target(&renderer);
         draw(&mut renderer, &pulse, &previous, None);
         let mut again = pulsing_scene();
-        again.compare_static_quads(&pulse);
+        again.compare_static_quads(&pulse, SIZE);
         again.advance_time_animations();
         assert!(again.rebuilt_damage(pulse.content_id(), pulse.last_advanced_at(), SIZE, &mut renderer.damage_rects));
         assert!(!renderer.damage_rects.is_empty(), "what pulses is drawn again");
@@ -8458,7 +8458,7 @@ mod partial_present_tests {
                 content_mask: ContentMask { bounds: frosted }, corner_radii: Corners::all(ScaledPixels(4.)),
             });
             scene.finish();
-            scene.compare_static_quads(&old);
+            scene.compare_static_quads(&old, SIZE);
             for present in 0..1 + random.below(3) {
                 scene.restore_lifted_quads();
                 scene.advance_time_animations();

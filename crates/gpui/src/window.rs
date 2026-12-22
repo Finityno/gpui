@@ -1383,7 +1383,7 @@ impl Frame {
             .unwrap_or_default()
     }
 
-    pub(crate) fn finish(&mut self, prev_frame: &mut Self) {
+    pub(crate) fn finish(&mut self, prev_frame: &mut Self, viewport: Size<DevicePixels>) {
         for element_state_key in &self.accessed_element_states {
             if let Some((element_state_key, element_state)) =
                 prev_frame.element_states.remove_entry(element_state_key)
@@ -1402,7 +1402,7 @@ impl Frame {
             prev_frame.element_states.shrink_to(target);
         }
 
-        self.scene.finish_frame(&mut prev_frame.scene, Scene::compares_rebuilt_frames());
+        self.scene.finish_frame(&mut prev_frame.scene, Scene::compares_rebuilt_frames(), viewport);
     }
 }
 
@@ -4817,7 +4817,8 @@ impl Window {
         self.text_system().finish_frame();
         self.line_glyph_cache.finish_draw();
         self.global_element_ids.finish_frame();
-        self.next_frame.finish(&mut self.rendered_frame);
+        let viewport = self.viewport_size.to_device_pixels(self.scale_factor);
+        self.next_frame.finish(&mut self.rendered_frame, viewport);
 
         // Prepaint predicts native-view blocking for hover while painting;
         // after scene finish, the kept scene copy decides event delivery.
