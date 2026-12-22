@@ -7,6 +7,7 @@ use objc2::{
 use objc2_foundation::{NSObject, NSObjectProtocol, NSRunLoop, NSRunLoopCommonModes};
 pub use objc2_quartz_core::CADisplayLink;
 use std::cell::{Cell, RefCell};
+use std::time::{Duration, Instant};
 
 struct DisplayLinkTargetIvars {
     callback: Box<dyn Fn()>,
@@ -171,12 +172,20 @@ struct FrameDemand {
     woken: Cell<bool>,
     /// Whether GPUI has presented since the previous tick began.
     presented: Cell<bool>,
+    /// The next frame's time, when it was asked for ahead and is too near to
+    /// pause the link for. It counts as a wake that has yet to come.
+    due: Cell<Option<Instant>>,
 }
+
+/// How long before a frame is due a tick may already serve it: what passes
+/// between the tick reading the time and GPUI reading it again.
+const DUE_FRAME_SLACK: Duration = Duration::from_millis(1);
 
 impl FrameDemand {
     fn stop(&self) {
         self.active.set(false);
         self.presented.set(false);
+        self.due.set(None);
     }
 
     fn wake(&self) -> bool {
@@ -191,10 +200,30 @@ impl FrameDemand {
     fn begin_frame(&self) {
         self.woken.set(false);
         self.presented.set(false);
+        self.due.set(None);
+    }
+
+    /// Whether the tick at `now` comes before the only frame asked for, and
+    /// so has nothing to serve. It is a tick all the same: an early draw may
+    /// present again after it.
+    fn passes_over_tick(&self, now: Instant) -> bool {
+        let early = !self.woken.get()
+            && self
+                .due
+                .get()
+                .is_some_and(|due| now + DUE_FRAME_SLACK < due);
+        if early {
+            self.presented.set(false);
+        }
+        early
+    }
+
+    fn wants_another_frame(&self) -> bool {
+        self.woken.get() || self.due.get().is_some()
     }
 
     fn should_pause_after_frame(&self) -> bool {
-        !self.presented.get() && !self.woken.get()
+        !self.presented.get() && !self.wants_another_frame()
     }
 }
 
@@ -249,6 +278,35 @@ impl DisplayLinkFrames {
 
     pub fn has_pending_wake(&self) -> bool {
         self.demand.woken.get()
+    }
+
+    /// Whether GPUI has asked for another frame, now or at a later time.
+    pub fn wants_another_frame(&self) -> bool {
+        self.demand.wants_another_frame()
+    }
+
+    /// Asks for a frame at `due` and for none before it, for a frame too near
+    /// to stop the link for. A wake before `due` is served by the next tick as
+    /// ever. Returns whether the link took it: one that is not running at all
+    /// keeps no time.
+    pub fn frame_due_at(&self, due: Instant) -> bool {
+        if !self.demand.active.get() {
+            return false;
+        }
+        self.demand.due.set(Some(due));
+        // Asked for by a frame drawn outside a tick, the link may be paused.
+        let link = self.link.borrow();
+        if link.is_paused() {
+            link.set_paused(false);
+        }
+        true
+    }
+
+    /// Whether to leave this tick at that, without running a frame: GPUI's
+    /// next frame was asked for at a time that has not come. The link keeps
+    /// running, so that the tick the frame falls on is not late.
+    pub fn passes_over_tick(&self) -> bool {
+        self.demand.passes_over_tick(Instant::now())
     }
 
     pub fn clear_pending_wake(&self) {
@@ -330,6 +388,54 @@ mod tests {
             demand.should_pause_after_frame(),
             "an idle tick pauses the link"
         );
+    }
+
+    #[test]
+    fn ticks_before_a_frame_due_later_are_passed_over_unless_something_wakes() {
+        let demand = FrameDemand::default();
+        demand.active.set(true);
+        let start = Instant::now();
+        let refresh = Duration::from_micros(8_333);
+        let due = start + Duration::from_millis(31);
+
+        demand.begin_frame();
+        demand.presented.set(true);
+        demand.due.set(Some(due));
+        assert!(!demand.should_pause_after_frame(), "the link runs on");
+        assert!(!demand.can_draw_early(), "this refresh already presented");
+
+        assert!(demand.passes_over_tick(start + refresh));
+        assert!(
+            demand.can_draw_early(),
+            "a tick passed over still opens the next refresh to a key press"
+        );
+        assert!(demand.passes_over_tick(start + refresh * 2));
+        assert!(demand.passes_over_tick(start + refresh * 3));
+        assert!(
+            !demand.passes_over_tick(start + refresh * 4),
+            "the tick the frame falls on runs it"
+        );
+        assert!(
+            !demand.passes_over_tick(due - DUE_FRAME_SLACK),
+            "a tick a hair early is not the one before"
+        );
+
+        demand.wake();
+        assert!(
+            !demand.passes_over_tick(start + refresh),
+            "anything else that asks for a frame has the next tick"
+        );
+
+        demand.begin_frame();
+        assert!(
+            !demand.passes_over_tick(start + refresh),
+            "a frame forgets the time asked for before it"
+        );
+        assert!(demand.should_pause_after_frame());
+
+        demand.due.set(Some(due));
+        demand.stop();
+        assert!(!demand.passes_over_tick(start + refresh));
     }
 
     #[test]
