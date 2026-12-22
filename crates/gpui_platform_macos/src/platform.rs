@@ -1423,7 +1423,7 @@ fn mac_platform_ivar(object: &AnyObject) -> &Ivar {
     ivar
 }
 
-extern "C-unwind" fn will_finish_launching(_this: &AnyObject, _: Sel, _: *mut AnyObject) {
+extern "C-unwind" fn will_finish_launching(this: &AnyObject, _: Sel, _: *mut AnyObject) {
     unsafe {
         let user_defaults: *mut AnyObject = msg_send![class!(NSUserDefaults), standardUserDefaults];
 
@@ -1436,6 +1436,21 @@ extern "C-unwind" fn will_finish_launching(_this: &AnyObject, _: Sel, _: *mut An
         if existing_value.is_null() {
             let false_value: *mut AnyObject = msg_send![class!(NSNumber), numberWithBool: Bool::NO];
             let _: () = msg_send![user_defaults, setObject: false_value, forKey: name];
+        }
+
+        // An app that runs from a bundle has its Dock icon and menu bar from the
+        // start, and can put its first window on screen now. One that does not
+        // gets them in `did_finish_launching`, and a window shown before that
+        // would stay behind the windows of the app it was started from.
+        let platform = get_mac_platform(this);
+        let shows_in_dock = platform.0.lock().activation_policy == ActivationPolicy::Regular
+            && NSApplication::sharedApplication(platform.1).activationPolicy()
+                == NSApplicationActivationPolicy::Regular;
+        if shows_in_dock {
+            let callback = platform.0.lock().finish_launching.take();
+            if let Some(callback) = callback {
+                crate::window::show_windows_before_launch_finishes(callback);
+            }
         }
     }
 }
