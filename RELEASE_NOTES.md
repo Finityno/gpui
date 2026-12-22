@@ -113,6 +113,8 @@ renames **Unreleased** to the version and date, and starts a new empty
 
 ### Fixed
 
+- gpui_platform_apple: A partial present sets a depth state Metal allows before it copies the pixels it keeps. Without one, GPUs could leave them out.
+- gpui_platform_apple: The headless renderer reports a size Metal cannot draw as an error instead of aborting.
 - gpui: With view retention on, a view drawn again around its nested views no longer keeps one of them hovered after it scrolled away from the pointer.
 - `gpui`: Lists apply every scroll event in order between two paints, so a zero-distance event or a reversal no longer drops the movement before it.
 - `gpui`: Standalone modifier taps are cancelled by pointer input, caps lock and window activation.
