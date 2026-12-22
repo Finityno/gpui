@@ -2169,7 +2169,7 @@ impl Scene {
             clip,
             loops,
             |sprite| {
-                (sprite.transformation == TransformationMatrix::unit())
+                sprite.transformation.is_unit()
                     .then_some((sprite.bounds, &sprite.content_mask))
             },
         )?;
@@ -2185,7 +2185,7 @@ impl Scene {
             clip,
             loops,
             |sprite| {
-                (sprite.transformation == TransformationMatrix::unit())
+                sprite.transformation.is_unit()
                     .then_some((sprite.bounds, &sprite.content_mask))
             },
         )?;
@@ -3034,10 +3034,16 @@ struct ChangedBounds {
     listed: Vec<DamageRect>,
     /// What came after [`MAX_LISTED_CHANGES`], by the mask it is under.
     by_mask: smallvec::SmallVec<[(Bounds<ScaledPixels>, Bounds<ScaledPixels>); 8]>,
+    /// The largest rectangle in `by_mask`. Changed or not, what draws inside
+    /// it is redrawn, so it needs no comparing: most of a column that scrolls.
+    covered: Bounds<ScaledPixels>,
 }
 
 impl ChangedBounds {
     fn add(&mut self, bounds: &Bounds<ScaledPixels>, mask: &ContentMask<ScaledPixels>) {
+        if self.covers(bounds) {
+            return;
+        }
         let drawn = bounds.intersect(&mask.bounds);
         if drawn.is_empty() {
             return;
@@ -3047,16 +3053,36 @@ impl ChangedBounds {
             return;
         }
         let full = self.by_mask.len() == self.by_mask.inline_size();
-        match self.by_mask.iter().position(|(under, _)| *under == mask.bounds) {
-            Some(index) => self.by_mask[index].1 = self.by_mask[index].1.union(&drawn),
-            None if full => self.by_mask[0].1 = self.by_mask[0].1.union(&drawn),
-            None => self.by_mask.push((mask.bounds, drawn)),
+        let united = match self.by_mask.iter().position(|(under, _)| *under == mask.bounds) {
+            None if !full => {
+                self.by_mask.push((mask.bounds, drawn));
+                drawn
+            }
+            index => {
+                let united = &mut self.by_mask[index.unwrap_or(0)].1;
+                *united = united.union(&drawn);
+                *united
+            }
+        };
+        let area = |bounds: &Bounds<ScaledPixels>| bounds.size.width.0 * bounds.size.height.0;
+        if area(&united) > area(&self.covered) {
+            self.covered = united;
         }
     }
 
-    fn finish(mut self) -> Vec<DamageRect> {
-        self.listed.extend(self.by_mask.iter().map(|(_, drawn)| DamageRect::from_scaled(drawn)));
-        self.listed
+    fn covers(&self, bounds: &Bounds<ScaledPixels>) -> bool {
+        // All four at once: this runs for every glyph of a window.
+        (bounds.left() >= self.covered.left())
+            & (bounds.top() >= self.covered.top())
+            & (bounds.right() <= self.covered.right())
+            & (bounds.bottom() <= self.covered.bottom())
+    }
+
+    fn finish(self) -> Vec<DamageRect> {
+        // The large ones first: merging then takes the many inside them in
+        // one by one instead of trying each against all others.
+        let united = self.by_mask.iter().map(|(_, drawn)| DamageRect::from_scaled(drawn));
+        united.chain(self.listed).collect()
     }
 
     /// Adds where `old` and `new`, each sorted by `key`, differ. `extent`
@@ -3072,6 +3098,10 @@ impl ChangedBounds {
     /// What is `clipped` differently is never the same, equal or not. What
     /// `loops` has all it can reach counted as changed already, so any
     /// two of those are the same here, and none adds to what changed.
+    ///
+    /// What is redrawn anyway is passed over in either. An equal pair has equal
+    /// bounds and so is passed over as one, unless something before it in only
+    /// one of them is not: then it counts as changed where it adds nothing.
     fn compare<'a, T, K: Ord>(
         &mut self,
         mut old: &'a [T],
@@ -3084,10 +3114,19 @@ impl ChangedBounds {
     ) -> Option<()> {
         let same = |old: &T, new: &T| same(old, new) && !clipped(new) || loops(old) && loops(new);
         (old, new) = without_common_ends(old, new, &same);
-        while let Some(least) = match (old.first(), new.first()) {
-            (Some(old), Some(new)) => Some(key(old).min(key(new))),
-            (first, second) => first.or(second).map(&key),
-        } {
+        loop {
+            if !self.by_mask.is_empty() {
+                let covered = |item: &&T| extent(item).is_some_and(|(bounds, _)| self.covers(&bounds));
+                old = &old[old.iter().take_while(covered).count()..];
+                new = &new[new.iter().take_while(covered).count()..];
+            }
+            let least = match (old.first(), new.first()) {
+                (Some(old), Some(new)) => key(old).min(key(new)),
+                (first, second) => match first.or(second) {
+                    Some(only) => key(only),
+                    None => break,
+                },
+            };
             let run = |items: &[T]| items.iter().take_while(|item| key(item) == least).count();
             let (old_run, old_rest) = old.split_at(run(old));
             let (new_run, new_rest) = new.split_at(run(new));
