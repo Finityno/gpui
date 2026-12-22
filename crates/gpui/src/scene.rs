@@ -3117,14 +3117,26 @@ impl ChangedBounds {
         }
     }
 
-    /// Adds what masks the `lines` in `range` of `glyphs`, and where each
-    /// glyph is that is in none.
-    fn add_all<T>(
+    /// Adds what masks the `lines` that have some of the glyphs in `range`.
+    fn add_lines<T>(
+        &mut self,
+        glyphs: &[T],
+        lines: &[Range<usize>],
+        range: &Range<usize>,
+        mask: &impl Fn(&T) -> &ContentMask<ScaledPixels>,
+    ) {
+        let first = lines.partition_point(|line| line.end <= range.start);
+        for line in lines[first..].iter().take_while(|line| line.start < range.end) {
+            self.add_masked(mask(&glyphs[line.start]));
+        }
+    }
+
+    /// Adds where each of the glyphs in `range` is that is in none of `lines`.
+    fn add_strays<T>(
         &mut self,
         glyphs: &[T],
         lines: &[Range<usize>],
         range: Range<usize>,
-        mask: &impl Fn(&T) -> &ContentMask<ScaledPixels>,
         extent: &impl Fn(&T) -> Option<(Bounds<ScaledPixels>, &ContentMask<ScaledPixels>)>,
     ) -> Option<()> {
         let mut next = range.start;
@@ -3133,9 +3145,6 @@ impl ChangedBounds {
             for glyph in &glyphs[next..line.start.max(next)] {
                 let (bounds, mask) = extent(glyph)?;
                 self.add(&bounds, mask);
-            }
-            if let Some(glyph) = glyphs[..range.end].get(line.start) {
-                self.add_masked(mask(glyph));
             }
             next = line.end.min(range.end);
         }
@@ -3274,20 +3283,27 @@ impl ChangedBounds {
 
         let glyphs = |[old, new]: &[Range<usize>; 2]| old.len() + new.len();
         let mut left: usize = unknown.iter().map(glyphs).sum();
+        let mut unseen = 0;
         if left > MAX_CHANGED_GLYPHS {
-            // The most at once first: what masks those covers others.
             unknown.sort_unstable_by_key(|between| std::cmp::Reverse(glyphs(between)));
-        }
-        let one_by_one = if left > MAX_CHANGED_GLYPHS { MAX_GLYPHS_BESIDE } else { MAX_CHANGED_GLYPHS };
-        for between in unknown {
-            if left > one_by_one {
-                left -= glyphs(&between);
-                let [old_range, new_range] = between;
-                self.add_all(old, lines[0], old_range, &mask, &extent)?;
-                self.add_all(new, lines[1], new_range, &mask, &extent)?;
-            } else {
-                self.compare_between([old, new], between, &clipped, &loops, &extent)?;
+            while left > MAX_GLYPHS_BESIDE {
+                left -= glyphs(&unknown[unseen]);
+                unseen += 1;
             }
+        }
+        let (unseen, one_by_one) = unknown.split_at(unseen);
+        // The lines of all of them first: what masks those covers most of
+        // the glyphs that are in none.
+        for [old_range, new_range] in unseen {
+            self.add_lines(old, lines[0], old_range, &mask);
+            self.add_lines(new, lines[1], new_range, &mask);
+        }
+        for [old_range, new_range] in unseen {
+            self.add_strays(old, lines[0], old_range.clone(), &extent)?;
+            self.add_strays(new, lines[1], new_range.clone(), &extent)?;
+        }
+        for between in one_by_one {
+            self.compare_between([old, new], between.clone(), &clipped, &loops, &extent)?;
         }
         Some(())
     }
