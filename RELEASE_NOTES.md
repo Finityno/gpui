@@ -42,6 +42,7 @@ renames **Unreleased** to the version and date, and starts a new empty
 - `gpui`: `aria_position_in_set` takes the 1-based position ARIA uses and converts it to AccessKit's 0-based index. Pass 1 for the first item; 0 is ignored.
 - gpui: Platform windows and headless renderers now return `Rc<dyn PlatformAtlas>` from `sprite_atlas`. Keep atlas access on the renderer thread.
 - gpui: The fork extends scene records and platform traits. Build core, platform and renderer crates from the same revision.
+- gpui: Update `usvg` and `resvg` from 0.49 to 0.51. `usvg::Error` is part of GPUI's public API (`SvgRenderer` results and `ImageCacheError::Usvg`), so an application that names `usvg` types it gets from GPUI should depend on `usvg` 0.51.
 
 - gpui: Remove `BackgroundExecutor::scoped`, `BackgroundExecutor::scoped_priority` and `Scope`. Forgetting the scope future could let tasks outlive borrowed data. Move owned inputs into `spawn` or `spawn_with_priority` and await the task handles with `futures::future::join_all`. Dropping those handles requests cancellation but does not wait for the tasks to stop. ([#482](https://github.com/zed-industries/gpui/pull/482))
 - gpui: `BackgroundExecutor::timer` returns `gpui::Timer` instead of `Task<()>` and no longer queues a background task. `.await` is unchanged. Use `Timer` for stored delays or `executor.spawn(executor.timer(duration))` if you need a task handle. ([#475](https://github.com/zed-industries/gpui/pull/475))
@@ -81,6 +82,7 @@ renames **Unreleased** to the version and date, and starts a new empty
 ### Changed
 
 - gpui_platform_macos: On Apple GPUs, windows draw into IOSurfaces that keep their pixels and repaint only what changed, instead of into `CAMetalLayer` drawables. `MetalRenderer::layer_ptr` returns a `CALayer`. Set `GPUI_METAL_LAYER=1` to present drawables.
+- gpui: Update `taffy` from 0.16.1 to 0.17, whose flexbox fixes can change some layouts: a container gets the same size when it is measured as when it is laid out, an item that does not grow no longer adds a positive contribution to the container's max-content size, wrapped stretch items are measured against the definite cross space, and the gap is no longer subtracted twice when flex factors sum to less than one.
 - gpui_platform_macos: Prefetch a Metal drawable when the display link has another frame pending and return it when demand stops.
 - gpui_platform_apple: Generate four vertices per rectangular instance and remove the shared corner buffer.
 - gpui_platform_apple: Upload fewer glyphs on repeated partial presents.
