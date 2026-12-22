@@ -59,7 +59,9 @@ use crate::linux::{
     reveal_path_internal,
     xdg_desktop_portal::{Event as XDPEvent, XDPEventSource},
 };
-use crate::linux::{LinuxCommon, LinuxKeyboardLayout, X11Window, modifiers_from_xinput_info};
+use crate::linux::{
+    ImeInput, LinuxCommon, LinuxKeyboardLayout, X11Window, modifiers_from_xinput_info,
+};
 
 use gpui::{
     AnyWindowHandle, Bounds, ClipboardItem, CursorStyle, FileDropEvent, FrameRequestSource,
@@ -262,6 +264,9 @@ pub(crate) struct X11ClientState {
     pub(crate) xcb_connection: Rc<XCBConnection>,
     xkb_device_id: i32,
     client_side_decorations_supported: bool,
+    /// Whether each X screen's window manager supports `_NET_MOVERESIZE_WINDOW`,
+    /// indexed by screen. Each screen can have its own window manager.
+    net_moveresize_supported_by_screen: Rc<[bool]>,
     pub(crate) x_root_index: usize,
     pub(crate) resource_database: Database,
     pub(crate) atoms: XcbAtoms,
@@ -482,8 +487,23 @@ impl X11Connection {
 
         let root = xcb_connection.setup().roots[0].root;
         let compositor_present = check_compositor_present(&xcb_connection, root);
-        let gtk_frame_extents_supported =
-            check_gtk_frame_extents_supported(&xcb_connection, &atoms, root);
+        let supported_atoms = read_net_supported(&xcb_connection, &atoms, root);
+        let gtk_frame_extents_supported = supported_atoms.contains(&atoms._GTK_FRAME_EXTENTS);
+        let net_moveresize_supported_by_screen: Rc<[bool]> = xcb_connection
+            .setup()
+            .roots
+            .iter()
+            .enumerate()
+            .map(|(index, screen)| {
+                // Screen 0's list was already read above; avoid a second round trip.
+                if index == 0 {
+                    supported_atoms.contains(&atoms._NET_MOVERESIZE_WINDOW)
+                } else {
+                    read_net_supported(&xcb_connection, &atoms, screen.root)
+                        .contains(&atoms._NET_MOVERESIZE_WINDOW)
+                }
+            })
+            .collect();
         let client_side_decorations_supported = compositor_present && gtk_frame_extents_supported;
         log::info!(
             "x11: compositor present: {}, gtk_frame_extents_supported: {}",
@@ -593,6 +613,7 @@ impl X11Connection {
                 xcb_connection,
                 xkb_device_id,
                 client_side_decorations_supported,
+                net_moveresize_supported_by_screen,
                 x_root_index,
                 resource_database,
                 atoms,
@@ -699,6 +720,15 @@ impl X11Client {
                         }
                         XDPEvent::CursorTheme(_) | XDPEvent::CursorSize(_) => {
                             // noop, X11 manages this for us.
+                        }
+                        XDPEvent::TextRenderingMode(mode) => {
+                            if client.with_common(|common| {
+                                common.text_system.set_system_rendering_mode(mode)
+                            }) {
+                                for window in client.0.borrow().windows.values() {
+                                    window.window.request_redraw();
+                                }
+                            }
                         }
                         XDPEvent::TextScaleFactor(_) => {
                             // noop, the desktop already folds this into `Xft.dpi`, which
@@ -992,7 +1022,7 @@ impl X11Client {
             }
             Event::ClientMessage(event) => {
                 let window = self.get_window(event.window)?;
-                let [atom, arg1, arg2, arg3, arg4] = event.data.as_data32();
+                let [atom, _, arg2, arg3, arg4] = event.data.as_data32();
                 let delete_window_atom = self.0.borrow().atoms.WM_DELETE_WINDOW;
 
                 if atom == delete_window_atom {
@@ -1015,20 +1045,29 @@ impl X11Client {
 
                 if event.type_ == state.atoms.XdndEnter {
                     state.xdnd_state.other_window = atom;
-                    if (arg1 & 0x1) == 0x1 {
-                        state.xdnd_state.drag_type = xdnd_get_supported_atom(
-                            &state.xcb_connection,
-                            &state.atoms,
-                            state.xdnd_state.other_window,
-                        );
-                    } else {
-                        if let Some(atom) = [arg2, arg3, arg4]
-                            .into_iter()
-                            .find(|atom| xdnd_is_atom_supported(*atom, &state.atoms))
-                        {
-                            state.xdnd_state.drag_type = atom;
-                        }
-                    }
+                    let atoms = &state.atoms;
+                    let supported_text = [
+                        atoms.TEXT_PLAIN_UTF8,
+                        atoms.TEXT_PLAIN,
+                        atoms.UTF8_STRING,
+                        atoms.TEXT,
+                        atoms.STRING,
+                    ];
+                    state.xdnd_state.drag_type =
+                        xdnd_enter_atom(event.data, atoms.TextUriList, &supported_text, |source| {
+                            get_reply(
+                                || "Failed to get XDnD supported atoms",
+                                state.xcb_connection.get_property(
+                                    false,
+                                    source,
+                                    atoms.XdndTypeList,
+                                    AtomEnum::ANY,
+                                    0,
+                                    1024,
+                                ),
+                            )
+                            .log_with_level(Level::Warn)
+                        });
                 } else if event.type_ == state.atoms.XdndLeave {
                     let position = state.xdnd_state.position;
                     drop(state);
@@ -1135,8 +1174,9 @@ impl X11Client {
                     },
                 };
                 let window = self.get_window(event.window)?;
+                let is_synthetic = (event.response_type & 0x80) != 0;
                 window
-                    .set_bounds(bounds)
+                    .set_bounds(bounds, is_synthetic)
                     .context("X11: Failed to set window bounds")
                     .log_err();
             }
@@ -1175,7 +1215,7 @@ impl X11Client {
                 state.restore_cursor_after_hide();
                 drop(state);
                 self.reset_ime();
-                window.handle_ime_delete();
+                window.handle_ime(ImeInput::DeleteText);
             }
             Event::XkbNewKeyboardNotify(_) | Event::XkbMapNotify(_) => {
                 let mut state = self.0.borrow_mut();
@@ -1271,17 +1311,17 @@ impl X11Client {
                                 let pre_edit =
                                     state.pre_edit_text.clone().unwrap_or(String::default());
                                 drop(state);
-                                window.handle_ime_preedit(pre_edit);
+                                window.handle_ime(ImeInput::SetMarkedText(pre_edit, None));
                                 state = self.0.borrow_mut();
                             }
                             xkbc::Status::Cancelled => {
                                 let pre_edit = state.pre_edit_text.take();
                                 drop(state);
                                 if let Some(pre_edit) = pre_edit {
-                                    window.handle_ime_commit(pre_edit);
+                                    window.handle_ime(ImeInput::InsertText(pre_edit));
                                 }
                                 if let Some(current_key) = keystroke_underlying_dead_key(keysym) {
-                                    window.handle_ime_preedit(current_key);
+                                    window.handle_ime(ImeInput::SetMarkedText(current_key, None));
                                 }
                                 state = self.0.borrow_mut();
                                 compose_state.feed(keysym);
@@ -1336,14 +1376,14 @@ impl X11Client {
                 if state.composing && state.ximc.is_some() {
                     drop(state);
                     self.reset_ime();
-                    window.handle_ime_unmark();
+                    window.handle_ime(ImeInput::UnmarkText);
                     state = self.0.borrow_mut();
                 } else if let Some(text) = state.pre_edit_text.take() {
                     if let Some(compose_state) = state.compose_state.as_mut() {
                         compose_state.reset();
                     }
                     drop(state);
-                    window.handle_ime_commit(text);
+                    window.handle_ime(ImeInput::CommitOnPointerPress(text));
                     state = self.0.borrow_mut();
                 }
                 match button_or_scroll_from_event_detail(event.detail) {
@@ -1655,7 +1695,7 @@ impl X11Client {
         let mut state = self.0.borrow_mut();
         state.composing = false;
         drop(state);
-        window.handle_ime_commit(text);
+        window.handle_ime(ImeInput::InsertText(text));
         Some(())
     }
 
@@ -1669,7 +1709,7 @@ impl X11Client {
         let (mut ximc, xim_handler) = state.take_xim()?;
         state.composing = !text.is_empty();
         drop(state);
-        window.handle_ime_preedit(text);
+        window.handle_ime(ImeInput::SetMarkedText(text, None));
 
         if let Some(scaled_area) = window.get_ime_area() {
             let ic_attributes = ximc
@@ -1780,6 +1820,7 @@ impl X11Client {
 
         let xcb_connection = state.xcb_connection.clone();
         let client_side_decorations_supported = state.client_side_decorations_supported;
+        let net_moveresize_supported_by_screen = state.net_moveresize_supported_by_screen.clone();
         let x_root_index = state.x_root_index;
         let atoms = state.atoms;
         let scale_factor = state.scale_factor;
@@ -1799,6 +1840,7 @@ impl X11Client {
             params,
             &xcb_connection,
             client_side_decorations_supported,
+            &net_moveresize_supported_by_screen,
             x_root_index,
             x_window,
             &atoms,
@@ -1911,9 +1953,8 @@ impl X11Client {
         let state = self.0.borrow_mut();
         state
             .clipboard
-            .set_text(
-                std::borrow::Cow::Owned(item.text().unwrap_or_default()),
-                item.html(),
+            .set(
+                &item,
                 clipboard::ClipboardKind::Primary,
                 clipboard::WaitConfig::None,
             )
@@ -1925,9 +1966,8 @@ impl X11Client {
         let mut state = self.0.borrow_mut();
         state
             .clipboard
-            .set_text(
-                std::borrow::Cow::Owned(item.text().unwrap_or_default()),
-                item.html(),
+            .set(
+                &item,
                 clipboard::ClipboardKind::Clipboard,
                 clipboard::WaitConfig::None,
             )
@@ -1936,16 +1976,22 @@ impl X11Client {
         state.clipboard_item.replace(item);
     }
 
-    pub(crate) fn read_from_primary(&self) -> Option<gpui::ClipboardItem> {
+    pub(crate) fn read_from_primary(
+        &self,
+        preferences: &gpui::ClipboardImagePreferences,
+    ) -> Option<gpui::ClipboardItem> {
         let state = self.0.borrow_mut();
         state
             .clipboard
-            .get_any(clipboard::ClipboardKind::Primary)
+            .get_any(clipboard::ClipboardKind::Primary, preferences)
             .context("X11: Failed to read from clipboard (primary)")
             .log_with_level(log::Level::Debug)
     }
 
-    pub(crate) fn read_from_clipboard(&self) -> Option<gpui::ClipboardItem> {
+    pub(crate) fn read_from_clipboard(
+        &self,
+        preferences: &gpui::ClipboardImagePreferences,
+    ) -> Option<gpui::ClipboardItem> {
         let state = self.0.borrow_mut();
         // if the last copy was from this app, return our cached item
         // which has metadata attached.
@@ -1957,7 +2003,7 @@ impl X11Client {
         }
         state
             .clipboard
-            .get_any(clipboard::ClipboardKind::Clipboard)
+            .get_any(clipboard::ClipboardKind::Clipboard, preferences)
             .context("X11: Failed to read from clipboard (clipboard)")
             .log_with_level(log::Level::Debug)
     }
@@ -2492,11 +2538,11 @@ fn check_compositor_present(xcb_connection: &XCBConnection, root: xproto::Window
     method1 || method2 || method3
 }
 
-fn check_gtk_frame_extents_supported(
+fn read_net_supported(
     xcb_connection: &XCBConnection,
     atoms: &XcbAtoms,
     root: xproto::Window,
-) -> bool {
+) -> Vec<u32> {
     let Some(supported_atoms) = get_reply(
         || "Failed to get _NET_SUPPORTED",
         xcb_connection.get_property(
@@ -2509,53 +2555,48 @@ fn check_gtk_frame_extents_supported(
         ),
     )
     .log_with_level(Level::Debug) else {
-        return false;
+        return Vec::new();
     };
 
-    let supported_atom_ids: Vec<u32> = supported_atoms
+    supported_atoms
         .value
         .chunks_exact(4)
         .filter_map(|chunk| chunk.try_into().ok().map(u32::from_ne_bytes))
-        .collect();
-
-    supported_atom_ids.contains(&atoms._GTK_FRAME_EXTENTS)
+        .collect()
 }
 
-fn xdnd_is_atom_supported(atom: u32, atoms: &XcbAtoms) -> bool {
-    atom == atoms.TEXT
-        || atom == atoms.STRING
-        || atom == atoms.UTF8_STRING
-        || atom == atoms.TEXT_PLAIN
-        || atom == atoms.TEXT_PLAIN_UTF8
-        || atom == atoms.TextUriList
+fn xdnd_enter_atom(
+    data: ClientMessageData,
+    uri_list: xproto::Atom,
+    supported_text: &[xproto::Atom],
+    read_type_list: impl FnOnce(xproto::Window) -> Option<xproto::GetPropertyReply>,
+) -> xproto::Atom {
+    let [source, flags, first, second, third] = data.as_data32();
+    if flags & 1 != 0 {
+        let reply = read_type_list(source);
+        let offered = reply.as_ref().and_then(|reply| reply.value32());
+        xdnd_preferred_atom(offered.into_iter().flatten(), uri_list, supported_text)
+    } else {
+        xdnd_preferred_atom([first, second, third], uri_list, supported_text)
+    }
 }
 
-fn xdnd_get_supported_atom(
-    xcb_connection: &XCBConnection,
-    supported_atoms: &XcbAtoms,
-    target: xproto::Window,
-) -> u32 {
-    if let Some(reply) = get_reply(
-        || "Failed to get XDnD supported atoms",
-        xcb_connection.get_property(
-            false,
-            target,
-            supported_atoms.XdndTypeList,
-            AtomEnum::ANY,
-            0,
-            1024,
-        ),
-    )
-    .log_with_level(Level::Warn)
-        && let Some(atoms) = reply.value32()
-    {
-        for atom in atoms {
-            if xdnd_is_atom_supported(atom, supported_atoms) {
-                return atom;
-            }
+fn xdnd_preferred_atom(
+    offered: impl IntoIterator<Item = xproto::Atom>,
+    uri_list: xproto::Atom,
+    supported_text: &[xproto::Atom],
+) -> xproto::Atom {
+    let mut fallback = None;
+    for atom in offered {
+        // File drops need URLs; a plain-text offer may contain only bare paths.
+        if atom == uri_list {
+            return atom;
+        }
+        if fallback.is_none() && supported_text.contains(&atom) {
+            fallback = Some(atom);
         }
     }
-    0
+    fallback.unwrap_or(x11rb::NONE)
 }
 
 fn xdnd_send_finished(
@@ -3100,6 +3141,66 @@ mod tests {
     fn a_gdk_scale_that_is_not_a_positive_whole_number_is_ignored() {
         for value in ["", "0", "1.5", "-2", "auto"] {
             assert_eq!(parse_gdk_scale(value), None, "GDK_SCALE={value:?}");
+        }
+    }
+
+    #[test]
+    fn xdnd_enter_prefers_uri_list_for_inline_and_property_offers() {
+        let source = 100;
+        let destination = 200;
+        let enter: xproto::Atom = 300;
+        let plain: xproto::Atom = 10;
+        let plain_utf8: xproto::Atom = 11;
+        let uri_list: xproto::Atom = 12;
+        let extra: xproto::Atom = 13;
+        let supported_text = [plain_utf8, plain];
+
+        let inline = ClientMessageEvent::new(
+            32,
+            destination,
+            enter,
+            [source, 5 << 24, plain, plain_utf8, uri_list],
+        );
+        let property =
+            ClientMessageEvent::new(32, destination, enter, [source, (5 << 24) | 1, 0, 0, 0]);
+
+        let reply = xproto::GetPropertyReply {
+            format: 32,
+            type_: AtomEnum::ATOM.into(),
+            value_len: 4,
+            value: [plain, plain_utf8, uri_list, extra]
+                .into_iter()
+                .flat_map(u32::to_ne_bytes)
+                .collect(),
+            ..Default::default()
+        };
+
+        let inline_target = xdnd_enter_atom(inline.data, uri_list, &supported_text, |_| {
+            panic!("inline XdndEnter should not read XdndTypeList");
+        });
+        let property_target = xdnd_enter_atom(property.data, uri_list, &supported_text, |window| {
+            assert_eq!(window, source);
+            Some(reply)
+        });
+        assert_eq!([inline_target, property_target], [uri_list, uri_list]);
+    }
+
+    #[test]
+    fn xdnd_enter_falls_back_to_first_supported_text_or_none() {
+        let plain = 10;
+        let plain_utf8 = 11;
+        let uri_list = 12;
+        let unsupported = 20;
+        let supported_text = [plain_utf8, plain];
+        for ([first, second, third], expected) in [
+            ([unsupported, plain, plain_utf8], plain),
+            ([unsupported, 0, 0], x11rb::NONE),
+        ] {
+            let data = ClientMessageData::from([100, 5 << 24, first, second, third]);
+            assert_eq!(
+                xdnd_enter_atom(data, uri_list, &supported_text, |_| None),
+                expected
+            );
         }
     }
 

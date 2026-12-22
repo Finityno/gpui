@@ -1,15 +1,16 @@
 use crate::{
     ActivityGuard, AnyWindowHandle, AppLifecyclePhase, ClipboardItem, CursorStyle,
-    DummyKeyboardMapper, ForegroundExecutor, Keymap, OwnedMenu, Platform, PlatformDisplay,
-    PlatformHeadlessRenderer, PlatformKeyboardLayout, PlatformKeyboardMapper, PlatformTextSystem,
-    PromptButton, SharedString, SystemNotification, SystemNotificationResponse, Task, TestDisplay,
-    TestWindow, ThermalState, WindowAppearance, WindowParams,
+    ForegroundExecutor, Platform, PlatformDisplay, PlatformHeadlessRenderer,
+    PlatformKeyboardLayout, PlatformTextSystem, PromptButton, SharedString, SystemNotification,
+    SystemNotificationResponse, Task, TestDisplay, TestWindow, WindowAppearance, WindowParams,
 };
 #[cfg(any(test, feature = "test-support"))]
 use crate::{DisplayId, NoopTextSystem, PathPromptOptions};
 use anyhow::Result;
 use futures::channel::oneshot;
 use parking_lot::Mutex;
+#[cfg(target_os = "windows")]
+use smallvec::SmallVec;
 #[cfg(any(test, feature = "test-support"))]
 use std::collections::VecDeque;
 use std::{
@@ -29,9 +30,12 @@ pub(crate) struct TestPlatform {
     foreground_executor: ForegroundExecutor,
 
     pub(crate) active_window: RefCell<Option<TestWindow>>,
+    pub(crate) menu_command_state:
+        RefCell<Option<Box<dyn FnMut(&dyn crate::Action) -> Option<crate::MenuCommandState>>>>,
     displays: RefCell<Vec<TestDisplay>>,
     displays_changed_callback: RefCell<Option<Box<dyn FnMut()>>>,
     active_cursor: Mutex<CursorStyle>,
+    cursor_visible: Cell<bool>,
     current_clipboard_item: Mutex<Option<ClipboardItem>>,
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     current_primary_item: Mutex<Option<ClipboardItem>>,
@@ -51,9 +55,18 @@ pub(crate) struct TestPlatform {
     headless_renderer_factory:
         Option<Box<dyn Fn() -> anyhow::Result<Option<Box<dyn PlatformHeadlessRenderer>>>>>,
     weak: Weak<Self>,
-    menus: RefCell<Vec<OwnedMenu>>,
     pub(crate) app_lifecycle_callback: RefCell<Option<Box<dyn FnMut(AppLifecyclePhase)>>>,
     pub(crate) memory_warning_callback: RefCell<Option<Box<dyn FnMut()>>>,
+    #[cfg(test)]
+    draw_resources: RefCell<ScriptedDrawResources>,
+}
+
+/// Draw resource samples a test scripted, and the requests made for them.
+#[cfg(test)]
+#[derive(Default)]
+struct ScriptedDrawResources {
+    samples: VecDeque<crate::ResourceSample>,
+    requests: Vec<bool>,
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -85,6 +98,38 @@ pub(crate) struct TestPrompts {
 }
 
 impl TestPlatform {
+    /// Sets the samples [`Platform::sample_draw_resources`] returns, one per
+    /// call; once they run out it returns `None`. Replaces any samples an
+    /// earlier script left unread, so a draw that took fewer samples than
+    /// scripted cannot shift the next script's readings.
+    #[cfg(all(test, feature = "profiler"))]
+    pub(crate) fn script_draw_resource_samples(
+        &self,
+        samples: impl IntoIterator<Item = crate::ResourceSample>,
+    ) {
+        let mut draw_resources = self.draw_resources.borrow_mut();
+        draw_resources.samples.clear();
+        draw_resources.samples.extend(samples);
+    }
+
+    /// Takes the scripted samples no call has read yet.
+    #[cfg(all(test, feature = "profiler"))]
+    pub(crate) fn take_unread_draw_resource_samples(&self) -> Vec<crate::ResourceSample> {
+        self.draw_resources.borrow_mut().samples.drain(..).collect()
+    }
+
+    /// Takes the `process_counters` argument of every
+    /// [`Platform::sample_draw_resources`] call made since the last time
+    /// this was called.
+    #[cfg(all(test, feature = "profiler"))]
+    pub(crate) fn take_draw_resource_requests(&self) -> Vec<bool> {
+        std::mem::take(&mut self.draw_resources.borrow_mut().requests)
+    }
+
+    pub(super) fn restore_cursor_visibility(&self) {
+        self.cursor_visible.set(true);
+    }
+
     #[cfg(test)]
     pub(crate) fn cursor_style(&self) -> CursorStyle {
         *self.active_cursor.lock()
@@ -198,9 +243,11 @@ impl TestPlatform {
             #[cfg(any(test, feature = "test-support"))]
             prompts: Default::default(),
             active_cursor: Default::default(),
+            cursor_visible: Cell::new(true),
             displays: RefCell::new(vec![TestDisplay::new()]),
             displays_changed_callback: Default::default(),
             active_window: Default::default(),
+            menu_command_state: Default::default(),
             expect_restart: Default::default(),
             current_clipboard_item: Mutex::new(None),
             #[cfg(any(target_os = "linux", target_os = "freebsd"))]
@@ -216,9 +263,10 @@ impl TestPlatform {
             system_notifications: Default::default(),
             text_system,
             headless_renderer_factory,
-            menus: Default::default(),
             app_lifecycle_callback: Default::default(),
             memory_warning_callback: Default::default(),
+            #[cfg(test)]
+            draw_resources: Default::default(),
         })
     }
 
@@ -439,16 +487,17 @@ impl Platform for TestPlatform {
         Box::new(TestKeyboardLayout)
     }
 
-    fn keyboard_mapper(&self) -> Rc<dyn PlatformKeyboardMapper> {
-        Rc::new(DummyKeyboardMapper)
-    }
-
     fn on_keyboard_layout_change(&self, _: Box<dyn FnMut()>) {}
 
-    fn on_thermal_state_change(&self, _: Box<dyn FnMut()>) {}
+    fn prevent_app_nap(&self, _reason: &str) -> ActivityGuard {
+        ActivityGuard::noop()
+    }
 
-    fn thermal_state(&self) -> ThermalState {
-        ThermalState::Nominal
+    #[cfg(test)]
+    fn sample_draw_resources(&self, process_counters: bool) -> Option<crate::ResourceSample> {
+        let mut draw_resources = self.draw_resources.borrow_mut();
+        draw_resources.requests.push(process_counters);
+        draw_resources.samples.pop_front()
     }
 
     fn prevent_idle_sleep(&self, reason: &str) -> Task<Result<ActivityGuard>> {
@@ -493,16 +542,30 @@ impl Platform for TestPlatform {
         //
     }
 
+    #[cfg(target_os = "macos")]
+    fn set_activation_policy(&self, _policy: crate::ActivationPolicy) {}
+
+    #[cfg(target_os = "macos")]
     fn hide(&self) {
         unimplemented!()
     }
 
-    fn hide_other_apps(&self) {
-        unimplemented!()
-    }
+    #[cfg(target_os = "macos")]
+    fn hide_other_apps(&self) {}
 
-    fn unhide_other_apps(&self) {
-        unimplemented!()
+    #[cfg(target_os = "macos")]
+    fn unhide_other_apps(&self) {}
+
+    #[cfg(target_os = "windows")]
+    fn perform_dock_menu_action(&self, _action: usize) {}
+
+    #[cfg(target_os = "windows")]
+    fn update_jump_list(
+        &self,
+        _menus: Vec<crate::MenuItem>,
+        _entries: Vec<SmallVec<[PathBuf; 2]>>,
+    ) -> Task<Vec<SmallVec<[PathBuf; 2]>>> {
+        Task::ready(Vec::new())
     }
 
     fn displays(&self) -> Vec<std::rc::Rc<dyn crate::PlatformDisplay>> {
@@ -524,6 +587,13 @@ impl Platform for TestPlatform {
         *self.displays_changed_callback.borrow_mut() = Some(callback);
     }
 
+    fn on_validate_app_menu_command(
+        &self,
+        callback: Box<dyn FnMut(&dyn crate::Action) -> Option<crate::MenuCommandState>>,
+    ) {
+        self.menu_command_state.replace(Some(callback));
+    }
+
     fn active_window(&self) -> Option<crate::AnyWindowHandle> {
         self.active_window
             .borrow()
@@ -541,14 +611,16 @@ impl Platform for TestPlatform {
             None => None,
         };
         let window_bounds = params.window_bounds;
-        let window = TestWindow::new(
-            handle,
-            params,
-            self.weak.clone(),
-            self.primary_display()
-                .unwrap_or_else(|| Rc::new(TestDisplay::new())),
-            renderer,
-        );
+        let display = params
+            .display_id
+            .and_then(|display_id| {
+                self.displays()
+                    .into_iter()
+                    .find(|display| display.id() == display_id)
+            })
+            .or_else(|| self.primary_display())
+            .unwrap_or_else(|| Rc::new(TestDisplay::new()));
+        let window = TestWindow::new(handle, params, self.weak.clone(), display, renderer);
         match window_bounds {
             crate::WindowBounds::Maximized(_) => crate::PlatformWindow::zoom(&window),
             crate::WindowBounds::Fullscreen(_) => crate::PlatformWindow::toggle_fullscreen(&window),
@@ -636,10 +708,6 @@ impl Platform for TestPlatform {
         unimplemented!()
     }
 
-    fn on_system_sleep(&self, _callback: Box<dyn FnMut()>) {}
-
-    fn on_system_wake(&self, _callback: Box<dyn FnMut()>) {}
-
     fn on_app_lifecycle(&self, callback: Box<dyn FnMut(AppLifecyclePhase)>) {
         *self.app_lifecycle_callback.borrow_mut() = Some(callback);
     }
@@ -689,23 +757,7 @@ impl Platform for TestPlatform {
         self.system_notifications.borrow_mut().response_callback = Some(callback);
     }
 
-    fn set_menus(&self, menus: Vec<crate::Menu>, _keymap: &Keymap) {
-        *self.menus.borrow_mut() = menus.into_iter().map(|menu| menu.owned()).collect()
-    }
-
-    fn get_menus(&self) -> Option<Vec<OwnedMenu>> {
-        Some(self.menus.borrow().clone())
-    }
-
-    fn set_dock_menu(&self, _menu: Vec<crate::MenuItem>, _keymap: &Keymap) {}
-
     fn add_recent_document(&self, _paths: &Path) {}
-
-    fn on_app_menu_action(&self, _callback: Box<dyn FnMut(&dyn crate::Action)>) {}
-
-    fn on_will_open_app_menu(&self, _callback: Box<dyn FnMut()>) {}
-
-    fn on_validate_app_menu_command(&self, _callback: Box<dyn FnMut(&dyn crate::Action) -> bool>) {}
 
     fn app_path(&self) -> Result<std::path::PathBuf> {
         unimplemented!()
@@ -719,10 +771,12 @@ impl Platform for TestPlatform {
         *self.active_cursor.lock() = style;
     }
 
-    fn hide_cursor_until_mouse_moves(&self) {}
+    fn hide_cursor_until_mouse_moves(&self) {
+        self.cursor_visible.set(false);
+    }
 
     fn is_cursor_visible(&self) -> bool {
-        true
+        self.cursor_visible.get()
     }
 
     fn should_auto_hide_scrollbars(&self) -> bool {
@@ -782,10 +836,10 @@ struct TestKeyboardLayout;
 
 impl PlatformKeyboardLayout for TestKeyboardLayout {
     fn id(&self) -> &str {
-        "zed.keyboard.example"
+        "gpui.keyboard.example"
     }
 
     fn name(&self) -> &str {
-        "zed.keyboard.example"
+        "gpui.keyboard.example"
     }
 }

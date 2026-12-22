@@ -37,22 +37,25 @@ mod app;
 mod arena;
 mod asset_cache;
 mod assets;
-mod bounds_tree;
+mod atlas;
 mod clipboard_html;
 mod color;
+mod easing;
 mod element;
 mod elements;
+mod focus;
 mod executor;
+mod file_system;
 mod geometry;
 mod gestures;
 mod global;
+mod image_format;
 mod input;
 mod inspector;
 mod interactive;
 mod key_dispatch;
 mod keymap;
-mod path_builder;
-mod path_winding;
+mod path;
 mod platform;
 mod platform_scheduler;
 mod render_memory;
@@ -66,11 +69,11 @@ mod style;
 mod styled;
 mod subscription;
 mod svg_renderer;
-mod tab_stop;
 mod taffy;
 mod text_allocation;
 mod text_system;
 mod thread_park;
+mod transformation;
 mod util;
 mod view;
 mod window;
@@ -120,12 +123,18 @@ pub use anyhow::Result;
 pub use app::*;
 pub use asset_cache::*;
 pub use assets::*;
+pub use atlas::*;
 pub use clipboard_html::*;
 pub use color::*;
+pub use easing::*;
 pub use element::*;
 pub use elements::*;
 pub use executor::*;
+pub(crate) use file_system::{FileSystem, LocalFileSystem, ReadLimit};
+pub use focus::*;
 pub use geometry::*;
+#[expect(deprecated)]
+pub use geometry::legacy_angles::{Percentage, percentage};
 pub use gestures::*;
 pub use global::*;
 pub use gpui_macros::{
@@ -133,12 +142,12 @@ pub use gpui_macros::{
 };
 pub use gpui_shared_string::*;
 pub use gpui_util::arc_cow::ArcCow;
+pub use image_format::*;
 pub use input::*;
 pub use inspector::*;
 pub use interactive::*;
 pub use keymap::*;
-pub use path_builder::*;
-pub(crate) use path_winding::*;
+pub use path::*;
 pub use platform::*;
 pub use profiler::*;
 pub use refineable::*;
@@ -155,6 +164,7 @@ pub use taffy::{AvailableSpace, LayoutId};
 pub use text_allocation::*;
 pub use text_system::*;
 pub use thread_park::{ThreadIdleHook, set_thread_idle_hook, thread_idle};
+pub use transformation::*;
 pub use util::{FutureExt, Timeout};
 pub use view::*;
 pub use window::*;
@@ -164,7 +174,6 @@ pub use pollster::block_on;
 
 pub(crate) use arena::*;
 pub(crate) use platform_scheduler::PlatformScheduler;
-pub(crate) use tab_stop::*;
 
 use std::{any::Any, future::Future};
 
@@ -354,10 +363,10 @@ where
 pub struct GpuSpecs {
     /// Whether the GPU is really a fake (like `llvmpipe`) running on the CPU.
     pub is_software_emulated: bool,
-    /// The name of the device, as reported by Vulkan.
+    /// The name of the device used by the renderer.
     pub device_name: String,
-    /// The name of the driver, as reported by Vulkan.
+    /// The driver or graphics backend name.
     pub driver_name: String,
-    /// Further information about the driver, as reported by Vulkan.
+    /// Driver version information, or the OS version for Metal.
     pub driver_info: String,
 }

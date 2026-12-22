@@ -698,6 +698,22 @@ fn keep_held_layouts<V>(
     cache.extend(unused.drain());
 }
 
+fn recycle_layout_buffers<V>(
+    unused: &mut FxHashMap<Arc<CacheKey>, V>,
+    uses: &mut Vec<Arc<CacheKey>>,
+    live: &FxHashMap<Arc<CacheKey>, V>,
+    latest_uses: &[Arc<CacheKey>],
+) {
+    let recent = uses.len().max(latest_uses.len());
+    uses.clear();
+    if unused.capacity() > 1024.max(live.len().max(recent).saturating_mul(4)) {
+        unused.shrink_to(live.len());
+    }
+    if uses.capacity() > 1024.max(recent.saturating_mul(4)) {
+        uses.shrink_to(recent);
+    }
+}
+
 pub(super) struct LineLayoutCache {
     state: RefCell<LineLayoutCacheState>,
     wrap_scratch: RefCell<WrapScratch>,
@@ -951,8 +967,18 @@ impl LineLayoutCache {
             &mut current_frame.wrapped_lines,
         );
         keep_held_layouts(&mut previous_frame.lines, &mut current_frame.lines);
-        current_frame.used_lines.clear();
-        current_frame.used_wrapped_lines.clear();
+        recycle_layout_buffers(
+            &mut current_frame.lines,
+            &mut current_frame.used_lines,
+            &previous_frame.lines,
+            &previous_frame.used_lines,
+        );
+        recycle_layout_buffers(
+            &mut current_frame.wrapped_lines,
+            &mut current_frame.used_wrapped_lines,
+            &previous_frame.wrapped_lines,
+            &previous_frame.used_wrapped_lines,
+        );
     }
 
     pub(crate) fn layout_wrapped_line<Text>(
@@ -1301,6 +1327,41 @@ mod tests {
         assert!(lines[2].decoration_runs[1].underline.is_some());
         assert!(lines[3].decoration_runs[0].underline.is_none());
         Ok(())
+    }
+
+    #[test]
+    fn layout_buffers_shrink_to_recent_demand_after_a_spike() {
+        let system =
+            WindowTextSystem::new(Arc::new(TextSystem::new(Arc::new(NoopTextSystem::new()))));
+        let runs = [TextRun {
+            len: 4,
+            ..Default::default()
+        }];
+        for count in [8192, 128, 128, 128] {
+            for index in 0..count {
+                let text = format!("{index:04}");
+                system.layout_line(&text, px(14.), &runs, None);
+                system
+                    .shape_text(text.into(), px(14.), &runs, Some(px(24.)), None)
+                    .unwrap();
+            }
+            system.finish_frame();
+        }
+        let state = system.line_layout_cache.state.borrow();
+        for frame in [&state.current_frame, &state.previous_frame] {
+            let capacities = [
+                frame.lines.capacity(),
+                frame.wrapped_lines.capacity(),
+                frame.used_lines.capacity(),
+                frame.used_wrapped_lines.capacity(),
+            ];
+            assert!(
+                capacities
+                    .iter()
+                    .all(|capacity| (128..=1024).contains(capacity)),
+                "{capacities:?}"
+            );
+        }
     }
 
     #[test]

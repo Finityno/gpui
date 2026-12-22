@@ -4,13 +4,13 @@ use crate::{
     Drawable, Element, Empty, EntityId, EventEmitter, ForegroundExecutor, Global, InputEvent,
     Keystroke, Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, Pixels, Platform, PlatformTextSystem, Point, Render, Result, SharedString, Size,
-    NoopTextSystem,
+    NoopTextSystem, Observation,
     SystemNotification, SystemNotificationResponse, Task, TestDispatcher, TestPlatform,
     TestWindow, TextSystem, VisualContext, Window, WindowBounds,
     WindowHandle, WindowOptions, WindowVisibility, app::GpuiMode, window::ElementArenaScope,
 };
 use anyhow::{anyhow, bail};
-use futures::{Stream, StreamExt, channel::oneshot};
+use futures::{StreamExt, channel::oneshot};
 
 use std::{
     cell::RefCell, future::Future, ops::Deref, path::PathBuf, rc::Rc, sync::Arc, time::Duration,
@@ -39,7 +39,7 @@ pub struct TestAppContext {
     pub foreground_executor: ForegroundExecutor,
     #[doc(hidden)]
     pub dispatcher: TestDispatcher,
-    test_platform: Rc<TestPlatform>,
+    pub(crate) test_platform: Rc<TestPlatform>,
     text_system: Arc<TextSystem>,
     fn_name: Option<&'static str>,
     on_quit: Rc<RefCell<Vec<Box<dyn FnOnce() + 'static>>>>,
@@ -137,6 +137,17 @@ impl AppContext for TestAppContext {
 }
 
 impl TestAppContext {
+    /// Sets the raster decoder for subsequent loads without evicting cached images.
+    pub fn set_image_decoder(&mut self, decoder: Arc<dyn crate::ImageDecoder>) {
+        self.app.borrow_mut().set_image_decoder(decoder);
+    }
+
+    /// Sets the filesystem for subsequent asset loads. Does not evict cached assets.
+    #[cfg(test)]
+    pub(crate) fn set_file_system(&mut self, file_system: Arc<dyn crate::FileSystem>) {
+        self.app.borrow_mut().file_system = file_system;
+    }
+
     /// Sets the runtime identity used by this test's application.
     pub fn set_platform_info(&mut self, platform_info: crate::PlatformInfo) {
         self.test_platform.platform_info.set(platform_info);
@@ -174,8 +185,7 @@ impl TestAppContext {
             Box<dyn Fn() -> anyhow::Result<Option<Box<dyn crate::PlatformHeadlessRenderer>>>>,
         >,
     ) -> Self {
-        let arc_dispatcher = Arc::new(dispatcher.clone());
-        let foreground_executor = ForegroundExecutor::new(arc_dispatcher);
+        let foreground_executor = dispatcher.new_session_executor();
         let background_executor = foreground_executor.background_executor();
         let platform = TestPlatform::with_platform(
             foreground_executor.clone(),
@@ -573,6 +583,17 @@ impl TestAppContext {
         self.foreground_executor.spawn(f(self.to_async()))
     }
 
+    /// Runs synchronous work on the test thread by default. If the closure must
+    /// wait for another scheduled task, call `cx.executor().allow_blocking_threads()`
+    /// first (native tests only). Enabling parking alone does not move the closure.
+    #[track_caller]
+    pub fn spawn_blocking<R: Send + 'static>(
+        &self,
+        work: impl FnOnce() -> R + Send + 'static,
+    ) -> Task<R> {
+        self.background_executor.spawn_blocking(work)
+    }
+
     /// true if the given global is defined
     pub fn has_global<G: Global>(&self) -> bool {
         let app = self.app.borrow();
@@ -633,10 +654,8 @@ impl TestAppContext {
         self.background_executor.run_until_parked()
     }
 
-    /// simulate_keystrokes takes a space-separated list of keys to type.
-    /// cx.simulate_keystrokes("cmd-shift-p b k s p enter")
-    /// in Zed, this will run backspace on the current editor through the command palette.
-    /// This will also run the background executor until it's parked.
+    /// Types a space-separated sequence of keystrokes, such as `"cmd-k left"`,
+    /// and runs the background executor until it's parked.
     pub fn simulate_keystrokes(&mut self, window: AnyWindowHandle, keystrokes: &str) {
         let os = self.read(|cx| cx.platform_info().os);
         for keystroke in keystrokes
@@ -680,43 +699,28 @@ impl TestAppContext {
         test_window(&self.app, window)
     }
 
-    /// Returns a stream of notifications whenever the Entity is updated.
-    pub fn notifications<T: 'static>(
-        &mut self,
-        entity: &Entity<T>,
-    ) -> impl Stream<Item = ()> + use<T> {
-        let (tx, rx) = futures::channel::mpsc::unbounded();
-        self.update(|cx| {
-            cx.observe(entity, {
-                let tx = tx.clone();
-                move |_, _| {
-                    let _ = tx.unbounded_send(());
-                }
-            })
-            .detach();
-            cx.observe_release(entity, move |_, _| tx.close_channel())
-                .detach()
-        });
-        rx
+    /// Returns a stream of notifications whenever the entity calls [`Context::notify`].
+    /// The stream drains and ends when the entity is released. Dropping it unsubscribes.
+    pub fn notifications<T: 'static>(&mut self, entity: &Entity<T>) -> Observation<()> {
+        crate::observe(entity, self)
     }
 
-    /// Returns a stream of events emitted by the given Entity.
+    /// Returns a stream of events emitted by the given entity.
+    /// The stream drains and ends when the entity is released. Dropping it unsubscribes.
     pub fn events<Evt, T: 'static + EventEmitter<Evt>>(
         &mut self,
         entity: &Entity<T>,
-    ) -> futures::channel::mpsc::UnboundedReceiver<Evt>
+    ) -> Observation<Evt>
     where
         Evt: 'static + Clone,
     {
-        let (tx, rx) = futures::channel::mpsc::unbounded();
-        entity
-            .update(self, |_, cx: &mut Context<T>| {
-                cx.subscribe(entity, move |_entity, _handle, event, _cx| {
-                    let _ = tx.unbounded_send(event.clone());
-                })
+        let (tx, rx) = async_channel::unbounded();
+        let subscription = self.update(|cx| {
+            cx.subscribe(entity, move |_, event: &Evt, _| {
+                let _ = tx.try_send(event.clone());
             })
-            .detach();
-        rx
+        });
+        Observation::new(rx, subscription)
     }
 
     /// Runs until the given condition becomes true. (Prefer `run_until_parked` if you
@@ -1314,13 +1318,109 @@ impl AnyWindowHandle {
 #[cfg(test)]
 mod tests {
     use crate::{
-        App, PathPromptOptions, SystemNotification, SystemNotificationAction,
-        SystemNotificationResponse, TestAppContext,
+        App, AppContext as _, EventEmitter, PathPromptOptions, SystemNotification,
+        SystemNotificationAction, SystemNotificationResponse, TestAppContext,
     };
+    use futures::{FutureExt as _, StreamExt as _, stream::FusedStream as _};
     use std::cell::{Cell, RefCell};
     use std::mem::DropGuard;
     use std::path::PathBuf;
     use std::rc::Rc;
+
+    struct StreamEmitter;
+    impl EventEmitter<u32> for StreamEmitter {}
+
+    #[gpui::test]
+    fn entity_streams_unsubscribe_on_drop(cx: &mut TestAppContext) {
+        let entity = cx.new(|_| StreamEmitter);
+        drop(cx.notifications(&entity));
+        drop(cx.events(&entity));
+
+        cx.read(|app| {
+            let id = entity.entity_id();
+            let observers = app.observers.remove(&id).into_iter().count();
+            let release_listeners = app.release_listeners.remove(&id).into_iter().count();
+            let event_listeners = app.event_listeners.remove(&id).into_iter().count();
+            assert_eq!((observers, release_listeners, event_listeners), (0, 0, 0));
+        });
+    }
+
+    #[gpui::test]
+    fn entity_streams_unsubscribe_when_condition_is_cancelled(cx: &mut TestAppContext) {
+        let entity = cx.new(|_| StreamEmitter);
+        let condition = cx.condition(&entity, |_, _| false);
+        assert_eq!(condition.now_or_never(), None);
+        cx.read(|app| {
+            let id = entity.entity_id();
+            assert_eq!(app.observers.remove(&id).into_iter().count(), 0);
+            assert_eq!(app.release_listeners.remove(&id).into_iter().count(), 0);
+        });
+    }
+
+    #[gpui::test]
+    fn entity_streams_do_not_access_the_emitter(cx: &mut TestAppContext) {
+        let entity = cx.new(|_| StreamEmitter);
+        let accessed = |cx: &mut TestAppContext| {
+            cx.update(|app| app.entities.pop_access_scope())
+        };
+        cx.update(|app| app.entities.push_access_scope());
+        let mut events = cx.events(&entity);
+        assert!(accessed(cx).is_empty());
+
+        cx.update(|app| {
+            entity.update(app, |_, cx| cx.emit(1));
+            app.entities.push_access_scope();
+        });
+        assert!(accessed(cx).is_empty());
+
+        cx.update(|app| {
+            app.entities.push_access_scope();
+            entity.read(app);
+        });
+        assert_eq!(accessed(cx).len(), 1, "the scope records reads");
+        assert_eq!(events.next().now_or_never(), Some(Some(1)));
+    }
+
+    #[gpui::test]
+    fn entity_streams_drain_on_release(cx: &mut TestAppContext) {
+        let entity = cx.new(|_| StreamEmitter);
+        let mut notifications = cx.notifications(&entity);
+        let mut events = cx.events(&entity);
+        entity.update(cx, |_, cx| {
+            cx.notify();
+            cx.emit(1);
+            cx.emit(2);
+        });
+        drop(entity);
+        cx.update(|_| ());
+
+        assert!(!events.is_terminated());
+        assert_eq!(notifications.next().now_or_never(), Some(Some(())));
+        assert_eq!(notifications.next().now_or_never(), Some(None));
+        assert_eq!(events.next().now_or_never(), Some(Some(1)));
+        assert_eq!(events.next().now_or_never(), Some(Some(2)));
+        assert_eq!(events.next().now_or_never(), Some(None));
+        assert!(events.is_terminated());
+    }
+
+    #[test]
+    fn entity_streams_drain_on_app_drop() {
+        let mut cx = TestAppContext::single();
+        let entity = cx.new(|_| StreamEmitter);
+        let mut notifications = cx.notifications(&entity);
+        let mut events = cx.events(&entity);
+        entity.update(&mut cx, |_, cx| {
+            cx.notify();
+            cx.emit(1);
+        });
+        drop(entity);
+        drop(cx);
+
+        assert_eq!(notifications.next().now_or_never(), Some(Some(())));
+        assert_eq!(notifications.next().now_or_never(), Some(None));
+        assert_eq!(events.next().now_or_never(), Some(Some(1)));
+        assert_eq!(events.next().now_or_never(), Some(None));
+    }
 
     fn expect_shutdown(app: &App, check_cleanup: impl Fn() + 'static) {
         let completed = Rc::new(DropGuard::new(Cell::new(false), |completed| {
@@ -1351,6 +1451,43 @@ mod tests {
         });
     }
 
+    #[cfg(not(target_family = "wasm"))]
+    #[gpui::test]
+    async fn spawn_blocking_can_wait_for_test_thread(cx: &mut TestAppContext) {
+        let executor = cx.executor();
+        let caller = std::thread::current().id();
+        executor.allow_blocking_threads();
+        assert_eq!(
+            executor.spawn(async { std::thread::current().id() }).await,
+            caller
+        );
+        let (started, ready) = futures::channel::oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let worker_executor = executor.clone();
+        let task = cx.spawn_blocking(move || {
+            let worker = std::thread::current().id();
+            assert!(!worker_executor.is_main_thread());
+            started.send(worker).unwrap();
+            wait.recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap()
+        });
+        executor.forbid_blocking_threads();
+        assert_ne!(ready.await.unwrap(), caller);
+        assert_eq!(
+            cx.spawn_blocking(|| std::thread::current().id()).await,
+            caller
+        );
+        release.send(42).unwrap();
+        assert_eq!(task.await, 42);
+
+        executor.allow_parking();
+        assert_eq!(
+            cx.spawn_blocking(|| std::thread::current().id()).await,
+            caller
+        );
+        executor.forbid_parking();
+    }
+
     #[gpui::test]
     async fn test_context_runs_shutdown(cx: &mut TestAppContext) {
         expect_test_shutdown(cx);
@@ -1368,11 +1505,11 @@ mod tests {
 
     #[gpui::test]
     async fn test_open_with_system_and_register_url_scheme(cx: &mut TestAppContext) {
-        let path = PathBuf::from("/tmp/zed-test-platform");
+        let path = PathBuf::from("/tmp/gpui-test-platform");
         cx.update(|cx| cx.open_with_system(&path));
         assert_eq!(cx.opened_path(), Some(path));
 
-        cx.update(|cx| cx.register_url_scheme("zed-test-platform"))
+        cx.update(|cx| cx.register_url_scheme("gpui-test-platform"))
             .await
             .expect("register_url_scheme should be a no-op in tests");
     }

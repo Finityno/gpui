@@ -21,8 +21,8 @@ use core_text::{
     font::{CTFont, CTFontNameSpecifier},
     font_collection::CTFontCollectionRef,
     font_descriptor::{
-        CTFontDescriptor, kCTFontSlantTrait, kCTFontSymbolicTrait, kCTFontWeightTrait,
-        kCTFontWidthTrait,
+        CTFontDescriptor, kCTFontOrientationDefault, kCTFontSlantTrait, kCTFontSymbolicTrait,
+        kCTFontWeightTrait, kCTFontWidthTrait,
     },
     line::CTLine,
     string_attributes::{kCTFontAttributeName, kCTParagraphStyleAttributeName},
@@ -30,7 +30,6 @@ use core_text::{
 use font_kit::{
     font::Font as FontKitFont,
     handle::Handle,
-    hinting::HintingOptions,
     metrics::Metrics,
     properties::{Style as FontkitStyle, Weight as FontkitWeight},
     source::SystemSource,
@@ -38,19 +37,17 @@ use font_kit::{
 };
 use gpui::{
     Bounds, ColorBitmapSupport, ColorGlyphSupport, ColrSupport, DevicePixels, FallbackFontClass,
-    Font, FontFaceInfo, FontFallbacks, FontFeatures, FontId, FontMetrics, FontRun, FontStyle,
-    FontWeight, GlyphId, LineLayout, MissingGlyph, MissingGlyphSink, Pixels, PlatformTextSystem,
-    RenderGlyphParams, Result, SUBPIXEL_VARIANTS_X, ShapedGlyph, ShapedGlyphs, ShapedRun,
-    SharedString, Size, TextRenderingMode, point, px, size, swap_rgba_pa_to_bgra,
+    Font, FontData, FontFaceInfo, FontFallbacks, FontFeatures, FontId, FontMetrics, FontRun,
+    FontStyle, FontWeight, GenericFontFamily, GlyphId, LineLayout, MissingGlyph, MissingGlyphSink,
+    Pixels, PlatformTextSystem, RenderGlyphParams, Result, SUBPIXEL_VARIANTS_X, ShapedGlyph,
+    ShapedGlyphs, ShapedRun, SharedString, Size, TextRenderingMode, point, px, size,
+    swap_rgba_pa_to_bgra,
 };
 use gpui_util::collections::{FxHashMap, FxHashSet};
+use gpui_util::font_data_cache::FontDataCache;
 use objc2_core_text::{CTParagraphStyle, CTParagraphStyleSetting, CTParagraphStyleSpecifier};
 use parking_lot::{RwLock, RwLockUpgradableReadGuard};
-use pathfinder_geometry::{
-    rect::{RectF, RectI},
-    transform2d::Transform2F,
-    vector::Vector2F,
-};
+use pathfinder_geometry::{rect::RectF, vector::Vector2F};
 use smallvec::SmallVec;
 use std::{borrow::Cow, char, convert::TryFrom, ptr::NonNull, sync::Arc};
 
@@ -60,7 +57,9 @@ use {
     std::sync::OnceLock,
 };
 
-use crate::open_type::{AddedFace, apply_features_and_fallbacks};
+use crate::open_type::{
+    AddedFace, WeightAxis, apply_features_and_fallbacks, find_fallback, serialize_face,
+};
 
 #[allow(non_upper_case_globals)]
 const kCGImageAlphaOnly: u32 = 7;
@@ -123,7 +122,11 @@ fn fonts_in_data(bytes: Cow<'static, [u8]>) -> Result<Vec<(Handle, AddedFace)>> 
 }
 
 /// Apple text system using CoreText for font shaping.
-pub struct AppleTextSystem(RwLock<AppleTextSystemState>);
+pub struct AppleTextSystem {
+    state: RwLock<AppleTextSystemState>,
+    // Cached glyph measurement and drawing need not wait for line layout.
+    sized_fonts: SizedFonts,
+}
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct FontKey {
@@ -139,21 +142,31 @@ struct TabParagraphStyle(CFType);
 unsafe impl Send for TabParagraphStyle {}
 unsafe impl Sync for TabParagraphStyle {}
 
+struct LoadedFont {
+    font: FontKitFont,
+    face_info: FontFaceInfo<FontTable>,
+    weight_axis: Option<WeightAxis>,
+}
+
 struct AppleTextSystemState {
     memory_source: MemSource,
     added_faces: Vec<AddedFace>,
     system_source: SystemSource,
-    fonts: Vec<FontKitFont>,
+    fonts: Vec<LoadedFont>,
+    serialized_faces: FontDataCache<FontId>,
     font_selections: FxHashMap<Font, FontId>,
     font_ids_by_postscript_name: FxHashMap<String, FontId>,
     font_ids_by_font_key: FxHashMap<FontKey, SmallVec<[FontId; 4]>>,
-    face_info: Vec<FontFaceInfo>,
+    /// The source face includes its features and fallbacks. The coordinate is clamped.
+    variations: FxHashMap<(FontId, u64), FontId>,
     tab_paragraph_styles: FxHashMap<(FontId, Pixels), TabParagraphStyle>,
-    /// CoreText rebuilds its glyph advance cache for every new `CTFont`, so `layout_line`
-    /// keeps the fonts it sets instead of making a fresh one for each run of each line.
-    sized_fonts: FxHashMap<(FontId, u32), CTFont>,
     missing_glyph_sink: Option<Arc<dyn MissingGlyphSink>>,
 }
+
+/// Share fonts across layout, measurement and drawing. Core Text rebuilds
+/// its glyph advance cache for every new `CTFont`.
+#[derive(Default)]
+struct SizedFonts(RwLock<FxHashMap<(FontId, u32), CTFont>>);
 
 /// Font sizes can animate, so the cache is cleared rather than left to grow.
 const MAX_SIZED_FONTS: usize = 256;
@@ -161,19 +174,22 @@ const MAX_SIZED_FONTS: usize = 256;
 impl AppleTextSystem {
     /// Create a new AppleTextSystem.
     pub fn new() -> Self {
-        Self(RwLock::new(AppleTextSystemState {
-            memory_source: MemSource::empty(),
-            added_faces: Vec::new(),
-            system_source: SystemSource::new(),
-            fonts: Vec::new(),
-            font_selections: FxHashMap::default(),
-            font_ids_by_postscript_name: FxHashMap::default(),
-            font_ids_by_font_key: FxHashMap::default(),
-            face_info: Vec::new(),
-            tab_paragraph_styles: FxHashMap::default(),
-            sized_fonts: FxHashMap::default(),
-            missing_glyph_sink: None,
-        }))
+        Self {
+            state: RwLock::new(AppleTextSystemState {
+                memory_source: MemSource::empty(),
+                added_faces: Vec::new(),
+                system_source: SystemSource::new(),
+                fonts: Vec::new(),
+                serialized_faces: FontDataCache::default(),
+                font_selections: FxHashMap::default(),
+                font_ids_by_postscript_name: FxHashMap::default(),
+                font_ids_by_font_key: FxHashMap::default(),
+                variations: FxHashMap::default(),
+                tab_paragraph_styles: FxHashMap::default(),
+                missing_glyph_sink: None,
+            }),
+            sized_fonts: SizedFonts::default(),
+        }
     }
 }
 
@@ -185,7 +201,7 @@ impl Default for AppleTextSystem {
 
 impl PlatformTextSystem for AppleTextSystem {
     fn add_fonts(&self, fonts: Vec<Cow<'static, [u8]>>) -> Result<()> {
-        self.0.write().add_fonts(fonts)
+        self.state.write().add_fonts(fonts)
     }
 
     fn all_font_names(&self) -> Vec<String> {
@@ -216,14 +232,14 @@ impl PlatformTextSystem for AppleTextSystem {
         for descriptor in descriptors.into_iter() {
             names.extend(lenient_font_attributes::family_name(&descriptor));
         }
-        if let Ok(fonts_in_memory) = self.0.read().memory_source.all_families() {
+        if let Ok(fonts_in_memory) = self.state.read().memory_source.all_families() {
             names.extend(fonts_in_memory);
         }
         names
     }
 
     fn font_id(&self, font: &Font) -> Result<FontId> {
-        let lock = self.0.upgradable_read();
+        let lock = self.state.upgradable_read();
         if let Some(font_id) = lock.font_selections.get(font) {
             Ok(*font_id)
         } else {
@@ -244,7 +260,7 @@ impl PlatformTextSystem for AppleTextSystem {
 
             let candidate_properties = candidates
                 .iter()
-                .map(|font_id| lock.fonts[font_id.0].properties())
+                .map(|font_id| lock.fonts[font_id.0].font.properties())
                 .collect::<SmallVec<[_; 4]>>();
 
             let ix = font_kit::matching::find_best_match(
@@ -257,47 +273,106 @@ impl PlatformTextSystem for AppleTextSystem {
             )?;
 
             let font_id = candidates[ix];
+            let font_id = lock.instance_for_weight(font_id, font.weight);
             lock.font_selections.insert(font.clone(), font_id);
             Ok(font_id)
         }
     }
 
     fn font_metrics(&self, font_id: FontId) -> FontMetrics {
-        font_kit_metrics_to_metrics(self.0.read().fonts[font_id.0].metrics())
+        font_kit_metrics_to_metrics(self.state.read().fonts[font_id.0].font.metrics())
+    }
+
+    fn generic_font_family(&self, family: GenericFontFamily) -> Option<SharedString> {
+        let family = match family {
+            GenericFontFamily::Serif => "Times New Roman",
+            GenericFontFamily::SansSerif => "Helvetica",
+            GenericFontFamily::Monospace => "Menlo",
+            GenericFontFamily::Cursive => "Snell Roundhand",
+            GenericFontFamily::Fantasy => "Papyrus",
+        };
+        Some(family.into())
+    }
+
+    fn font_data(&self, font_id: FontId) -> Option<FontData> {
+        let state = self.state.read();
+        if let Some(data) = state.serialized_faces.get(&font_id) {
+            return Some(FontData { data, index: 0 });
+        }
+        let font = state.fonts.get(font_id.0)?.font.native_font();
+        drop(state);
+        let bytes = serialize_face(&font)?;
+        let data = self.state.write().serialized_faces.insert(font_id, bytes);
+        Some(FontData { data, index: 0 })
+    }
+
+    fn fallback_font(
+        &self,
+        font_id: FontId,
+        character: char,
+        excluded: &[FontId],
+    ) -> Option<FontId> {
+        let lock = self.state.upgradable_read();
+        let font = lock.fonts.get(font_id.0)?.font.native_font();
+        let name = font.get_string_by_name_key(CTFontNameSpecifier::PostScript);
+        let (fallback, fallback_name) = find_fallback(&font, character, |candidate| {
+            let candidate = candidate.get_string_by_name_key(CTFontNameSpecifier::PostScript)?;
+            if name.as_deref() == Some(&candidate)
+                || candidate == LAST_RESORT_POSTSCRIPT_NAME
+                || lock
+                    .font_ids_by_postscript_name
+                    .get(&candidate)
+                    .is_some_and(|id| *id == font_id || excluded.contains(id))
+            {
+                return None;
+            }
+            Some(candidate)
+        })?;
+        if let Some(id) = lock.font_ids_by_postscript_name.get(&fallback_name) {
+            return Some(*id);
+        }
+        Some(
+            RwLockUpgradableReadGuard::upgrade(lock)
+                .id_for_native_font(fallback, Some(fallback_name)),
+        )
     }
 
     fn typographic_bounds(&self, font_id: FontId, glyph_id: GlyphId) -> Result<Bounds<f32>> {
         Ok(bounds_from_rect(
-            self.0.read().fonts[font_id.0].typographic_bounds(glyph_id.0)?,
+            self.state.read().fonts[font_id.0]
+                .font
+                .typographic_bounds(glyph_id.0)?,
         ))
     }
 
     fn advance(&self, font_id: FontId, glyph_id: GlyphId) -> Result<Size<f32>> {
-        self.0.read().advance(font_id, glyph_id)
+        self.state.read().advance(font_id, glyph_id)
     }
 
     fn glyph_for_char(&self, font_id: FontId, ch: char) -> Option<GlyphId> {
-        self.0.read().glyph_for_char(font_id, ch)
+        self.state.read().glyph_for_char(font_id, ch)
     }
 
     fn glyph_raster_bounds(&self, params: &RenderGlyphParams) -> Result<Bounds<DevicePixels>> {
-        self.0.read().raster_bounds(params)
+        Ok(self.raster_bounds(params))
     }
 
     fn rasterize_glyph(
         &self,
-        glyph_id: &RenderGlyphParams,
+        params: &RenderGlyphParams,
         raster_bounds: Bounds<DevicePixels>,
     ) -> Result<(Size<DevicePixels>, Vec<u8>)> {
-        self.0.read().rasterize_glyph(glyph_id, raster_bounds)
+        self.draw_glyph(params, raster_bounds)
     }
 
     fn set_missing_glyph_sink(&self, sink: Option<Arc<dyn MissingGlyphSink>>) {
-        self.0.write().missing_glyph_sink = sink;
+        self.state.write().missing_glyph_sink = sink;
     }
 
     fn layout_line(&self, text: &str, font_size: Pixels, font_runs: &[FontRun]) -> LineLayout {
-        self.0.write().layout_line(text, font_size, font_runs)
+        self.state
+            .write()
+            .layout_line(text, font_size, font_runs, &self.sized_fonts)
     }
 
     fn layout_line_admitted(
@@ -312,7 +387,7 @@ impl PlatformTextSystem for AppleTextSystem {
         };
         #[cfg(feature = "text-allocation-validation")]
         source.admission().construction(gpui::TextConstructionEvent::NativeEntry);
-        let result = self.0.write().layout_line_admitted(source, font_size, font_runs);
+        let result = self.state.write().layout_line_admitted(source, font_size, font_runs, &self.sized_fonts);
         drop(scratch);
         result
     }
@@ -387,10 +462,10 @@ impl AppleTextSystemState {
 
         let mut font_ids = SmallVec::new();
         let mut postscript_names_seen = FxHashSet::default();
-        let family = self
-            .memory_source
-            .select_family_by_name(name)
-            .or_else(|_| self.system_source.select_family_by_name(name))?;
+        let (family, added) = match self.memory_source.select_family_by_name(name) {
+            Ok(family) => (family, true),
+            Err(_) => (self.system_source.select_family_by_name(name)?, false),
+        };
         for font in family.fonts() {
             let mut font = font.load()?;
 
@@ -471,22 +546,54 @@ impl AppleTextSystemState {
             }
             let font_id = FontId(self.fonts.len());
             font_ids.push(font_id);
+            // Only app-added fonts use CSS weights as axis coordinates. Installed
+            // fonts keep their named instances: SF's Ultralight is at 31, not 100.
+            let weight_axis = if added {
+                WeightAxis::of(&native_font)
+            } else {
+                None
+            };
             self.font_ids_by_postscript_name
                 .insert(postscript_name, font_id);
-            self.face_info.push(font_face_info(&font));
-            self.fonts.push(font);
+            self.fonts.push(LoadedFont {
+                face_info: font_face_info(&font),
+                font,
+                weight_axis,
+            });
         }
         Ok(font_ids)
     }
 
+    fn instance_for_weight(&mut self, font_id: FontId, weight: FontWeight) -> FontId {
+        let Some(axis) = self.fonts[font_id.0]
+            .weight_axis
+            .and_then(|axis| axis.at_weight(weight))
+        else {
+            return font_id;
+        };
+        *self
+            .variations
+            .entry((font_id, axis.current.to_bits()))
+            .or_insert_with(|| {
+                let id = FontId(self.fonts.len());
+                let source = &self.fonts[font_id.0];
+                self.fonts.push(LoadedFont {
+                    font: axis.apply(&source.font),
+                    face_info: source.face_info.clone(),
+                    weight_axis: Some(axis),
+                });
+                id
+            })
+    }
+
     fn advance(&self, font_id: FontId, glyph_id: GlyphId) -> Result<Size<f32>> {
         Ok(size_from_vector2f(
-            self.fonts[font_id.0].advance(glyph_id.0)?,
+            self.fonts[font_id.0].font.advance(glyph_id.0)?,
         ))
     }
 
     fn glyph_for_char(&self, font_id: FontId, ch: char) -> Option<GlyphId> {
-        self.fonts[font_id.0].glyph_for_char(ch).map(GlyphId)
+        self.fonts[font_id.0].font.glyph_for_char(ch).map(GlyphId)
     }
 
     /// The ID of a font Core Text shaped a run with, found by its PostScript name. Fonts without
@@ -505,38 +612,61 @@ impl AppleTextSystemState {
                 .insert(postscript_name, font_id);
             let font =
                 font_kit::font::Font::from_core_graphics_font(requested_font.copy_to_CGFont());
-            self.face_info.push(font_face_info(&font));
-            self.fonts.push(font);
+            self.fonts.push(LoadedFont {
+                face_info: font_face_info(&font),
+                font,
+                weight_axis: None,
+            });
             font_id
         }
     }
 
     fn fallback_font_class(&self, font_id: FontId) -> FallbackFontClass {
-        self.face_info[font_id.0].fallback_class()
+        self.fonts[font_id.0].face_info.fallback_class()
     }
 
     fn is_color_glyph(&self, font_id: FontId, glyph_id: GlyphId) -> bool {
-        self.face_info
+        self.fonts
             .get(font_id.0)
-            .is_some_and(|face_info| face_info.is_color_glyph(glyph_id))
+            .is_some_and(|loaded| loaded.face_info.is_color_glyph(glyph_id))
+    }
+}
+
+impl AppleTextSystem {
+    fn raster_font(&self, params: &RenderGlyphParams) -> CTFont {
+        self.sized_fonts.get(params.font_id, params.font_size, || {
+            self.state.read().fonts[params.font_id.0].font.native_font()
+        })
     }
 
-    fn raster_bounds(&self, params: &RenderGlyphParams) -> Result<Bounds<DevicePixels>> {
-        let font = &self.fonts[params.font_id.0];
-        let scale = Transform2F::from_scale(params.scale_factor);
-        let bounds: Bounds<DevicePixels> = bounds_from_rect_i(font.raster_bounds(
-            params.glyph_id.0,
-            params.font_size.into(),
-            scale,
-            HintingOptions::None,
-            font_kit::canvas::RasterizationOptions::GrayscaleAa,
-        )?);
-
-        // Expand the bounds by 1 pixel on each side to give CG room for anti-aliasing.
-        Ok(bounds.dilate(DevicePixels(1)))
+    fn raster_bounds(&self, params: &RenderGlyphParams) -> Bounds<DevicePixels> {
+        // Optical sizing changes the outline, so measure the font we draw rather
+        // than scaling the bounds of the base font.
+        let rect = self.raster_font(params).get_bounding_rects_for_glyphs(
+            kCTFontOrientationDefault,
+            &[params.glyph_id.0 as CGGlyph],
+        );
+        // Core Text's y axis points up. Flip it, round outward in device pixels,
+        // and leave one pixel on each side for antialiasing.
+        let scale = CGFloat::from(params.scale_factor);
+        let left = rect.origin.x * scale;
+        let top = -(rect.origin.y + rect.size.height) * scale;
+        let right = (rect.origin.x + rect.size.width) * scale;
+        let bottom = -rect.origin.y * scale;
+        Bounds::from_corners(
+            point(
+                DevicePixels(left.floor() as i32),
+                DevicePixels(top.floor() as i32),
+            ),
+            point(
+                DevicePixels(right.ceil() as i32),
+                DevicePixels(bottom.ceil() as i32),
+            ),
+        )
+        .dilate(DevicePixels(1))
     }
 
-    fn rasterize_glyph(
+    fn draw_glyph(
         &self,
         params: &RenderGlyphParams,
         glyph_bounds: Bounds<DevicePixels>,
@@ -580,8 +710,7 @@ impl AppleTextSystemState {
                 );
             }
 
-            // Move the origin to bottom left and account for scaling, this
-            // makes drawing text consistent with the font-kit's raster_bounds.
+            // Map Core Text's baseline into the top-left-based raster bounds.
             cx.translate(
                 -glyph_bounds.origin.x.0 as CGFloat,
                 (glyph_bounds.origin.y.0 + glyph_bounds.size.height.0) as CGFloat,
@@ -609,17 +738,14 @@ impl AppleTextSystemState {
             } else {
                 cx.set_gray_fill_color(0.0, 1.0);
             }
-            self.fonts[params.font_id.0]
-                .native_font()
-                .clone_with_font_size(f32::from(params.font_size) as CGFloat)
-                .draw_glyphs(
-                    &[params.glyph_id.0 as CGGlyph],
-                    &[CGPoint::new(
-                        (subpixel_shift.x / params.scale_factor) as CGFloat,
-                        (subpixel_shift.y / params.scale_factor) as CGFloat,
-                    )],
-                    cx,
-                );
+            self.raster_font(params).draw_glyphs(
+                &[params.glyph_id.0 as CGGlyph],
+                &[CGPoint::new(
+                    (subpixel_shift.x / params.scale_factor) as CGFloat,
+                    (subpixel_shift.y / params.scale_factor) as CGFloat,
+                )],
+                cx,
+            );
 
             if params.is_emoji {
                 // Convert from RGBA with premultiplied alpha to BGRA with straight alpha.
@@ -631,25 +757,41 @@ impl AppleTextSystemState {
             Ok((bitmap_size, bytes))
         }
     }
+}
 
-    fn sized_font(&mut self, font_id: FontId, size: Pixels) -> CTFont {
+impl SizedFonts {
+    fn get(&self, font_id: FontId, size: Pixels, base_font: impl FnOnce() -> CTFont) -> CTFont {
         let key = (font_id, f32::from(size).to_bits());
-        if let Some(font) = self.sized_fonts.get(&key) {
+        if let Some(font) = self.0.read().get(&key) {
             return font.clone();
         }
-        if self.sized_fonts.len() >= MAX_SIZED_FONTS {
-            self.sized_fonts.clear();
+        // Layout already holds the state lock. Never acquire it from inside
+        // the cache lock when resolving a fallback face for rasterization.
+        let base = base_font();
+        let mut fonts = self.0.write();
+        if let Some(font) = fonts.get(&key) {
+            return font.clone();
         }
-        let font = self.fonts[font_id.0]
-            .native_font()
-            .clone_with_font_size(size.into());
-        self.sized_fonts.insert(key, font.clone());
+        if fonts.len() >= MAX_SIZED_FONTS {
+            fonts.clear();
+        }
+        let font = base.clone_with_font_size(size.into());
+        fonts.insert(key, font.clone());
         font
     }
+}
 
-    fn layout_line(&mut self, text: &str, font_size: Pixels, font_runs: &[FontRun]) -> LineLayout {
+impl AppleTextSystemState {
+    fn layout_line(
+        &mut self,
+        text: &str,
+        font_size: Pixels,
+        font_runs: &[FontRun],
+        sized_fonts: &SizedFonts,
+    ) -> LineLayout {
         // Construct the attributed string, converting UTF8 ranges to UTF16 ranges.
         let mut string = CFMutableAttributedString::new();
+        let mut requested_fonts = SmallVec::<[(CFIndex, CTFont); 4]>::new();
         let mut max_ascent = 0.0f32;
         let mut max_descent = 0.0f32;
 
@@ -670,7 +812,7 @@ impl AppleTextSystemState {
                 let length = text_run.encode_utf16().count() as CFIndex;
                 let cf_range = CFRange::init(utf16_start, length);
                 utf16_start += length;
-                let font = &self.fonts[run.font_id.0];
+                let font = &self.fonts[run.font_id.0].font;
 
                 let font_metrics = font.metrics();
                 let font_scale = f32::from(font_size) / font_metrics.units_per_em as f32;
@@ -682,13 +824,12 @@ impl AppleTextSystemState {
                 } else {
                     font_size
                 };
+                let sized_font = sized_fonts.get(run.font_id, font_size, || font.native_font());
+                // SAFETY: the range covers this run in the attributed string.
                 unsafe {
-                    string.set_attribute(
-                        cf_range,
-                        kCTFontAttributeName,
-                        &self.sized_font(run.font_id, font_size),
-                    );
+                    string.set_attribute(cf_range, kCTFontAttributeName, &sized_font);
                 }
+                requested_fonts.push((utf16_start, sized_font));
                 // Files often start with a byte order mark, which draws nothing, so a run of just
                 // that mark at the start of the line doesn't take the exact size from the text
                 // after it.
@@ -705,7 +846,7 @@ impl AppleTextSystemState {
                 .or_insert_with(|| {
                     let mut space = CFMutableAttributedString::new();
                     space.replace_str(&CFString::new(" "), CFRange::init(0, 0));
-                    let font = &self.fonts[first_run.font_id.0];
+                    let font = &self.fonts[first_run.font_id.0].font;
                     unsafe {
                         space.set_attribute(
                             CFRange::init(0, 1),
@@ -759,10 +900,24 @@ impl AppleTextSystemState {
                     .downcast::<CTFont>()
                     .unwrap()
             };
-            let postscript_name = font.get_string_by_name_key(CTFontNameSpecifier::PostScript);
-            let is_last_resort = self.missing_glyph_sink.is_some()
-                && postscript_name.as_deref() == Some(LAST_RESORT_POSTSCRIPT_NAME);
-            let font_id = self.id_for_native_font(font, postscript_name);
+            // PostScript names don't distinguish feature and fallback configurations.
+            // Use the source run's ID unless Core Text substituted a different font.
+            let indices = run.string_indices();
+            let Some(&first) = indices.first() else {
+                continue;
+            };
+            let source = requested_fonts.partition_point(|(end, _)| *end <= first);
+            let (font_id, is_last_resort) = if requested_fonts
+                .get(source)
+                .is_some_and(|(_, requested)| *requested == font)
+            {
+                (font_runs[source].font_id, false)
+            } else {
+                let name = font.get_string_by_name_key(CTFontNameSpecifier::PostScript);
+                let is_last_resort = self.missing_glyph_sink.is_some()
+                    && name.as_deref() == Some(LAST_RESORT_POSTSCRIPT_NAME);
+                (self.id_for_native_font(font, name), is_last_resort)
+            };
 
             let glyphs = match runs.last_mut() {
                 Some(run) if run.font_id == font_id => &mut run.glyphs,
@@ -784,7 +939,7 @@ impl AppleTextSystemState {
                 .glyphs()
                 .iter()
                 .zip(run.positions().iter())
-                .zip(run.string_indices().iter())
+                .zip(indices.iter())
             {
                 if glyph_id == INVALID_GLYPH {
                     continue;
@@ -831,6 +986,7 @@ impl AppleTextSystemState {
 
     fn layout_line_admitted(
         &mut self, source: gpui::AdmittedTextSource, font_size: Pixels, font_runs: &[FontRun],
+        sized_fonts: &SizedFonts,
     ) -> std::result::Result<gpui::AdmittedLineLayout, gpui::TextAllocationError> {
         use gpui::TextAllocationError;
         let text = source.as_str();
@@ -861,7 +1017,7 @@ impl AppleTextSystemState {
 
                 let length = utf16_end - utf16_start;
                 let cf_range = CFRange::init(utf16_start, length);
-                let font = &self.fonts[run.font_id.0];
+                let font = &self.fonts[run.font_id.0].font;
 
                 let font_metrics = font.metrics();
                 let font_scale = f32::from(font_size) / font_metrics.units_per_em as f32;
@@ -877,7 +1033,7 @@ impl AppleTextSystemState {
                     string.set_attribute(
                         cf_range,
                         kCTFontAttributeName,
-                        &self.sized_font(run.font_id, font_size),
+                        &sized_fonts.get(run.font_id, font_size, || font.native_font()),
                     );
                 }
                 break_ligature = !break_ligature;
@@ -1001,7 +1157,7 @@ const INVALID_GLYPH: CGGlyph = 0xFFFF;
 
 /// `text` as a `CFString` of its UTF-16 code units. `CFString::new` decodes UTF-8 and drops a
 /// leading U+FEFF as a byte order mark, which would shift every UTF-16 index after it.
-fn utf16_cf_string(text: &str) -> CFString {
+pub(crate) fn utf16_cf_string(text: &str) -> CFString {
     let utf16: Vec<u16> = text.encode_utf16().collect();
     // SAFETY: `utf16` holds `utf16.len()` code units and outlives the call, which copies them.
     let string = unsafe {
@@ -1041,6 +1197,24 @@ impl<'a> StringIndexConverter<'a> {
     }
 }
 
+/// A table of a font, as Core Text returns it: a view of the font's own mapping, not a copy.
+#[derive(Clone, Debug)]
+struct FontTable(CFData);
+
+// SAFETY: The data is immutable (`CTFontCopyTable` returns a `CFDataRef`) and is only read. Core
+// Foundation counts references atomically, so any thread may release it, and the table keeps the
+// bytes it views alive.
+unsafe impl Send for FontTable {}
+unsafe impl Sync for FontTable {}
+
+impl std::ops::Deref for FontTable {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        self.0.bytes()
+    }
+}
+
 /// The glyphs Core Text draws in color, which include `COLR` version 1 paint graphs.
 const COLOR_GLYPH_SUPPORT: ColorGlyphSupport = ColorGlyphSupport {
     colr: ColrSupport::LayersAndPaintGraphs,
@@ -1049,10 +1223,10 @@ const COLOR_GLYPH_SUPPORT: ColorGlyphSupport = ColorGlyphSupport {
 
 /// Core Text tells only whether a font has color glyphs, not which ones, so the tables are read
 /// directly.
-fn font_face_info(font: &FontKitFont) -> FontFaceInfo {
+fn font_face_info(font: &FontKitFont) -> FontFaceInfo<FontTable> {
     let font = font.native_font();
-    FontFaceInfo::from_tables(
-        |tag| font.get_font_table(u32::from_be_bytes(tag)),
+    FontFaceInfo::from_kept_tables(
+        |tag| font.get_font_table(u32::from_be_bytes(tag)).map(FontTable),
         COLOR_GLYPH_SUPPORT,
     )
 }
@@ -1075,13 +1249,6 @@ fn bounds_from_rect(rect: RectF) -> Bounds<f32> {
     Bounds {
         origin: point(rect.origin_x(), rect.origin_y()),
         size: size(rect.width(), rect.height()),
-    }
-}
-
-fn bounds_from_rect_i(rect: RectI) -> Bounds<DevicePixels> {
-    Bounds {
-        origin: point(DevicePixels(rect.origin_x()), DevicePixels(rect.origin_y())),
-        size: size(DevicePixels(rect.width()), DevicePixels(rect.height())),
     }
 }
 
@@ -1168,7 +1335,105 @@ mod tests {
     use super::MAX_SIZED_FONTS;
     use crate::AppleTextSystem;
     use core_foundation::base::TCFType;
-    use gpui::{FontRun, PlatformTextSystem, font, px};
+    use core_text::font::CTFontNameSpecifier;
+    use gpui::{
+        DevicePixels, FontFallbacks, FontId, FontRun, FontWeight, PlatformTextSystem, RenderGlyphParams,
+        font, point, px,
+    };
+    use std::{borrow::Cow, sync::Arc};
+
+    #[test]
+    fn test_font_data_reopens_the_selected_face() {
+        let fonts = AppleTextSystem::new();
+        let mut font = font("Helvetica");
+        font.weight = FontWeight::BOLD;
+        let id = fonts.font_id(&font).unwrap();
+        let data = fonts.font_data(id).unwrap();
+        assert_eq!(data.index, 0);
+        assert!(Arc::ptr_eq(&data.data, &fonts.font_data(id).unwrap().data));
+        let reopened = core_text::font::new_from_buffer(data.data.as_ref().as_ref()).unwrap();
+        let native = fonts.state.read().fonts[id.0].font.native_font();
+        assert_eq!(
+            reopened.get_string_by_name_key(CTFontNameSpecifier::PostScript),
+            native.get_string_by_name_key(CTFontNameSpecifier::PostScript),
+        );
+    }
+
+    #[test]
+    fn test_fallback_font_skips_excluded_face_in_app_cascade() {
+        let fonts = AppleTextSystem::new();
+        fonts
+            .add_fonts(vec![
+                Cow::Borrowed(include_bytes!("../../gpui/test_fonts/GpuiTestColor.ttf")),
+                Cow::Borrowed(include_bytes!(
+                    "../../gpui/test_fonts/GpuiTestFallback-Regular.ttf"
+                )),
+                Cow::Borrowed(include_bytes!(
+                    "../../gpui/test_fonts/GpuiTestFallback-Bold.ttf"
+                )),
+            ])
+            .unwrap();
+        let mut primary = font("GpuiTestColor");
+        primary.fallbacks = Some(FontFallbacks::from_fonts(vec!["GpuiTestFallback".into()]));
+        let primary = fonts.font_id(&primary).unwrap();
+        let mut fallback = font("GpuiTestFallback");
+        let regular = fonts.font_id(&fallback).unwrap();
+        fallback.weight = FontWeight::BOLD;
+        let bold = fonts.font_id(&fallback).unwrap();
+
+        assert_eq!(fonts.glyph_for_char(primary, 'y'), None);
+        assert_eq!(fonts.fallback_font(primary, 'y', &[]), Some(regular));
+        assert_eq!(fonts.fallback_font(primary, 'y', &[regular]), Some(bold));
+    }
+
+    /// The emoji font's images are read as they are asked for, from any thread, and the answers
+    /// are those of reading every one up front.
+    #[test]
+    fn emoji_glyphs_looked_up_on_demand_match_a_full_read() -> anyhow::Result<()> {
+        let font = core_text::font::new_from_name("Apple Color Emoji", 16.0)
+            .map_err(|()| anyhow::anyhow!("the system has an emoji font"))?;
+        let count = font.glyph_count() as u32;
+        let full = gpui::FontFaceInfo::from_tables(
+            |tag| font.get_font_table(u32::from_be_bytes(tag)),
+            super::COLOR_GLYPH_SUPPORT,
+        );
+        let face_info =
+            super::font_face_info(&font_kit::font::Font::from_core_graphics_font(font.copy_to_CGFont()));
+        let look_up = || {
+            (0..count + 2)
+                .map(|id| face_info.is_color_glyph(gpui::GlyphId(id)))
+                .collect::<Vec<_>>()
+        };
+        let (here, there) = std::thread::scope(|scope| {
+            let there = scope.spawn(look_up);
+            (look_up(), there.join())
+        });
+        let expected = (0..count + 2)
+            .map(|id| full.is_color_glyph(gpui::GlyphId(id)))
+            .collect::<Vec<_>>();
+        assert!(expected.iter().filter(|is_color| **is_color).count() > 3000);
+        assert_eq!(here, expected);
+        assert_eq!(there.ok(), Some(expected));
+        Ok(())
+    }
+
+    /// A person running or walking to the right is the mirrored image of one facing left.
+    #[test]
+    fn mirrored_emoji_are_color_glyphs() -> anyhow::Result<()> {
+        let fonts = AppleTextSystem::new();
+        let font_id = fonts.font_id(&font("Helvetica"))?;
+        for text in [
+            "\u{1F3C3}",
+            "\u{1F3C3}\u{200D}\u{27A1}\u{FE0F}",
+            "\u{1F6B6}",
+            "\u{1F6B6}\u{200D}\u{27A1}\u{FE0F}",
+        ] {
+            let line = fonts.layout_line(text, px(16.0), &[FontRun { len: text.len(), font_id }]);
+            let glyphs = line.runs.iter().flat_map(|run| &run.glyphs).collect::<Vec<_>>();
+            assert!(!glyphs.is_empty() && glyphs.iter().all(|glyph| glyph.is_emoji), "{text}");
+        }
+        Ok(())
+    }
 
     #[test]
     fn sized_fonts_are_reused_without_merging_ligature_sizes() -> anyhow::Result<()> {
@@ -1177,23 +1442,26 @@ mod tests {
         let fonts = AppleTextSystem::new();
         let font_id = fonts.font_id(&font("Helvetica"))?;
         let other_id = fonts.font_id(&font("Times"))?;
-        let mut state = fonts.0.write();
-        let normal = state.sized_font(font_id, px(16.0));
+        let state = fonts.state.read();
+        let sized_font = |id: FontId, size| {
+            fonts.sized_fonts.get(id, size, || state.fonts[id.0].font.native_font())
+        };
+        let normal = sized_font(font_id, px(16.0));
         let separated_size = px(16.0f32.next_up());
-        let separated = state.sized_font(font_id, separated_size);
+        let separated = sized_font(font_id, separated_size);
         assert_eq!(normal.pt_size(), 16.0);
         assert_eq!(separated.pt_size(), f64::from(f32::from(separated_size)));
         assert_ne!(normal.as_concrete_TypeRef(), separated.as_concrete_TypeRef());
-        let other = state.sized_font(other_id, px(16.0));
+        let other = sized_font(other_id, px(16.0));
         assert_ne!(normal.postscript_name(), other.postscript_name());
         for _ in 0..20 {
             assert_eq!(
                 normal.as_concrete_TypeRef(),
-                state.sized_font(font_id, px(16.0)).as_concrete_TypeRef()
+                sized_font(font_id, px(16.0)).as_concrete_TypeRef()
             );
             assert_eq!(
                 separated.as_concrete_TypeRef(),
-                state.sized_font(font_id, separated_size).as_concrete_TypeRef()
+                sized_font(font_id, separated_size).as_concrete_TypeRef()
             );
         }
         Ok(())
@@ -1207,10 +1475,13 @@ mod tests {
         let fonts = AppleTextSystem::new();
         let regular = fonts.font_id(&font("Helvetica"))?;
         let italic = fonts.font_id(&font("Times").italic())?;
-        let mut state = fonts.0.write();
+        let state = fonts.state.read();
+        let sized_font = |id: FontId, size| {
+            fonts.sized_fonts.get(id, size, || state.fonts[id.0].font.native_font())
+        };
         let fragments = [("office ffi ", regular), ("affinity ", italic),
             ("مرحبا ", regular), ("😀 e\u{301} ", regular)];
-        let mut shape = |reuse_fonts| {
+        let shape = |reuse_fonts| {
             let mut string = CFMutableAttributedString::new();
             for (index, (text, font_id)) in fragments.iter().cycle().take(64).enumerate() {
                 let start = string.char_len();
@@ -1218,9 +1489,9 @@ mod tests {
                 let range = CFRange::init(start, string.char_len() - start);
                 let size = px(if index % 2 == 0 { 16.0f32.next_up() } else { 16.0 });
                 let native = if reuse_fonts {
-                    state.sized_font(*font_id, size)
+                    sized_font(*font_id, size)
                 } else {
-                    state.fonts[font_id.0].native_font().clone_with_font_size(size.into())
+                    state.fonts[font_id.0].font.native_font().clone_with_font_size(size.into())
                 };
                 unsafe {
                     string.set_attribute(range, kCTFontAttributeName, &native);
@@ -1243,10 +1514,13 @@ mod tests {
     fn sized_font_eviction_preserves_requested_font_and_size() -> anyhow::Result<()> {
         let fonts = AppleTextSystem::new();
         let font_id = fonts.font_id(&font("Helvetica"))?;
-        let mut state = fonts.0.write();
-        let expected_name = state.fonts[font_id.0].native_font().postscript_name();
+        let state = fonts.state.read();
+        let sized_font = |id: FontId, size| {
+            fonts.sized_fonts.get(id, size, || state.fonts[id.0].font.native_font())
+        };
+        let expected_name = state.fonts[font_id.0].font.native_font().postscript_name();
         for size in (10..50).chain(10..50) {
-            let native = state.sized_font(font_id, px(size as f32));
+            let native = sized_font(font_id, px(size as f32));
             assert_eq!(native.pt_size(), f64::from(size));
             assert_eq!(native.postscript_name(), expected_name);
         }
@@ -1267,7 +1541,8 @@ mod tests {
         let bom = "\u{feff}";
         let with_bom = format!("{bom}{text}");
         for size in [11., 17., 22.] {
-            let exact = fonts.0.read().fonts[font_id.0]
+            let exact = fonts.state.read().fonts[font_id.0]
+                .font
                 .native_font()
                 .clone_with_font_size(size as f64);
             let mut string = CFMutableAttributedString::new();
@@ -1319,7 +1594,7 @@ mod tests {
                 fonts.layout_line("abc", font_size, &[FontRun { font_id, len: 3 }]);
                 entry_count += 1;
                 let style = {
-                    let state = fonts.0.read();
+                    let state = fonts.state.read();
                     assert_eq!(state.tab_paragraph_styles.len(), entry_count);
                     state
                         .tab_paragraph_styles
@@ -1336,7 +1611,7 @@ mod tests {
                             len: text.len(),
                         }],
                     );
-                    let state = fonts.0.read();
+                    let state = fonts.state.read();
                     assert_eq!(state.tab_paragraph_styles.len(), entry_count);
                     assert_eq!(
                         state
@@ -1356,9 +1631,9 @@ mod tests {
         let font_id = fonts.font_id(&font("Helvetica")).unwrap();
         let runs = [FontRun { font_id, len: 2 }, FontRun { font_id, len: 3 }];
         fonts.layout_line("fi fl", px(16.), &runs);
-        let first = fonts.0.read().sized_fonts.clone();
+        let first = fonts.sized_fonts.0.read().clone();
         fonts.layout_line("fi fl", px(16.), &runs);
-        let second = fonts.0.read().sized_fonts.clone();
+        let second = fonts.sized_fonts.0.read().clone();
 
         // The exact size and its `next_up()` neighbour for the second run.
         assert_eq!(first.len(), 2);
@@ -1379,6 +1654,78 @@ mod tests {
             let size = px(10. + step as f32 / 64.);
             fonts.layout_line("a", size, &[FontRun { font_id, len: 1 }]);
         }
-        assert!(fonts.0.read().sized_fonts.len() <= MAX_SIZED_FONTS);
+        assert!(fonts.sized_fonts.0.read().len() <= MAX_SIZED_FONTS);
+    }
+
+    #[test]
+    fn test_rasterization_caches_fonts_not_sized_by_layout() {
+        let fonts = AppleTextSystem::new();
+        let font_id = fonts.font_id(&font("Helvetica")).unwrap();
+        // Like a fallback face, this font has no layout entry at the requested size.
+        let params = RenderGlyphParams {
+            font_id,
+            glyph_id: fonts.glyph_for_char(font_id, 'o').unwrap(),
+            font_size: px(30.),
+            scale_factor: 2.,
+            subpixel_variant: Default::default(),
+            is_emoji: false,
+            subpixel_rendering: false,
+            dilation: 0,
+        };
+        let key = (font_id, f32::from(params.font_size).to_bits());
+        let bounds = fonts.glyph_raster_bounds(&params).unwrap();
+        let measured = fonts.sized_fonts.0.read()[&key].clone();
+        fonts.rasterize_glyph(&params, bounds).unwrap();
+        assert_eq!(
+            measured.as_concrete_TypeRef(),
+            fonts.sized_fonts.0.read()[&key].as_concrete_TypeRef()
+        );
+
+        // Cached bounds may outlive the sized font.
+        fonts.sized_fonts.0.write().clear();
+        fonts.rasterize_glyph(&params, bounds).unwrap();
+        assert!(fonts.sized_fonts.0.read().contains_key(&key));
+    }
+
+    #[test]
+    fn test_round_glyphs_fit_their_raster_bounds() {
+        let fonts = AppleTextSystem::new();
+        const MARGIN: usize = 16;
+        for (weight, ch) in [(FontWeight::NORMAL, 'o'), (FontWeight::BOLD, '0')] {
+            let mut system_font = font(".SystemUIFont");
+            system_font.weight = weight;
+            let font_id = fonts.font_id(&system_font).unwrap();
+            let glyph_id = fonts.glyph_for_char(font_id, ch).unwrap();
+            for (font_size, scale_factor) in
+                [(16., 1.), (30., 2.), (48., 2.), (128., 2.), (96., 3.)]
+            {
+                let label = format!("{ch:?} at {font_size} px, {scale_factor}x, weight {weight:?}");
+                let params = RenderGlyphParams {
+                    font_id,
+                    glyph_id,
+                    font_size: px(font_size),
+                    subpixel_variant: point(0, 0),
+                    scale_factor,
+                    is_emoji: false,
+                    subpixel_rendering: false,
+                    dilation: 0,
+                };
+                let bounds = fonts.glyph_raster_bounds(&params).unwrap();
+                let (bitmap_size, bitmap) = fonts.rasterize_glyph(&params, bounds).unwrap();
+                // Render with room on every side to expose ink clipped by the normal bounds.
+                let wide = bounds.dilate(DevicePixels(MARGIN as i32));
+                let (wide_size, wide_bitmap) = fonts.rasterize_glyph(&params, wide).unwrap();
+                assert!(wide_bitmap.iter().any(|&a| a != 0), "{label}: blank glyph");
+
+                let width = bitmap_size.width.0 as usize;
+                let wide_width = wide_size.width.0 as usize;
+                let mut padded = vec![0; wide_bitmap.len()];
+                for (y, row) in bitmap.chunks_exact(width).enumerate() {
+                    let start = (y + MARGIN) * wide_width + MARGIN;
+                    padded[start..start + width].copy_from_slice(row);
+                }
+                assert!(padded == wide_bitmap, "{label}: clipped or shifted glyph");
+            }
+        }
     }
 }

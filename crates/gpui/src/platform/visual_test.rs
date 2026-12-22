@@ -6,10 +6,9 @@
 //! - Controllable time via `advance_clock`
 
 use crate::{
-    ActivityGuard, AnyWindowHandle, ClipboardItem, CursorStyle, ForegroundExecutor, Keymap, Menu,
-    MenuItem, OwnedMenu, PathPromptOptions, Platform, PlatformDisplay, PlatformKeyboardLayout,
-    PlatformKeyboardMapper, PlatformTextSystem, PlatformWindow, Task, TestDispatcher,
-    WindowAppearance, WindowParams,
+    ActivityGuard, AnyWindowHandle, ClipboardItem, CursorStyle, ForegroundExecutor,
+    PathPromptOptions, Platform, PlatformDisplay, PlatformKeyboardLayout, PlatformTextSystem,
+    PlatformWindow, Task, TestDispatcher, WindowAppearance, WindowParams,
 };
 use anyhow::Result;
 use futures::channel::oneshot;
@@ -41,7 +40,7 @@ impl VisualTestPlatform {
     /// The seed is used for deterministic random number generation in the TestDispatcher.
     pub fn new(platform: Rc<dyn Platform>, seed: u64) -> Self {
         let dispatcher = TestDispatcher::new(seed);
-        let foreground_executor = ForegroundExecutor::new(Arc::new(dispatcher.clone()));
+        let foreground_executor = dispatcher.new_session_executor();
 
         Self {
             dispatcher,
@@ -80,6 +79,8 @@ impl Platform for VisualTestPlatform {
     fn restart(&self, _binary_path: Option<PathBuf>, _arguments: Vec<std::ffi::OsString>) {}
 
     fn activate(&self, _ignoring_other_apps: bool) {}
+
+    fn set_activation_policy(&self, _policy: crate::ActivationPolicy) {}
 
     fn hide(&self) {}
 
@@ -164,24 +165,6 @@ impl Platform for VisualTestPlatform {
 
     fn on_reopen(&self, _callback: Box<dyn FnMut()>) {}
 
-    fn on_system_sleep(&self, _callback: Box<dyn FnMut()>) {}
-
-    fn on_system_wake(&self, _callback: Box<dyn FnMut()>) {}
-
-    fn set_menus(&self, _menus: Vec<Menu>, _keymap: &Keymap) {}
-
-    fn get_menus(&self) -> Option<Vec<OwnedMenu>> {
-        None
-    }
-
-    fn set_dock_menu(&self, _menu: Vec<MenuItem>, _keymap: &Keymap) {}
-
-    fn on_app_menu_action(&self, _callback: Box<dyn FnMut(&dyn crate::Action)>) {}
-
-    fn on_will_open_app_menu(&self, _callback: Box<dyn FnMut()>) {}
-
-    fn on_validate_app_menu_command(&self, _callback: Box<dyn FnMut(&dyn crate::Action) -> bool>) {}
-
     fn app_path(&self) -> Result<PathBuf> {
         self.platform.app_path()
     }
@@ -240,17 +223,11 @@ impl Platform for VisualTestPlatform {
         self.platform.keyboard_layout()
     }
 
-    fn keyboard_mapper(&self) -> Rc<dyn PlatformKeyboardMapper> {
-        self.platform.keyboard_mapper()
-    }
-
     fn on_keyboard_layout_change(&self, _callback: Box<dyn FnMut()>) {}
 
-    fn thermal_state(&self) -> super::ThermalState {
-        super::ThermalState::Nominal
+    fn prevent_app_nap(&self, _reason: &str) -> ActivityGuard {
+        ActivityGuard::noop()
     }
-
-    fn on_thermal_state_change(&self, _callback: Box<dyn FnMut()>) {}
 
     fn prevent_idle_sleep(&self, reason: &str) -> Task<Result<ActivityGuard>> {
         Task::ready(Err(anyhow::anyhow!(

@@ -8,6 +8,7 @@ import {
   chapterId,
   chaptersDirectory,
   examplesRoot,
+  releaseEntries,
 } from "./lib/gpui-docs.mjs";
 
 const chapters = glob({
@@ -20,7 +21,7 @@ const gpuiDocs = defineCollection({
   loader: {
     name: chapters.name,
     async load(context) {
-      // Astro caches rendered Markdown, including Rust snippets expanded at render time.
+      // Include external Markdown inputs in Astro's rendered chapter cache key.
       const examples = await readdir(examplesRoot, { recursive: true });
       const hash = createHash("sha256");
       for (const example of examples
@@ -29,11 +30,13 @@ const gpuiDocs = defineCollection({
         const source = await readFile(join(examplesRoot, example), "utf8");
         hash.update(JSON.stringify([example, source]));
       }
-      const examplesDigest = hash.digest("hex");
+      const { notes, guide } = releaseEntries();
+      hash.update(notes).update(guide);
+      const inputsDigest = hash.digest("hex");
       await chapters.load({
         ...context,
         generateDigest: (content) =>
-          context.generateDigest([examplesDigest, content]),
+          context.generateDigest([inputsDigest, content]),
       });
     },
   },

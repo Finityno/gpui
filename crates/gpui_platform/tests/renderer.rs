@@ -7,10 +7,11 @@ use std::borrow::Cow;
 
 use anyhow::{Context as _, Result};
 use gpui::{
-    AtlasKey, AtlasTile, BorderStyle, Bounds, ColorSpace, ContentMask, Corners, DevicePixels,
-    Edges, Hsla, ImageId, MonochromeSprite, PlatformAtlas, PlatformHeadlessRenderer, Point,
-    PolychromeSprite, Quad, RenderImageParams, RenderSvgParams, ScaledPixels, Scene, SharedString,
-    Size, TransformationMatrix, linear_color_stop, linear_gradient,
+    AtlasKey, AtlasTile, Background, BgraImage, BorderStyle, Bounds, ColorSpace, ContentMask,
+    Corners, DevicePixels, Edges, Hsla, ImageId, MonochromeSprite, PlatformAtlas,
+    PlatformHeadlessRenderer, Point, PolychromeSprite, Quad, RenderImageParams, RenderSvgParams,
+    ScaledPixels, Scene, SharedString, Size, TransformationMatrix, linear_color_stop,
+    linear_gradient,
 };
 
 /// Channels may differ by this much from the expected value, so the assertions hold across
@@ -27,6 +28,20 @@ fn headless_renderer() -> Result<Box<dyn PlatformHeadlessRenderer>> {
     gpui_platform::current_headless_renderer()?.context("this platform has no headless renderer")
 }
 
+fn render_gradient(
+    renderer: &mut dyn PlatformHeadlessRenderer,
+    width: i32,
+    height: i32,
+    background: Background,
+) -> Result<BgraImage> {
+    let mut quad = solid_quad(0., 0., width as f32, height as f32, gpui::black());
+    quad.background = background;
+    let mut scene = Scene::default();
+    scene.insert_primitive(quad);
+    scene.finish();
+    renderer.render_scene_to_image(&scene, device_size(width, height))
+}
+
 /// Draws a horizontal gradient from `from` to `to` and returns the pixel halfway along it.
 fn gradient_midpoint(
     renderer: &mut dyn PlatformHeadlessRenderer,
@@ -36,33 +51,10 @@ fn gradient_midpoint(
 ) -> Result<[u8; 4]> {
     // An odd width puts the middle pixel's center exactly halfway along the gradient.
     let (width, height) = (65, 4);
-    let bounds = Bounds {
-        origin: Point::default(),
-        size: Size {
-            width: (width as f32).into(),
-            height: (height as f32).into(),
-        },
-    };
-    let mut scene = Scene::default();
-    scene.insert_primitive(Quad {
-        rounded_clip: 0, clip_padding: 0,
-        order: 0,
-        border_style: BorderStyle::Solid,
-        bounds,
-        content_mask: ContentMask { bounds },
-        background: linear_gradient(90., linear_color_stop(from, 0.), linear_color_stop(to, 1.))
-            .color_space(color_space),
-        border_color: from,
-        corner_radii: Corners::default(),
-        border_widths: Edges::default(),
-    });
-    scene.finish();
-    let size = Size {
-        width: DevicePixels(width),
-        height: DevicePixels(height),
-    };
-    let image = renderer.render_scene_to_image(&scene, size)?;
-    Ok(image.get_pixel(width as u32 / 2, height as u32 / 2).0)
+    let background = linear_gradient(90., linear_color_stop(from, 0.), linear_color_stop(to, 1.))
+        .color_space(color_space);
+    let image = render_gradient(renderer, width, height, background)?;
+    Ok(rgba_pixel(&image, width as usize / 2, height as usize / 2))
 }
 
 #[track_caller]
@@ -105,6 +97,59 @@ fn gradients_interpolate_in_their_color_space() -> Result<()> {
 }
 
 #[test]
+fn gradient_angle_is_independent_of_aspect_ratio() -> Result<()> {
+    let mut renderer = headless_renderer()?;
+    let background = linear_gradient(
+        45.,
+        linear_color_stop(gpui::red(), 0.),
+        linear_color_stop(gpui::blue(), 1.),
+    );
+    for (width, height, dx, dy) in [(81, 23, 21, 5), (23, 81, 5, 21)] {
+        let image = render_gradient(renderer.as_mut(), width, height, background)?;
+        let (x, y) = (width as usize / 2, height as usize / 2);
+        assert_pixel(&image, x + 5, y + 5, [128, 0, 128, 255]);
+        assert_pixel(&image, x + dx, y - dy, [64, 0, 191, 255]);
+        assert_pixel(&image, 0, height as usize - 1, [253, 0, 2, 255]);
+        assert_pixel(&image, width as usize - 1, 0, [2, 0, 253, 255]);
+    }
+    Ok(())
+}
+
+#[test]
+fn gradient_interpolates_between_stop_positions() -> Result<()> {
+    let mut renderer = headless_renderer()?;
+    let background = linear_gradient(
+        90.,
+        linear_color_stop(gpui::red(), 0.125),
+        linear_color_stop(gpui::blue(), 0.625),
+    );
+    let image = render_gradient(renderer.as_mut(), 68, 5, background)?;
+    assert_pixel(&image, 0, 2, RED);
+    assert_pixel(&image, 8, 2, RED);
+    assert_pixel(&image, 25, 2, [128, 0, 128, 255]);
+    assert_pixel(&image, 42, 2, BLUE);
+    assert_pixel(&image, 67, 2, BLUE);
+    Ok(())
+}
+
+#[test]
+fn gradient_preserves_hard_stop_order() -> Result<()> {
+    let mut renderer = headless_renderer()?;
+    for to in [0.625, 0.25] {
+        let background = linear_gradient(
+            90.,
+            linear_color_stop(gpui::red(), 0.625),
+            linear_color_stop(gpui::blue(), to),
+        );
+        let image = render_gradient(renderer.as_mut(), 68, 5, background)?;
+        assert_pixel(&image, 41, 2, RED);
+        assert_pixel(&image, 42, 2, BLUE);
+        assert_pixel(&image, 43, 2, BLUE);
+    }
+    Ok(())
+}
+
+#[test]
 fn quads_draw_with_distinct_colors() -> Result<()> {
     let mut renderer = headless_renderer()?;
     let mut scene = Scene::default();
@@ -113,7 +158,7 @@ fn quads_draw_with_distinct_colors() -> Result<()> {
     scene.finish();
 
     let image = renderer.render_scene_to_image(&scene, device_size(64, 32))?;
-    assert_eq!(image.dimensions(), (64, 32));
+    assert_eq!(image.size(), device_size(64, 32));
     assert_pixel(&image, 8, 16, RED);
     assert_pixel(&image, 24, 16, RED);
     assert_pixel(&image, 40, 16, BLUE);
@@ -130,19 +175,19 @@ fn images_have_each_requested_size() -> Result<()> {
 
     // 13 px rows are 52 bytes, so readback must strip any row padding the GPU adds.
     let image = renderer.render_scene_to_image(&scene, device_size(13, 7))?;
-    assert_eq!(image.dimensions(), (13, 7));
+    assert_eq!(image.size(), device_size(13, 7));
     assert_pixel(&image, 0, 0, BLACK);
     assert_pixel(&image, 3, 3, RED);
     assert_pixel(&image, 12, 6, BLACK);
 
     let image = renderer.render_scene_to_image(&scene, device_size(17, 9))?;
-    assert_eq!(image.dimensions(), (17, 9));
+    assert_eq!(image.size(), device_size(17, 9));
     assert_pixel(&image, 3, 3, RED);
     assert_pixel(&image, 16, 8, BLACK);
 
     let image = renderer.render_scene_to_image(&Scene::default(), device_size(13, 7))?;
-    assert_eq!(image.dimensions(), (13, 7));
-    assert!(image.pixels().all(|pixel| pixel.0 == BLACK));
+    assert_eq!(image.size(), device_size(13, 7));
+    assert!(image.pixels().iter().all(|pixel| *pixel == BLACK));
     Ok(())
 }
 
@@ -172,8 +217,8 @@ fn invalid_sizes_are_rejected() -> Result<()> {
 
     let image = renderer.render_scene_to_image(&Scene::default(), device_size(4, 4))?;
     assert_eq!(
-        image.dimensions(),
-        (4, 4),
+        image.size(),
+        device_size(4, 4),
         "a rejected size leaves the renderer usable"
     );
     Ok(())
@@ -194,6 +239,35 @@ fn images_sample_only_inside_their_tile() -> Result<()> {
         for (x, y) in [(along, 0), (along, 63), (0, along), (63, along)] {
             assert_pixel(&image, x, y, RED);
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn svg_dimensions_follow_the_atlas_tile() -> Result<()> {
+    let renderer = headless_renderer()?;
+    let atlas = renderer.sprite_atlas();
+    let key = RenderSvgParams {
+        path: "fractional".into(),
+        size: device_size(20, 20),
+    };
+    for intrinsic_size in [Size::new(3., 1.), Size::new(3.1, 1.)] {
+        let entry = atlas
+            .get_or_insert_svg_with(key.clone(), &mut || {
+                Ok(Some(gpui::SvgAlphaMask {
+                    intrinsic_size,
+                    size: device_size(20, 6),
+                    bytes: vec![255; 120],
+                }))
+            })?
+            .context("missing SVG tile")?;
+        assert_eq!(entry.svg_size, Some(intrinsic_size));
+        let hit = atlas
+            .get_or_insert_svg_with(key.clone(), &mut || anyhow::bail!("unexpected rebuild"))?
+            .context("missing cached SVG tile")?;
+        assert_eq!(hit.tile, entry.tile);
+        assert_eq!(hit.svg_size, Some(intrinsic_size));
+        atlas.remove(&AtlasKey::Svg(key.clone()));
     }
     Ok(())
 }
@@ -459,9 +533,14 @@ fn insert_blank_image(
     insert_image(atlas, id, size, &bytes)
 }
 
+fn rgba_pixel(image: &gpui::BgraImage, x: usize, y: usize) -> [u8; 4] {
+    let [blue, green, red, alpha] = image.pixels()[y * usize::from(image.size().width) + x];
+    [red, green, blue, alpha]
+}
+
 #[track_caller]
-fn assert_pixel(image: &image::RgbaImage, x: u32, y: u32, expected: [u8; 4]) {
-    let actual = image.get_pixel(x, y).0;
+fn assert_pixel(image: &gpui::BgraImage, x: usize, y: usize, expected: [u8; 4]) {
+    let actual = rgba_pixel(image, x, y);
     assert!(
         colors_match(actual, expected),
         "pixel ({x}, {y}) was {actual:?}, expected {expected:?}"

@@ -16,7 +16,6 @@ use crate::{
     app::{GpuiBorrow, GpuiMode, test_context::test_window},
 };
 use anyhow::Result;
-use image::RgbaImage;
 use std::{future::Future, rc::Rc, sync::Arc, time::Duration};
 
 /// A cross-platform headless app context for tests that need real text shaping.
@@ -73,7 +72,7 @@ impl HeadlessAppContext {
             .unwrap_or(0);
 
         let dispatcher = TestDispatcher::new(seed);
-        let foreground_executor = ForegroundExecutor::new(Arc::new(dispatcher.clone()));
+        let foreground_executor = dispatcher.new_session_executor();
         let background_executor = foreground_executor.background_executor();
 
         let renderer_factory: Box<dyn Fn() -> Result<Option<Box<dyn PlatformHeadlessRenderer>>>> =
@@ -172,7 +171,7 @@ impl HeadlessAppContext {
     ///
     /// Requires that the context was created with a renderer factory that
     /// returns `Some` via [`HeadlessAppContext::with_platform`].
-    pub fn capture_screenshot(&mut self, window: AnyWindowHandle) -> Result<RgbaImage> {
+    pub fn capture_screenshot(&mut self, window: AnyWindowHandle) -> Result<crate::BgraImage> {
         let mut app = self.app.borrow_mut();
         app.update_window(window, |_, window, _| window.render_to_image())?
     }

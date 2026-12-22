@@ -4,7 +4,7 @@
 Usage: script/gpui-bench-compare BASELINE CANDIDATE
        script/gpui-bench-compare BASELINE CANDIDATE --filter 'TextPanels/'
 
-The invoking checkout's three benchmark files, randomized tree fixture and bench
+The invoking checkout's benchmark files, randomized tree fixture and bench
 macro are used for BOTH revisions, so both revisions must provide the GPUI
 benchmark APIs they call. Sources, build artifacts, binaries, raw logs, Criterion
 samples and summary.json persist under target/gpui-bench-compare. Nothing
@@ -13,7 +13,7 @@ switches the invoking checkout or publishes a branch.
 The default core suite keeps the mixed workload (plain and with cached views),
 five full-refresh tree shapes with and without paths, ID churn, element style,
 cached element style, pointer hover, warm installed-font text, text first frame,
-three scrolling workloads, random and patterned primitive painting, and two
+three scrolling workloads, nested controls, spinners, primitive painting, and two
 inspector workloads. --full selects every variant; --slow restores the
 benchmarks' own Criterion settings (including inspector's five-second
 measurement). --repetitions controls independent runs, not random seeds. Use
@@ -65,6 +65,8 @@ FIXTURE_FILES = tuple(
 CORE = {
     "randomized_element_tree": (
         r"^((Randomized|Cached)Tree/mixed/tree/mixed/|"
+        r"Controls/(deep color|deep size|shared|refresh)/elements/1000/|"
+        r"Controls/(present|redraw)/spinners/8$|"
         r"RandomizedTree/full refresh/tree/|"
         r"PathlessTree/full refresh/tree/|"
         r"(Randomized|Pathless)Tree/id churn/tree/mixed/|"

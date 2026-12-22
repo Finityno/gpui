@@ -45,11 +45,14 @@ fn a_reused_cached_view_keeps_its_window_control_areas() {
     let controls = |cx: &mut TestAppContext| {
         cx.update_window(window.into(), |_, window, cx| {
             window.draw(cx).clear(cx);
-            window
-                .rendered_frame
+            let frame = &window.rendered_frame;
+            frame
                 .window_control_hitboxes
                 .iter()
-                .map(|(area, hitbox)| (*area, hitbox.bounds))
+                .filter_map(|(area, id)| {
+                    let hitbox = frame.hitboxes.iter().find(|hitbox| hitbox.id == *id)?;
+                    Some((*area, hitbox.bounds))
+                })
                 .collect::<Vec<_>>()
         })
         .unwrap()

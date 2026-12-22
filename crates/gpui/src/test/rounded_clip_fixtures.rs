@@ -341,7 +341,7 @@ fn corner_path(left: f32, color: u32) -> impl IntoElement {
 }
 
 struct FixturePixels {
-    image: image::RgbaImage,
+    image: crate::BgraImage,
     scale_factor: f32,
 }
 
@@ -350,10 +350,21 @@ impl FixturePixels {
     fn at(&self, x: f32, y: f32) -> [u8; 4] {
         let device = |logical: f32| (logical * self.scale_factor) as u32;
         let (x, y) = (device(x), device(y));
-        if x >= self.image.width() || y >= self.image.height() {
+        let size = self.image.size();
+        if x >= size.width.0 as u32 || y >= size.height.0 as u32 {
             return [0; 4];
         }
-        self.image.get_pixel(x, y).0
+        rgba(self.image.pixels()[(y * size.width.0 as u32 + x) as usize])
+    }
+
+    /// Every device pixel with its position, as RGBA.
+    fn device_pixels(&self) -> impl Iterator<Item = (u32, u32, [u8; 4])> {
+        let width = self.image.size().width.0 as u32;
+        self.image
+            .pixels()
+            .iter()
+            .zip(0..)
+            .map(move |(pixel, index)| (index % width, index / width, rgba(*pixel)))
     }
 }
 
@@ -377,9 +388,8 @@ impl Check<'_> {
     fn expect_none(&mut self, color: u32, what: &str) {
         let found = self
             .pixels
-            .image
-            .enumerate_pixels()
-            .find(|(_, _, pixel)| matches(pixel.0, color));
+            .device_pixels()
+            .find(|(_, _, pixel)| matches(*pixel, color));
         if let Some((x, y, _)) = found {
             self.failures.push(format!(
                 "{}: device pixel ({x}, {y}) is #{color:06x}: {what}",
@@ -397,6 +407,10 @@ fn matches(actual: [u8; 4], color: u32) -> bool {
         .iter()
         .zip(channels)
         .all(|(actual, expected)| (*actual as i32 - expected).abs() <= TOLERANCE)
+}
+
+fn rgba([blue, green, red, alpha]: [u8; 4]) -> [u8; 4] {
+    [red, green, blue, alpha]
 }
 
 struct FixtureView(fn() -> Div);
@@ -433,21 +447,19 @@ fn check_identical_nested_clips(
             .child(rounded_square(24.).child(rounded_square(24.).child(square(SIDE, BLACK))))
     })?;
     let mismatch = single
-        .image
-        .enumerate_pixels()
-        .zip(nested.image.pixels())
-        .find(|((_, _, single), nested)| {
+        .device_pixels()
+        .zip(nested.device_pixels())
+        .find(|((_, _, single), (_, _, nested))| {
             single
-                .0
                 .iter()
-                .zip(nested.0)
+                .zip(*nested)
                 .any(|(single, nested)| (*single as i32 - nested as i32).abs() > TOLERANCE)
         });
-    if let Some(((x, y, single), nested)) = mismatch {
+    if let Some(((x, y, single), (_, _, nested))) = mismatch {
         failures.push(format!(
             "identical nested rounded clips: device pixel ({x}, {y}) is {:?} under two clips \
              and {:?} under one",
-            nested.0, single.0
+            nested, single
         ));
     }
     Ok(())

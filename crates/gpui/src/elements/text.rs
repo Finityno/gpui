@@ -1,9 +1,12 @@
+use crate::elements::interactivity::tooltip::{
+    ActiveTooltip, register_tooltip_mouse_handlers, set_tooltip_on_window,
+};
 use crate::{
-    ActiveTooltip, AnyView, App, Bounds, DispatchPhase, Element, ElementId, GlobalElementId,
+    AnyView, App, Bounds, DispatchPhase, Element, ElementId, GlobalElementId,
     HighlightStyle, Hitbox, HitboxBehavior, InspectorElementId, IntoElement, LayoutId,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, SharedString, Size, TextAlign,
     TextRun, TextStyle, TooltipId, Window, WrappedLine,
-    WrappedLineLayout, px, register_tooltip_mouse_handlers, set_tooltip_on_window,
+    WrappedLineLayout, px,
 };
 use anyhow::Context as _;
 use gpui_scheduler::Instant;
@@ -1542,13 +1545,10 @@ impl Element for InteractiveText {
         window: &mut Window,
         cx: &mut App,
     ) -> Hitbox {
-        window.with_optional_element_state::<InteractiveTextState, _>(
+        window.with_optional_state_mut::<InteractiveTextState, _>(
             global_id,
             |interactive_state, window| {
-                let mut interactive_state = interactive_state
-                    .map(|interactive_state| interactive_state.unwrap_or_default());
-
-                if let Some(interactive_state) = interactive_state.as_mut() {
+                if let Some(interactive_state) = interactive_state {
                     if self.tooltip_builder.is_some() {
                         self.tooltip_id =
                             set_tooltip_on_window(&interactive_state.active_tooltip, window);
@@ -1571,7 +1571,7 @@ impl Element for InteractiveText {
                             .push(window.insert_hitbox(stretch, HitboxBehavior::Normal));
                     },
                 );
-                (hitbox, interactive_state)
+                hitbox
             },
         )
     }
@@ -1588,10 +1588,10 @@ impl Element for InteractiveText {
     ) {
         let current_view = window.current_view();
         let text_layout = self.text.layout().clone();
-        window.with_element_state::<InteractiveTextState, _>(
+        window.with_element_state_mut::<InteractiveTextState, _>(
             global_id.unwrap(),
             |interactive_state, window| {
-                let interactive_state = interactive_state.unwrap_or_default();
+                let interactive_state = interactive_state.get_or_insert_default();
                 if let Some(click_listener) = self.click_listener.take() {
                     for clickable_hitbox in &self.clickable_hitboxes {
                         window.set_cursor_style(crate::CursorStyle::PointingHand, clickable_hitbox);
@@ -1645,19 +1645,22 @@ impl Element for InteractiveText {
                     let text_layout = text_layout.clone();
                     let hovered_index = interactive_state.hovered_index.clone();
                     move |event: &MouseMoveEvent, phase, window, cx| {
-                        if phase == DispatchPhase::Bubble && hitbox.is_hovered(window) {
-                            let current = hovered_index.get();
-                            let updated = text_layout.index_for_position(event.position).ok();
-                            if current != updated {
-                                hovered_index.set(updated);
-                                // Only what a hover listener did with the index can
-                                // change what the view renders: the hand is set by
-                                // the clickable hitboxes.
-                                if let Some(hover_listener) = hover_listener.as_ref() {
-                                    hover_listener(updated, event.clone(), window, cx);
-                                    cx.notify(current_view);
-                                }
-                            }
+                        if phase != DispatchPhase::Bubble {
+                            return;
+                        }
+                        let updated = if hitbox.is_hovered(window) {
+                            text_layout.index_for_position(event.position).ok()
+                        } else {
+                            None
+                        };
+                        // Only what a hover listener did with the index can
+                        // change what the view renders: the hand is set by
+                        // the clickable hitboxes.
+                        if hovered_index.replace(updated) != updated
+                            && let Some(hover_listener) = hover_listener.as_ref()
+                        {
+                            hover_listener(updated, event.clone(), window, cx);
+                            cx.notify(current_view);
                         }
                     }
                 });
@@ -1717,8 +1720,6 @@ impl Element for InteractiveText {
 
                 self.text
                     .paint(None, inspector_id, bounds, &mut (), &mut (), window, cx);
-
-                ((), interactive_state)
             },
         );
     }

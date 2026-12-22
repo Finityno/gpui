@@ -40,29 +40,32 @@ toward GitHub: never push, comment, approve, or edit the PR.
 
 ## 2. Check out and rebase onto main
 
+If the worktree has uncommitted changes, stop and ask first. Don't save or
+discard them yourself.
+
+Complete the rebase before reviewing. Resolve conflicts locally, preserving
+the intent of both sides and keeping unrelated upstream changes intact.
+
 If the repository has a `.jj` directory, use jj:
 
 ```sh
 jj --no-pager git import
 jj --no-pager rebase -b pr-review/<n> -d main@<upstream>
-jj --no-pager new pr-review/<n>
 ```
+
+With jj, resolve conflicts in the rebased commits, oldest first. Use
+`jj edit <change-id>` to fix each conflicted commit and let jj rebase its
+descendants. Once the PR history is conflict-free, run `jj --no-pager new pr-review/<n>`.
 
 Otherwise use git:
 
 ```sh
 git switch pr-review/<n>
-git rebase <upstream>/main
+GIT_EDITOR=true git rebase <upstream>/main
 ```
 
-Don't save or discard uncommitted work in the worktree yourself. If any
-exists, stop and ask first.
-
-If the rebase conflicts, don't resolve the conflicts. With git, run
-`git rebase --abort` and review the PR at its original base
-(`git switch pr-review/<n>`). With jj, the conflicts are recorded in the
-rebased commits. In both cases, list the conflicting files in the rundown.
-Conflicts mean the PR needs an update before it can land.
+Whenever git stops for conflicts, resolve them, stage the resolved files,
+and run `GIT_EDITOR=true git rebase --continue`. Repeat until it finishes.
 
 Then, if the PR touches Rust code, run `cargo check --locked` on the affected
 crates (`-p <crate>`) to catch breakage that the rebase caused. Report a
@@ -93,24 +96,41 @@ Present this to the user:
 - **Approach:** how the change solves the problem, the key files and types it
   touches (link to them), and any design choices or alternatives worth
   noting. Also say whether it follows `AGENTS.md` and `CONTRIBUTING.md`: does
-  it add a `RELEASE_NOTES.md` entry when applications would notice the
-  change, cover every backend, and include a regression test?
-- **Status:** rebase result (clean, conflicting files, or a failed check),
-  draft or open state, existing review decisions, and unresolved reviewer
-  threads.
+  it add a `release_notes/` fragment with any needed migration steps when
+  applications would notice the change, cover every backend, and include a
+  regression test?
+- **Status:** rebase and check results, draft or open state, existing review
+  decisions, and unresolved reviewer threads. Mention only noteworthy
+  conflicts, such as competing behavior changes, and briefly explain how you
+  resolved them. Omit routine fixes like import ordering or formatting.
 
 ## 5. Agent review
 
 Invoke the `code-review` skill with the review level on the local rebased
-change. If the rebase failed, use the original PR head instead. Don't pass
+change. Don't pass
 `--comment`, `--fix` or `--post`. Never use `max` or `ultra` unless the user
 asked for that level. If the `code-review` skill isn't available, spawn one
 review subagent instead. Give it the diff range and the PR description, not
 your own conclusions, and ask it for correctness bugs and `AGENTS.md`
 violations.
 
-Present the findings after the rundown, most severe first, and add a
-one-line verdict.
+Compare each finding against the upstream main revision used for the rebase.
+A changed line alone doesn't establish that the PR caused a problem. If you
+can't establish attribution, flag the uncertainty under **Status** instead
+of guessing.
+
+After the rundown, report findings in separate sections, most severe first
+within each:
+
+- **PR findings:** Explain what the PR introduces or makes worse, including
+  any new path to an existing bug. Report only the added impact. If there
+  are none, say so explicitly.
+- **Pre-existing issues:** List relevant problems that already occur on
+  main and are unchanged by the PR. Give the evidence from main and omit
+  this section if empty.
+
+End with a one-line verdict based only on PR findings. Pre-existing issues
+are follow-ups, not reasons to block the PR.
 
 ## 6. Rename the thread
 

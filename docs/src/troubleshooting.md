@@ -10,11 +10,11 @@ description: Fix common GPUI build, windowing, and text rendering problems.
 Enable `font-kit` on `gpui_platform` in your `Cargo.toml`, then rerun your app.
 Without it, the fallback text system lays out text but doesn't draw glyphs.
 
-## No window appears on Linux {#no-linux-window}
+## No window appears on Linux or FreeBSD {#no-linux-window}
 
 1. Enable the [`gpui_platform` feature](./platforms/linux.md#gpui-platform-features)
    for your desktop session.
-2. Install the [Linux system packages](./platforms/linux.md#system-dependencies)
+2. Install the [system packages](./platforms/linux.md#system-dependencies)
    for that backend.
 3. Rerun your app from a terminal in your desktop session. Check `WAYLAND_DISPLAY`
    for Wayland or `DISPLAY` for X11. Setting the variable doesn't give your shell

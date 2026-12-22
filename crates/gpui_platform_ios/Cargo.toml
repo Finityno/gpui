@@ -6,6 +6,9 @@ publish.workspace = true
 license = "Apache-2.0"
 description = "The iOS platform backend for GPUI"
 repository.workspace = true
+homepage.workspace = true
+keywords = ["gpui", "ios", "uikit"]
+categories = ["gui"]
 readme = "README.md"
 
 [lints]
@@ -28,7 +31,7 @@ path = "tests/text_input.rs"
 harness = false
 
 [features]
-runtime_shaders = ["gpui_platform_apple/runtime_shaders"]
+runtime_shaders = ["gpui_renderer_metal/runtime_shaders"]
 
 
 [target.'cfg(target_os = "ios")'.dev-dependencies]
@@ -42,11 +45,12 @@ block2.workspace = true
 futures.workspace = true
 gpui.workspace = true
 gpui_platform_apple = { workspace = true, features = ["font-kit"] }
+gpui_renderer_metal.workspace = true
 log.workspace = true
 objc2.workspace = true
 objc2-foundation = { workspace = true, features = ["NSThread", "NSOperation", "NSUserActivity", "block2"] }
 objc2-ui-kit.workspace = true
-objc2-quartz-core = { workspace = true, features = ["CADisplayLink"] }
+objc2-quartz-core = { workspace = true, features = ["CADisplayLink", "CAMetalLayer"] }
 objc2-core-foundation = { workspace = true, default-features = true }
 parking_lot.workspace = true
 raw-window-handle.workspace = true

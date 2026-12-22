@@ -6,6 +6,9 @@ edition.workspace = true
 license = "Apache-2.0"
 description = "The web platform backend for GPUI"
 repository.workspace = true
+homepage.workspace = true
+keywords = ["gpui", "web", "wasm", "webassembly"]
+categories = ["gui", "wasm"]
 readme = "README.md"
 autoexamples = false
 
@@ -21,7 +24,7 @@ path = "src/gpui_platform_web.rs"
 doctest = false
 
 [dependencies]
-unicode-properties = "=0.1.3"
+unicode-properties = "0.1.3"
 unicode-script.workspace = true
 unicode-segmentation.workspace = true
 
@@ -105,6 +108,7 @@ web-sys = { workspace = true, features = [
 
 [dev-dependencies]
 anyhow.workspace = true
+futures.workspace = true
 gpui.workspace = true
 gpui_util.workspace = true
 smallvec.workspace = true

@@ -1,5 +1,7 @@
 mod composite;
+mod draw_order;
 mod images;
+mod path_geometry;
 mod primitives;
 mod text;
 
@@ -51,12 +53,16 @@ pub fn catalog() -> Vec<SceneSpec> {
         primitives::quad_borders().with_variants(SHAPES),
         primitives::subpixel_position().with_variants(SHAPES),
         primitives::gradients().with_variants(SHAPES),
+        primitives::patterns().with_variants(SHAPES),
         primitives::shadows(),
         primitives::opacity_blend().with_variants(SHAPES),
+        draw_order::draw_order().with_variants(SHAPES),
         primitives::content_masks().with_variants(SHAPES),
         primitives::paths().with_variants(SHAPES),
+        path_geometry::path_geometry().with_variants(SHAPES),
         primitives::underlines().with_variants(SHAPES),
         primitives::sprites().with_variants(SHAPES),
+        primitives::image_fit().with_variants(SHAPES),
         text::text_sizes(),
         text::text_contrast(),
         text::text_subpixel(),

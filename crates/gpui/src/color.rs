@@ -1,4 +1,5 @@
 use anyhow::{Context as _, bail};
+use gpui_util::canonical_float_bits;
 use schemars::{JsonSchema, json_schema};
 use serde::{
     Deserialize, Deserializer, Serialize, Serializer,
@@ -25,7 +26,11 @@ pub fn rgba(hex: u32) -> Rgba {
 /// Swap from RGBA with premultiplied alpha to BGRA
 pub fn swap_rgba_pa_to_bgra(color: &mut [u8]) {
     color.swap(0, 2);
-    if color[3] > 0 {
+    unpremultiply(color);
+}
+
+pub(crate) fn unpremultiply(color: &mut [u8]) {
+    if color[3] > 0 && color[3] < 255 {
         let a = color[3] as f32 / 255.;
         color[0] = (color[0] as f32 / a) as u8;
         color[1] = (color[1] as f32 / a) as u8;
@@ -780,7 +785,7 @@ impl Display for ColorSpace {
 }
 
 /// A background color, which can be either a solid color or a linear gradient.
-#[derive(Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Serialize, Deserialize, JsonSchema)]
 #[repr(C)]
 pub struct Background {
     pub(crate) tag: BackgroundTag,
@@ -817,6 +822,26 @@ impl std::fmt::Debug for Background {
                 self.solid, self.colors[0].percentage, self.colors[1].percentage
             ),
         }
+    }
+}
+
+impl PartialEq for Background {
+    fn eq(&self, other: &Self) -> bool {
+        let Self {
+            tag,
+            color_space,
+            solid,
+            gradient_angle_or_pattern_height,
+            colors,
+            pad,
+        } = self;
+        *tag == other.tag
+            && *color_space == other.color_space
+            && *solid == other.solid
+            && canonical_float_bits(*gradient_angle_or_pattern_height)
+                == canonical_float_bits(other.gradient_angle_or_pattern_height)
+            && *colors == other.colors
+            && *pad == other.pad
     }
 }
 
@@ -897,11 +922,16 @@ pub fn solid_background(color: impl Into<Hsla>) -> Background {
     }
 }
 
-/// Creates a LinearGradient background color.
+/// Creates a two-stop linear gradient background.
 ///
-/// The gradient line's angle of direction. A value of `0.` is equivalent to top; increasing values rotate clockwise from there.
+/// The `angle` is in degrees, measured clockwise from up (`0.` points up,
+/// `90.` points right). The angle does not change with the box's aspect ratio.
+/// Stop positions `0.` and `1.` are the ends of the gradient line, which spans
+/// the projection of the box onto that line.
 ///
-/// The `angle` is in degrees value in the range 0.0 to 360.0.
+/// Colors interpolate between the stops and extend unchanged outside them.
+/// If `to` is at or before `from`, the color switches from `from` to `to` at
+/// `from`'s position.
 ///
 /// <https://developer.mozilla.org/en-US/docs/Web/CSS/gradient/linear-gradient>
 pub fn linear_gradient(
@@ -920,13 +950,21 @@ pub fn linear_gradient(
 /// A color stop in a linear gradient.
 ///
 /// <https://developer.mozilla.org/en-US/docs/Web/CSS/gradient/linear-gradient#linear-color-stop>
-#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, JsonSchema)]
 #[repr(C)]
 pub struct LinearColorStop {
     /// The color of the color stop.
     pub color: Hsla,
     /// The percentage of the gradient, in the range 0.0 to 1.0.
     pub percentage: f32,
+}
+
+impl PartialEq for LinearColorStop {
+    fn eq(&self, other: &Self) -> bool {
+        let Self { color, percentage } = self;
+        *color == other.color
+            && canonical_float_bits(*percentage) == canonical_float_bits(other.percentage)
+    }
 }
 
 /// Creates a new linear color stop.

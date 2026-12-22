@@ -4,9 +4,10 @@ use crate::glyph_cache::{CanvasGlyph, GlyphCache};
 use crate::run_replacements::{Replacement, apply_replacements, collect_candidates};
 use anyhow::{Context as _, Result, ensure};
 use gpui::{
-    Bounds, DevicePixels, Font, FontId, FontMetrics, FontRun, FontStyle, GlyphId, Hsla, LineLayout,
-    MissingGlyphSink, Pixels, PlatformTextSystem, RenderGlyphParams, SUBPIXEL_VARIANTS_X,
-    SUBPIXEL_VARIANTS_Y, ShapedGlyph, Size, TextRenderingMode, point, px, size,
+    Bounds, DevicePixels, Font, FontData, FontId, FontMetrics, FontRun, FontStyle,
+    GenericFontFamily, GlyphId, Hsla, LineLayout, MissingGlyphSink, Pixels, PlatformTextSystem,
+    RenderGlyphParams, SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y, ShapedGlyph, SharedString, Size,
+    TextRenderingMode, point, px, size,
 };
 use gpui_renderer_wgpu::CosmicTextSystem;
 use gpui_util::collections::FxHashMap;
@@ -263,6 +264,10 @@ impl PlatformTextSystem for WebTextSystem {
         self.native.all_font_names()
     }
 
+    fn generic_font_family(&self, family: GenericFontFamily) -> Option<SharedString> {
+        self.native.generic_font_family(family)
+    }
+
     fn font_id(&self, font: &Font) -> Result<FontId> {
         let font_id = self.native.font_id(font)?;
         ensure!(
@@ -304,7 +309,7 @@ impl PlatformTextSystem for WebTextSystem {
         let font_size = px(self.native.font_metrics(font.native_id).units_per_em as f32);
         let metrics = self.measure(font_id, glyph_id, font_size)?;
         Ok(Bounds {
-            origin: point(metrics.left, -metrics.ascent),
+            origin: point(metrics.left, -metrics.descent),
             size: size(
                 metrics.right - metrics.left,
                 metrics.ascent + metrics.descent,
@@ -338,6 +343,23 @@ impl PlatformTextSystem for WebTextSystem {
                 None
             }
         }
+    }
+
+    fn font_data(&self, font_id: FontId) -> Option<FontData> {
+        if font_id.0 & CANVAS_FONT_BIT != 0 {
+            return None;
+        }
+        self.native.font_data(font_id)
+    }
+
+    fn fallback_font(
+        &self,
+        font_id: FontId,
+        character: char,
+        excluded: &[FontId],
+    ) -> Option<FontId> {
+        self.native
+            .fallback_font(self.native_font_id(font_id), character, excluded)
     }
 
     fn glyph_raster_bounds(&self, params: &RenderGlyphParams) -> Result<Bounds<DevicePixels>> {

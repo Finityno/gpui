@@ -102,7 +102,8 @@ fn footer() -> String {
     };
     format!(
         "The `visual-report` artifact of [this run]({server}/{repository}/actions/runs/{run}) \
-         holds the images behind every failure. To make this run's images the baseline, run \
+         holds the comparison failures. For invariant failures, see `visual-invariants-<os>`. \
+         To make this run's images the baseline, run \
          the Visual workflow with `promote_run` set to `{run}`."
     )
 }

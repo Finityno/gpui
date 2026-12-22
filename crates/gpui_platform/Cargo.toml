@@ -6,6 +6,9 @@ publish.workspace = true
 license = "Apache-2.0"
 description = "Selects the GPUI platform backend for the current target"
 repository.workspace = true
+homepage.workspace = true
+keywords = ["gpui", "gui", "platform", "windowing"]
+categories = ["gui"]
 readme = "README.md"
 
 [lints]
@@ -17,7 +20,8 @@ test = false
 doctest = false
 
 [features]
-default = ["multithreaded"]
+default = ["multithreaded", "image"]
+image = ["gpui/image"]
 # Threads in the browser: needs a nightly toolchain and a cross-origin-isolated
 # page. Off, gpui_platform_web builds on stable.
 multithreaded = ["gpui_platform_web/multithreaded"]
@@ -32,6 +36,16 @@ test-support = ["gpui/test-support", "gpui_platform_macos/test-support", "gpui_p
 runtime_shaders = ["gpui_platform_macos/runtime_shaders", "gpui_platform_ios/runtime_shaders"]
 wayland = ["gpui_platform_linux/wayland"]
 x11 = ["gpui_platform_linux/x11"]
+
+[[test]]
+name = "native"
+path = "tests/native/main.rs"
+harness = false
+
+[[test]]
+name = "lifecycle"
+path = "tests/lifecycle/main.rs"
+harness = false
 
 [[bench]]
 name = "atlas_upload"
@@ -68,6 +82,11 @@ name = "realistic_ui"
 harness = false
 required-features = ["bench-support"]
 
+# AppKit needs the main thread.
+[[test]]
+name = "first_window"
+harness = false
+
 [dependencies]
 anyhow.workspace = true
 gpui.workspace = true
@@ -79,17 +98,27 @@ criterion.workspace = true
 # `cargo test --workspace` doesn't enable features on its own. Not `test-support`: benchmarks
 # share dev-dependencies and must not build with it.
 gpui_platform = { workspace = true, features = ["headless-renderer", "text-system"] }
-image.workspace = true
+
+[target.'cfg(any(target_os = "macos", target_os = "windows", target_os = "linux", target_os = "freebsd"))'.dev-dependencies]
+async-io.workspace = true
+async-process.workspace = true
+futures.workspace = true
+gpui_macros.workspace = true
+inventory.workspace = true
+libtest-mimic = "0.8.2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 gpui_platform_macos.workspace = true
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+block2.workspace = true
+objc2-foundation = { workspace = true, features = ["NSNotification", "NSOperation", "block2"] }
 
 [target.'cfg(target_os = "ios")'.dependencies]
 gpui_platform_ios.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
-gpui_platform_windows.workspace = true
-gpui = { workspace = true, features = ["windows-manifest"] }
+gpui_platform_windows = { workspace = true, features = ["d3d11", "windows-manifest"] }
 
 [target.'cfg(all(any(target_os = "linux", target_os = "freebsd"), not(target_env = "ohos")))'.dependencies]
 gpui_platform_linux.workspace = true

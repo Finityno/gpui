@@ -219,7 +219,7 @@ impl SceneRenderer {
                 })?;
             }
             self.settle(window)?;
-            images.push(self.cx.capture_screenshot(window)?);
+            images.push(self.capture_rgba(window)?);
         }
         self.cx
             .update_window(window, |_, window, _| window.remove_window())?;
@@ -257,10 +257,17 @@ impl SceneRenderer {
             images.push(RenderedImage {
                 frame: frame.name,
                 file_stem: variant.file_stem(scene, frame),
-                image: self.cx.capture_screenshot(window)?,
+                image: self.capture_rgba(window)?,
             });
         }
         Ok(images)
+    }
+
+    fn capture_rgba(&mut self, window: AnyWindowHandle) -> Result<RgbaImage> {
+        let image = self.cx.capture_screenshot(window)?;
+        let size = image.size();
+        RgbaImage::from_raw_bgra(size.width.into(), size.height.into(), image.into_bytes())
+            .context("converting screenshot to RGBA for comparison")
     }
 
     /// Draws until loading images and other tasks the first draw started have finished.

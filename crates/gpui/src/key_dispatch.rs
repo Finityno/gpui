@@ -25,9 +25,7 @@
 //! }
 //!```
 //!
-//! The keybindings themselves are managed independently by calling cx.bind_keys().
-//! (Though mostly when developing Zed itself, you just need to add a new line to
-//!  assets/keymaps/default-{platform}.json).
+//! Register the keybindings separately with `cx.bind_keys()`.
 //!
 //! ```ignore
 //! cx.bind_keys([
@@ -41,8 +39,8 @@
 //!
 //! In real apps, it is a little more complicated than this, because typically you have
 //! several nested views that each register keyboard handlers. In this case action matching
-//! bubbles up from the bottom. For example in Zed, the Workspace is the top-level view, which contains Pane's, which contain Editors. If there are conflicting keybindings defined
-//! then the Editor's bindings take precedence over the Pane's bindings, which take precedence over the Workspace.
+//! bubbles up from the bottom. For example, if a workspace contains a pane with a focused
+//! editor, the editor's bindings take precedence over the pane's, then the workspace's.
 //!
 //! In GPUI, keybindings are not limited to just single keystrokes, you can define
 //! sequences by separating the keys with a space:
@@ -74,6 +72,8 @@ pub(crate) struct DispatchTree {
     pub(crate) context_stack: Vec<KeyContext>,
     view_stack: Vec<EntityId>,
     nodes: Vec<DispatchNode>,
+    /// How many nodes there were as each deferred draw began to prepaint.
+    deferred_starts: Vec<usize>,
     focusable_node_ids: FxHashMap<FocusId, DispatchNodeId>,
     /// The latest node of each view.
     view_node_ids: FxHashMap<EntityId, DispatchNodeId>,
@@ -144,6 +144,20 @@ pub(crate) struct DispatchActionListener {
     pub(crate) listener: Rc<dyn Fn(&dyn Any, DispatchPhase, &mut Window, &mut App)>,
 }
 
+/// Structural identity for cross-window comparisons. Raw focus and view IDs
+/// belong to a particular window, not to the generated UI.
+#[cfg(test)]
+#[derive(Debug, PartialEq)]
+pub(crate) struct DispatchSnapshot {
+    parent: Option<usize>,
+    view: bool,
+    focusable: bool,
+    context: Option<KeyContext>,
+    keys: usize,
+    modifiers: usize,
+    actions: SmallVec<[TypeId; 1]>,
+}
+
 impl DispatchTree {
     /// A hash of what decides which actions are available and bound where.
     ///
@@ -210,12 +224,67 @@ impl DispatchTree {
         hash
     }
 
+
+    #[cfg(test)]
+    pub(crate) fn snapshot(&self) -> Vec<DispatchSnapshot> {
+        for (&id, &node) in &self.focusable_node_ids {
+            assert_eq!(self.node(node).focus_id, Some(id), "stale focus lookup");
+        }
+        for (&id, &node) in &self.view_node_ids {
+            assert_eq!(self.node(node).view_id, Some(id), "stale view lookup");
+        }
+        for &(id, node) in &self.shared_view_nodes {
+            assert_eq!(self.node(node).view_id, Some(id), "stale shared view");
+        }
+        self.nodes
+            .iter()
+            .enumerate()
+            .map(|(ix, node)| {
+                if let Some(id) = node.focus_id {
+                    assert!(
+                        self.focusable_node_ids.contains_key(&id),
+                        "missing focus at {ix}"
+                    );
+                }
+                if let Some(id) = node.view_id {
+                    assert!(
+                        self.view_nodes(id).any(|node| node.0 == ix),
+                        "missing view at {ix}"
+                    );
+                }
+                assert!(
+                    node.parent.is_none_or(|parent| parent.0 < ix),
+                    "invalid dispatch parent at {ix}"
+                );
+                DispatchSnapshot {
+                    parent: node.parent.map(|parent| parent.0),
+                    view: node.view_id.is_some(),
+                    focusable: node.focus_id.is_some(),
+                    context: node.context.clone(),
+                    keys: node.key_listeners.len(),
+                    modifiers: node.modifiers_changed_listeners.len(),
+                    actions: node
+                        .action_listeners
+                        .iter()
+                        .map(|listener| listener.action_type)
+                        .collect(),
+                }
+            })
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn focus_index(&self, id: FocusId) -> Option<usize> {
+        self.focusable_node_id(id).map(|node| node.0)
+    }
+
     pub(crate) fn new(keymap: Rc<RefCell<Keymap>>, action_registry: Rc<ActionRegistry>) -> Self {
         Self {
             node_stack: Vec::new(),
             context_stack: Vec::new(),
             view_stack: Vec::new(),
             nodes: Vec::new(),
+            deferred_starts: Vec::new(),
             focusable_node_ids: FxHashMap::default(),
             view_node_ids: FxHashMap::default(),
             shared_view_nodes: Vec::new(),
@@ -229,6 +298,7 @@ impl DispatchTree {
         self.node_stack.clear();
         self.context_stack.clear();
         self.view_stack.clear();
+        self.deferred_starts.clear();
         self.shared_view_nodes.clear();
         let [nodes, focusable_node_ids, view_node_ids] = &mut self.shrink;
         nodes.clear_vec(&mut self.nodes);
@@ -363,6 +433,36 @@ impl DispatchTree {
         target.key_listeners = mem::take(&mut source.key_listeners);
         target.action_listeners = mem::take(&mut source.action_listeners);
         target.modifiers_changed_listeners = mem::take(&mut source.modifiers_changed_listeners);
+    }
+
+    /// Makes `parent` the active node for a deferred draw to prepaint inside.
+    pub(crate) fn begin_deferred_draw(&mut self, parent: DispatchNodeId) {
+        self.set_active_node(parent);
+        self.deferred_starts.push(self.nodes.len());
+    }
+
+    /// Clears what painting would have set on the nodes inside the active one,
+    /// whose element does not paint its children. Nodes reused in prepaint
+    /// bring the last frame's.
+    pub(crate) fn clear_paint_state_inside_active_node(&mut self) {
+        let Some(active) = self.active_node_id() else {
+            return;
+        };
+        // A deferred draw paints whatever its ancestors do.
+        let next_deferred = self.deferred_starts.partition_point(|&start| start <= active.0);
+        let end = self
+            .deferred_starts
+            .get(next_deferred)
+            .map_or(self.nodes.len(), |&start| start);
+        for node in &mut self.nodes[active.0 + 1..end] {
+            if node.parent.is_none_or(|parent| parent.0 < active.0) {
+                break;
+            }
+            node.context = None;
+            node.key_listeners.clear();
+            node.action_listeners.clear();
+            node.modifiers_changed_listeners.clear();
+        }
     }
 
     pub(crate) fn reuse_subtree(
@@ -546,7 +646,7 @@ impl DispatchTree {
         false
     }
 
-    pub(crate) fn available_actions(&self, target: DispatchNodeId) -> Vec<Box<dyn Action>> {
+    pub(crate) fn available_actions(&self, target: Option<DispatchNodeId>) -> Vec<Box<dyn Action>> {
         let mut actions = Vec::<Box<dyn Action>>::new();
         for node_id in self.dispatch_path(target) {
             let node = &self.nodes[node_id.0];
@@ -565,7 +665,11 @@ impl DispatchTree {
         actions
     }
 
-    pub(crate) fn is_action_available(&self, action: &dyn Action, target: DispatchNodeId) -> bool {
+    pub(crate) fn is_action_available(
+        &self,
+        action: &dyn Action,
+        target: Option<DispatchNodeId>,
+    ) -> bool {
         for node_id in self.dispatch_path(target) {
             let node = &self.nodes[node_id.0];
             if node
@@ -593,10 +697,7 @@ impl DispatchTree {
         // methods, but this can't be done very cleanly since keymap must be borrowed.
         let keymap = self.keymap.borrow();
         keymap
-            .bindings_for_action(action)
-            .filter(|binding| {
-                Self::binding_matches_predicate_and_not_shadowed(&keymap, binding, context_stack)
-            })
+            .bindings_for_action_in_context(action, context_stack)
             .cloned()
             .collect()
     }
@@ -610,25 +711,9 @@ impl DispatchTree {
     ) -> Option<KeyBinding> {
         let keymap = self.keymap.borrow();
         keymap
-            .bindings_for_action(action)
-            .rev()
-            .find(|binding| {
-                Self::binding_matches_predicate_and_not_shadowed(&keymap, binding, context_stack)
-            })
+            .bindings_for_action_in_context(action, context_stack)
+            .next_back()
             .cloned()
-    }
-
-    fn binding_matches_predicate_and_not_shadowed(
-        keymap: &Keymap,
-        binding: &KeyBinding,
-        context_stack: &[KeyContext],
-    ) -> bool {
-        let (bindings, _) = keymap.bindings_for_input(&binding.keystrokes, context_stack);
-        if let Some(found) = bindings.iter().next() {
-            found.action.partial_eq(binding.action.as_ref())
-        } else {
-            false
-        }
     }
 
     pub(crate) fn bindings_for_input(
@@ -746,9 +831,13 @@ impl DispatchTree {
         (input, to_replay)
     }
 
-    pub(crate) fn dispatch_path(&self, target: DispatchNodeId) -> SmallVec<[DispatchNodeId; 32]> {
+    /// The path from the root to `target`; empty for no target, as before the first frame.
+    pub(crate) fn dispatch_path(
+        &self,
+        target: Option<DispatchNodeId>,
+    ) -> SmallVec<[DispatchNodeId; 32]> {
         let mut dispatch_path: SmallVec<[DispatchNodeId; 32]> = SmallVec::new();
-        let mut current_node_id = Some(target);
+        let mut current_node_id = target;
         while let Some(node_id) = current_node_id {
             dispatch_path.push(node_id);
             current_node_id = self.nodes.get(node_id.0).and_then(|node| node.parent);
@@ -810,9 +899,9 @@ impl DispatchTree {
         self.focusable_node_ids.get(&target).copied()
     }
 
-    pub(crate) fn root_node_id(&self) -> DispatchNodeId {
-        debug_assert!(!self.nodes.is_empty());
-        DispatchNodeId(0)
+    /// The root of the tree, or `None` before the first frame.
+    pub(crate) fn root_node_id(&self) -> Option<DispatchNodeId> {
+        (!self.nodes.is_empty()).then_some(DispatchNodeId(0))
     }
 
     pub(crate) fn active_node_id(&self) -> Option<DispatchNodeId> {
@@ -875,18 +964,21 @@ mod tests {
         let mut path: Vec<_> = tree.view_path_reversed(view(9)).collect();
         path.sort();
         assert_eq!(path, [1, 2, 3, 9, 9, 9].map(view));
+        tree.snapshot();
 
         tree.truncate(end);
         assert_eq!(
             tree.view_path_reversed(view(9)).collect::<Vec<_>>(),
             [9, 2, 9, 1].map(view)
         );
+        tree.snapshot();
         tree.truncate(2);
         assert!(!tree.has_shared_views());
         assert_eq!(
             tree.view_path_reversed(view(9)).collect::<Vec<_>>(),
             [9, 1].map(view)
         );
+        tree.snapshot();
     }
 
     struct PendingInputTestView {
@@ -1368,7 +1460,7 @@ mod tests {
         tree.set_key_context(KeyContext::parse("ContextB").unwrap());
         tree.pop_node();
 
-        let dispatch_path = tree.dispatch_path(node_id);
+        let dispatch_path = tree.dispatch_path(Some(node_id));
         let result = dispatch(&mut tree, SmallVec::new(), "space", &dispatch_path);
 
         assert_eq!(result.pending.len(), 1);
@@ -2575,6 +2667,97 @@ mod tests {
     }
 
     #[crate::test]
+    fn text_input_hides_cursor_until_mouse_motion(cx: &mut TestAppContext) {
+        use crate::{CursorHideMode, point, px};
+
+        let (test, cx) = cx.add_window_view(|_, cx| PendingTextInputTestView::new(cx));
+        test.update_in(cx, |test, window, cx| {
+            window.focus(&test.focus_handle, cx);
+            window.activate_window();
+        });
+        let mut platform = cx.test_window(cx.window_handle());
+        let mut handler = platform.take_input_handler().unwrap();
+        handler.replace_and_mark_text_in_range(None, "", None);
+        handler.replace_text_in_range(None, "");
+        assert!(cx.update(|_, cx| cx.is_cursor_visible()));
+
+        handler.replace_and_mark_text_in_range(None, "ni", Some(2..2));
+        platform.set_input_handler(handler);
+        assert!(!cx.update(|_, cx| cx.is_cursor_visible()));
+        test.update(cx, |test, _| assert_eq!(test.text.take(), "ni"));
+        cx.simulate_mouse_move(point(px(10.), px(10.)), None, Modifiers::default());
+        assert!(cx.update(|_, cx| cx.is_cursor_visible()));
+
+        let mut handler = platform.take_input_handler().unwrap();
+        handler.commit_text_on_pointer_press("ni");
+        test.update(cx, |test, _| assert_eq!(test.text.take(), "ni"));
+        assert!(cx.update(|_, cx| cx.is_cursor_visible()));
+        cx.update(|_, cx| cx.set_cursor_hide_mode(CursorHideMode::OnTyping));
+        handler.replace_text_in_range(None, "你");
+        platform.set_input_handler(handler);
+        assert!(!cx.update(|_, cx| cx.is_cursor_visible()));
+        cx.update(|window, cx| {
+            window.simulate_mouse_move(point(px(20.), px(20.)), cx);
+            assert!(cx.is_cursor_visible());
+            cx.set_cursor_hide_mode(CursorHideMode::Never);
+        });
+        let mut handler = platform.take_input_handler().unwrap();
+        handler.replace_and_mark_text_in_range(None, "a", None);
+        handler.replace_text_in_range(None, "b");
+        platform.set_input_handler(handler);
+        assert!(cx.update(|_, cx| cx.is_cursor_visible()));
+        test.update(cx, |test, _| assert_eq!(test.text.take(), "你ab"));
+    }
+
+    #[crate::test]
+    fn test_ime_shortcut_candidates(cx: &mut TestAppContext) {
+        let (test, cx) = cx.add_window_view(|_, cx| PendingTextInputTestView::new(cx));
+        test.update_in(cx, |test, window, cx| {
+            window.focus(&test.focus_handle, cx);
+            window.activate_window();
+            cx.bind_keys([
+                KeyBinding::new("alt-z", TestAction, Some("Terminal")),
+                KeyBinding::new("alt-shift-l", TestAction, Some("Terminal")),
+                KeyBinding::new("alt-o x", TestAction, Some("Terminal")),
+                KeyBinding::new("alt-a", TestAction, Some("Editor")),
+                KeyBinding::new("j", TestAction, Some("Terminal")),
+            ]);
+        });
+
+        let mut platform = cx.test_window(cx.window_handle());
+        for (key, character) in [
+            ("alt-z", "Ω"),
+            ("alt-shift-l", "Ò"),
+            ("alt-o", "ø"),
+            ("alt-a", "å"),
+            ("j", "j"),
+        ] {
+            let mut keystroke = Keystroke::parse(key).unwrap();
+            keystroke.key_char = Some(character.into());
+            let mut handler = platform.take_input_handler().unwrap();
+            let ime_first = handler.query_prefers_ime_for_keystroke(&keystroke);
+            if ime_first {
+                handler.replace_text_in_range(None, character);
+            }
+            platform.set_input_handler(handler);
+            if !ime_first {
+                assert!(
+                    platform.simulate_input(PlatformInput::KeyDown(KeyDownEvent {
+                        keystroke,
+                        is_held: false,
+                        prefer_character_input: false,
+                    }))
+                );
+            }
+        }
+        test.update(cx, |test, _| {
+            // The platform selected all five candidates, including the unmodified `j`.
+            assert_eq!(test.action_count.get(), 3);
+            assert_eq!(test.text.borrow().as_str(), "øå");
+        });
+    }
+
+    #[crate::test]
     fn test_input_handler_pending(cx: &mut TestAppContext) {
         cx.update(|cx| {
             cx.bind_keys([KeyBinding::new("ctrl-b", TestAction, Some("Terminal"))]);
@@ -2595,21 +2778,21 @@ mod tests {
 
         let prefers_ime_after_blur = {
             let mut platform_window = cx.test_window(cx.window_handle());
-            let mut input_handler = platform_window.take_input_handler();
+            let mut input_handler = platform_window.take_input_handler().unwrap();
             cx.update(|window, cx| {
                 window.blur(cx);
                 assert!(!window.has_pending_keystrokes());
                 assert!(window.pending_input_is_none());
             });
-            let prefers_ime = input_handler
-                .as_mut()
-                .map(|input_handler| input_handler.query_prefers_ime_for_printable_keys());
-            if let Some(input_handler) = input_handler {
-                platform_window.set_input_handler(input_handler);
-            }
+            // Until the next paint the platform can still have the old handler.
+            // It must not commit an Option character into the field that lost focus.
+            let option_key = Keystroke::parse("alt-z->Ω").unwrap();
+            assert!(!input_handler.query_prefers_ime_for_keystroke(&option_key));
+            let prefers_ime = input_handler.query_prefers_ime_for_printable_keys();
+            platform_window.set_input_handler(input_handler);
             prefers_ime
         };
-        assert_eq!(prefers_ime_after_blur, Some(true));
+        assert!(prefers_ime_after_blur);
         cx.update(|window, cx| window.focus(&focus_handle, cx));
 
         cx.simulate_keystrokes("ctrl-x");

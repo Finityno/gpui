@@ -3,7 +3,11 @@ import { render } from "astro:content";
 import ExampleGallery from "@/components/docs/ExampleGallery.astro";
 import DocsChapterLayout from "@/layouts/DocsChapterLayout.astro";
 import { docsChapters } from "@/lib/docs-markdown";
-import { chapterSegment, introductionChapter } from "@/lib/gpui-docs.mjs";
+import {
+  chapterSegment,
+  introductionChapter,
+  releaseNotesId,
+} from "@/lib/gpui-docs.mjs";
 
 export async function getStaticPaths() {
   return (await docsChapters()).map((entry) => ({
@@ -18,7 +22,9 @@ const title =
   entry.id === introductionChapter.id
     ? introductionChapter.title
     : entry.data.title;
-const source = `https://github.com/zed-industries/gpui/blob/main/docs/src/${entry.id}.md`;
+const path =
+  entry.id === releaseNotesId ? "RELEASE_NOTES.md" : `docs/src/${entry.id}.md`;
+const source = `https://github.com/zed-industries/gpui/blob/main/${path}`;
 ---
 
 <DocsChapterLayout

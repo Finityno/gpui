@@ -19,8 +19,6 @@ use std::{
 };
 use taffy::prelude::{TaffyGridLine, TaffyGridSpan};
 
-use crate::{App, DisplayId};
-
 /// Axis in a 2D cartesian space.
 #[derive(Copy, Clone, PartialEq, Eq, Serialize, Deserialize, Debug)]
 pub enum Axis {
@@ -736,39 +734,6 @@ pub fn bounds<T: Clone + Debug + Default + PartialEq>(
     Bounds { origin, size }
 }
 
-impl Bounds<Pixels> {
-    /// Generate a centered bounds for the given display or primary display if none is provided
-    pub fn centered(display_id: Option<DisplayId>, size: Size<Pixels>, cx: &App) -> Self {
-        let display = display_id
-            .and_then(|id| cx.find_display(id))
-            .or_else(|| cx.primary_display());
-
-        display
-            .map(|display| {
-                let visible_bounds = display.visible_bounds();
-                Bounds::centered_at(visible_bounds.center(), size.min(&visible_bounds.size))
-            })
-            .unwrap_or_else(|| Bounds {
-                origin: point(px(0.), px(0.)),
-                size,
-            })
-    }
-
-    /// Generate maximized bounds for the given display or primary display if none is provided
-    pub fn maximized(display_id: Option<DisplayId>, cx: &App) -> Self {
-        let display = display_id
-            .and_then(|id| cx.find_display(id))
-            .or_else(|| cx.primary_display());
-
-        display
-            .map(|display| display.bounds())
-            .unwrap_or_else(|| Bounds {
-                origin: point(px(0.), px(0.)),
-                size: size(px(1024.), px(768.)),
-            })
-    }
-}
-
 impl<T> Bounds<T>
 where
     T: Clone + Debug + Default + PartialEq,
@@ -963,6 +928,7 @@ where
     /// assert_eq!(bounds1.intersects(&bounds2), true); // Overlapping bounds
     /// assert_eq!(bounds1.intersects(&bounds3), false); // Non-overlapping bounds
     /// ```
+    #[inline]
     pub fn intersects(&self, other: &Bounds<T>) -> bool {
         let my_lower_right = self.bottom_right();
         let their_lower_right = other.bottom_right();
@@ -1141,6 +1107,7 @@ impl<T: PartialOrd + Add<T, Output = T> + Sub<Output = T> + Clone + Debug + Defa
     ///     size: Size { width: 5, height: 5 },
     /// });
     /// ```
+    #[inline]
     pub fn intersect(&self, other: &Self) -> Self {
         let upper_left = self.origin.max(&other.origin);
         let bottom_right = self
@@ -2666,7 +2633,7 @@ impl From<Pixels> for Corners<Pixels> {
     }
 }
 
-/// Represents an angle in Radians
+/// An angle in radians. See [`radians`], [`degrees`], [`gradians`] and [`turns`].
 #[derive(
     Clone,
     Copy,
@@ -2686,43 +2653,67 @@ impl From<Pixels> for Corners<Pixels> {
 #[repr(transparent)]
 pub struct Radians(pub f32);
 
-/// Create a `Radian` from a raw value
-pub fn radians(value: f32) -> Radians {
+/// Creates an angle in radians. One turn is 2π radians.
+pub const fn radians(value: f32) -> Radians {
     Radians(value)
 }
 
-/// A type representing a percentage value.
-#[derive(
-    Clone,
-    Copy,
-    Default,
-    Add,
-    AddAssign,
-    Sub,
-    SubAssign,
-    Neg,
-    Div,
-    DivAssign,
-    PartialEq,
-    Serialize,
-    Deserialize,
-    Debug,
-)]
-#[repr(transparent)]
-pub struct Percentage(pub f32);
-
-/// Generate a `Radian` from a percentage of a full circle.
-pub fn percentage(value: f32) -> Percentage {
-    debug_assert!(
-        (0.0..=1.0).contains(&value),
-        "Percentage must be between 0 and 1"
-    );
-    Percentage(value)
+/// Creates an angle in degrees. One turn is 360 degrees.
+pub const fn degrees(value: f32) -> Radians {
+    radians(value.to_radians())
 }
 
-impl From<Percentage> for Radians {
-    fn from(value: Percentage) -> Self {
-        radians(value.0 * std::f32::consts::PI * 2.0)
+/// Creates an angle in gradians. One turn is 400 gradians.
+pub const fn gradians(value: f32) -> Radians {
+    turns(value / 400.)
+}
+
+/// Creates an angle in turns, preserving negative and multiple revolutions.
+pub const fn turns(value: f32) -> Radians {
+    radians(value * std::f32::consts::TAU)
+}
+
+#[expect(deprecated)]
+pub(crate) mod legacy_angles {
+    use crate::{Radians, turns};
+    use derive_more::{Add, AddAssign, Div, DivAssign, Neg, Sub, SubAssign};
+    use serde::{Deserialize, Serialize};
+
+    /// A fraction of a full turn.
+    #[deprecated(since = "0.4.0", note = "use Radians and turns(value) instead")]
+    #[derive(
+        Clone,
+        Copy,
+        Default,
+        Add,
+        AddAssign,
+        Sub,
+        SubAssign,
+        Neg,
+        Div,
+        DivAssign,
+        PartialEq,
+        Serialize,
+        Deserialize,
+        Debug,
+    )]
+    #[repr(transparent)]
+    pub struct Percentage(pub f32);
+
+    /// Creates a fraction of a full turn between zero and one.
+    #[deprecated(since = "0.4.0", note = "use turns(value) instead")]
+    pub fn percentage(value: f32) -> Percentage {
+        debug_assert!(
+            (0.0..=1.0).contains(&value),
+            "Percentage must be between 0 and 1"
+        );
+        Percentage(value)
+    }
+
+    impl From<Percentage> for Radians {
+        fn from(value: Percentage) -> Self {
+            turns(value.0)
+        }
     }
 }
 
@@ -2759,7 +2750,6 @@ impl From<Percentage> for Radians {
     Neg,
     Div,
     DivAssign,
-    PartialEq,
     Serialize,
     Deserialize,
     JsonSchema,
@@ -2971,6 +2961,17 @@ impl Pixels {
     }
 }
 
+// Match canonical_float_bits: signed zeros compare equal, NaNs retain their bits.
+pub(crate) fn canonical_float_cmp(a: f32, b: f32) -> cmp::Ordering {
+    a.partial_cmp(&b).unwrap_or_else(|| a.total_cmp(&b))
+}
+
+impl PartialEq for Pixels {
+    fn eq(&self, other: &Self) -> bool {
+        canonical_float_bits(self.0) == canonical_float_bits(other.0)
+    }
+}
+
 impl Eq for Pixels {}
 
 impl PartialOrd for Pixels {
@@ -2981,9 +2982,7 @@ impl PartialOrd for Pixels {
 
 impl Ord for Pixels {
     fn cmp(&self, other: &Self) -> cmp::Ordering {
-        self.0
-            .partial_cmp(&other.0)
-            .unwrap_or_else(|| self.0.total_cmp(&other.0))
+        canonical_float_cmp(self.0, other.0)
     }
 }
 
@@ -3169,7 +3168,7 @@ impl From<usize> for DevicePixels {
 /// a single logical pixel may correspond to multiple physical pixels. By using `ScaledPixels`,
 /// dimensions and positions can be specified in a way that scales appropriately across different
 /// display resolutions.
-#[derive(Clone, Copy, Default, Add, AddAssign, Sub, SubAssign, Neg, Div, DivAssign, PartialEq)]
+#[derive(Clone, Copy, Default, Add, AddAssign, Sub, SubAssign, Neg, Div, DivAssign)]
 #[repr(transparent)]
 pub struct ScaledPixels(pub f32);
 
@@ -3207,6 +3206,12 @@ impl ScaledPixels {
     }
 }
 
+impl PartialEq for ScaledPixels {
+    fn eq(&self, other: &Self) -> bool {
+        canonical_float_bits(self.0) == canonical_float_bits(other.0)
+    }
+}
+
 impl Eq for ScaledPixels {}
 
 impl PartialOrd for ScaledPixels {
@@ -3219,7 +3224,7 @@ impl PartialOrd for ScaledPixels {
 // the derived `PartialEq` still treating NaN as unequal to itself.
 impl Ord for ScaledPixels {
     fn cmp(&self, other: &Self) -> cmp::Ordering {
-        self.0.total_cmp(&other.0)
+        canonical_float_cmp(self.0, other.0)
     }
 }
 
@@ -3337,16 +3342,11 @@ impl<'a> std::iter::Sum<&'a ScaledPixels> for ScaledPixels {
     }
 }
 
-/// Represents a length in rems, a unit based on the font-size of the window, which can be assigned with [`Window::set_rem_size`][set_rem_size].
+/// A multiple of [`Window::rem_size`](crate::Window::rem_size), which defaults to 16px.
 ///
-/// Rems are used for defining lengths that are scalable and consistent across different UI elements.
-/// The value of `1rem` is typically equal to the font-size of the root element (often the `<html>` element in browsers),
-/// making it a flexible unit that adapts to the user's text size preferences. In this framework, `rems` serve a similar
-/// purpose, allowing for scalable and accessible design that can adjust to different display settings or user preferences.
-///
-/// For example, if the root element's font-size is `16px`, then `1rem` equals `16px`. A length of `2rems` would then be `32px`.
-///
-/// [set_rem_size]: crate::Window::set_rem_size
+/// Unlike CSS, GPUI does not derive this size from the root element's font size.
+/// Set it for the window with [`Window::set_rem_size`](crate::Window::set_rem_size)
+/// or override it for a subtree with [`Window::with_rem_size`](crate::Window::with_rem_size).
 #[derive(Clone, Copy, Default, Add, Sub, Mul, Div, Neg, PartialEq)]
 pub struct Rems(pub f32);
 
@@ -3356,10 +3356,6 @@ impl Rems {
     /// Convert this Rem value to pixels.
     pub fn to_pixels(self, rem_size: Pixels) -> Pixels {
         self * rem_size
-    }
-    /// Convert from pixels to Rem
-    pub fn from_pixels(length: Pixels, window: &gpui::Window) -> Self {
-        Self(length / window.rem_size())
     }
 }
 
@@ -3403,10 +3399,8 @@ impl TryFrom<&'_ str> for Rems {
 
 /// Represents an absolute length in pixels or rems.
 ///
-/// `AbsoluteLength` can be either a fixed number of pixels, which is an absolute measurement not
-/// affected by the current font size, or a number of rems, which is relative to the font size of
-/// the root element. It is used for specifying dimensions that are either independent of or
-/// related to the typographic scale.
+/// Both units can be resolved without knowing the containing block's size
+/// or the current element's font size.
 #[derive(Clone, Copy, Neg, PartialEq)]
 pub enum AbsoluteLength {
     /// A length in pixels.
@@ -4072,6 +4066,17 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn angle_units_preserve_direction_and_revolutions() {
+        const QUARTER: Radians = radians(std::f32::consts::FRAC_PI_2);
+        const ANGLES: [Radians; 3] = [degrees(90.), gradians(100.), turns(0.25)];
+        assert_eq!(ANGLES, [QUARTER; 3]);
+        assert_eq!(degrees(-90.), -QUARTER);
+        assert_eq!(gradians(-100.), -QUARTER);
+        assert_eq!(turns(-0.25), -QUARTER);
+        assert_eq!(turns(2.5), radians(2.5 * std::f32::consts::TAU));
+    }
 
     #[test]
     fn fractional_percentages_round_trip() {

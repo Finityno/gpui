@@ -726,6 +726,9 @@ impl PrepaintStateIndex {
     fn shifted(&self, from: &Self, to: &Self) -> Self {
         PrepaintStateIndex {
             hitboxes_index: self.hitboxes_index - from.hitboxes_index + to.hitboxes_index,
+            native_view_hitboxes_index: self.native_view_hitboxes_index
+                - from.native_view_hitboxes_index
+                + to.native_view_hitboxes_index,
             tooltips_index: self.tooltips_index - from.tooltips_index + to.tooltips_index,
             deferred_draws_index: self.deferred_draws_index - from.deferred_draws_index
                 + to.deferred_draws_index,
@@ -749,6 +752,7 @@ impl PrepaintStateIndex {
 
     fn same_place(&self, other: &Self) -> bool {
         self.hitboxes_index == other.hitboxes_index
+            && self.native_view_hitboxes_index == other.native_view_hitboxes_index
             && self.tooltips_index == other.tooltips_index
             && self.deferred_draws_index == other.deferred_draws_index
             && self.positioned_states_index == other.positioned_states_index
@@ -2404,8 +2408,13 @@ pub(crate) fn describe_frame(window: &Window) -> Vec<String> {
             hitbox.behavior
         )
     }));
-    lines.extend(frame.window_control_hitboxes.iter().map(|(area, hitbox)| {
-        format!("window control {area:?} {:?}", rounded_pixels(hitbox.bounds))
+    lines.extend(frame.window_control_hitboxes.iter().map(|(area, id)| {
+        let bounds = frame
+            .hitboxes
+            .iter()
+            .find(|hitbox| hitbox.id == *id)
+            .map(|hitbox| rounded_pixels(hitbox.bounds));
+        format!("window control {area:?} {bounds:?}")
     }));
     if window.a11y.is_active() {
         lines.extend(super::a11y::replay::describe_a11y_tree(window));

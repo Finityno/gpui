@@ -28,6 +28,7 @@ pub(crate) const WM_GPUI_FORCE_UPDATE_WINDOW: u32 = WM_USER + 5;
 pub(crate) const WM_GPUI_KEYBOARD_LAYOUT_CHANGED: u32 = WM_USER + 6;
 pub(crate) const WM_GPUI_GPU_DEVICE_LOST: u32 = WM_USER + 7;
 pub(crate) const WM_GPUI_DISPLAYS_CHANGED: u32 = WM_USER + 10;
+pub(crate) const WM_GPUI_SHOW_WINDOW_MENU: u32 = WM_USER + 11;
 
 const SIZE_MOVE_LOOP_TIMER_ID: usize = 1;
 /// How long a window waits before trying a resize that failed twice again.
@@ -175,6 +176,7 @@ impl WindowsWindowInner {
             WM_GETOBJECT => self.handle_wm_getobject(wparam, lparam),
             WM_GPUI_CURSOR_STYLE_CHANGED
             | WM_GPUI_FORCE_UPDATE_WINDOW
+            | WM_GPUI_SHOW_WINDOW_MENU
             | WM_GPUI_GPU_DEVICE_LOST => self.handle_gpui_events(handle, msg, wparam, lparam),
             _ => None,
         };
@@ -1009,16 +1011,6 @@ impl WindowsWindowInner {
         // A frame deferred by the inactive-window cap is due once active.
         self.state.frame_request.expedite();
 
-        let events = self
-            .state
-            .a11y
-            .try_borrow_mut()
-            .ok()
-            .and_then(|mut a11y| a11y.as_mut()?.adapter.update_window_focus_state(activated));
-        if let Some(events) = events {
-            events.raise();
-        }
-
         let this = self.clone();
 
         if !activated {
@@ -1045,6 +1037,7 @@ impl WindowsWindowInner {
 
         self.executor
             .spawn(async move {
+                this.state.a11y.update_window_focus(activated);
                 if let Some(mut func) = this.state.callbacks.active_status_change.take() {
                     func(activated);
                     this.state.callbacks.active_status_change.set(Some(func));
@@ -1056,16 +1049,14 @@ impl WindowsWindowInner {
     }
 
     fn handle_wm_getobject(&self, wparam: WPARAM, lparam: LPARAM) -> Option<isize> {
-        let result = {
-            let mut a11y = self.state.a11y.borrow_mut();
-            let a11y = a11y.as_mut()?;
+        let result = self.state.a11y.with_adapter(|a11y| {
             a11y.adapter.handle_wm_getobject(
                 accesskit_windows::WPARAM(wparam.0),
                 accesskit_windows::LPARAM(lparam.0),
                 &mut a11y.activation_handler,
-            )?
-        };
-        // The borrow above must be dropped before calling `.into()`, because
+            )
+        })?;
+        // Release the adapter before calling `.into()`, because
         // it calls `UiaReturnRawElementProvider` which may send a nested
         // `WM_GETOBJECT` back into this window procedure.
         let lresult: accesskit_windows::LRESULT = result.into();
@@ -1379,6 +1370,8 @@ impl WindowsWindowInner {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> Option<isize> {
+        let show_menu =
+            button == MouseButton::Right && self.hide_title_bar && wparam.0 == HTCAPTION as usize;
         if let Some(mut func) = self.state.callbacks.input.take() {
             let scale_factor = self.state.scale_factor.get();
 
@@ -1393,13 +1386,17 @@ impl WindowsWindowInner {
                 modifiers: current_modifiers(),
                 click_count: 1,
             });
-            let handled = !func(input).propagate;
+            let result = func(input);
             self.state.callbacks.input.set(Some(func));
 
-            if handled {
+            if !result.propagate || (show_menu && result.default_prevented) {
                 return Some(0);
             }
-        } else {
+        }
+
+        if show_menu {
+            self.request_window_menu(lparam);
+            return Some(0);
         }
 
         let last_pressed = self.state.nc_button_pressed.take();
@@ -1598,10 +1595,63 @@ impl WindowsWindowInner {
             WM_GPUI_CURSOR_STYLE_CHANGED => self.handle_cursor_changed(lparam),
             WM_GPUI_FORCE_UPDATE_WINDOW => self.draw_window(handle, true),
             WM_GPUI_GPU_DEVICE_LOST => self.handle_device_lost(lparam),
+            WM_GPUI_SHOW_WINDOW_MENU => {
+                self.show_system_menu(handle, lparam);
+                Some(0)
+            }
             _ => unreachable!(),
         }
     }
 
+    fn show_system_menu(&self, handle: HWND, screen_position: LPARAM) {
+        // SAFETY: `handle` is this window, alive while it handles its own message.
+        let shown = unsafe { IsWindowVisible(handle).as_bool() && !IsIconic(handle).as_bool() };
+        if self.state.is_fullscreen() || !shown {
+            return;
+        }
+        let maximized = self.state.is_maximized();
+        // SAFETY: The menu belongs to this window and no pointers cross the message loop.
+        unsafe {
+            let menu = GetSystemMenu(handle, false);
+            if menu.is_invalid() {
+                return;
+            }
+            // Unlike Alt+Space, TrackPopupMenu doesn't update the system commands.
+            for (command, enabled) in [
+                (SC_RESTORE, maximized),
+                (SC_MOVE, self.is_movable && !maximized),
+                (SC_SIZE, self.is_resizable && !maximized),
+                (SC_MINIMIZE, self.is_minimizable),
+                (SC_MAXIMIZE, self.is_resizable && !maximized),
+            ] {
+                let state = if enabled {
+                    MF_ENABLED
+                } else {
+                    MF_GRAYED | MF_DISABLED
+                };
+                let _ = EnableMenuItem(menu, command, MF_BYCOMMAND | state);
+            }
+            SetMenuDefaultItem(menu, SC_CLOSE, 0).log_err();
+            let command = TrackPopupMenu(
+                menu,
+                TPM_RETURNCMD | TPM_RIGHTBUTTON,
+                screen_position.signed_loword().into(),
+                screen_position.signed_hiword().into(),
+                None,
+                handle,
+                None,
+            );
+            if command.0 != 0 && !self.destroyed.get() {
+                PostMessageW(
+                    Some(handle),
+                    WM_SYSCOMMAND,
+                    WPARAM(command.0 as usize),
+                    LPARAM(0),
+                )
+                .log_err();
+            }
+        }
+    }
     fn handle_device_lost(&self, lparam: LPARAM) -> Option<isize> {
         if lparam.0 == 0 {
             return None;

@@ -8,8 +8,8 @@ use gpui::{
     FontWeight, HighlightStyle, Hsla, InteractiveElement as _, IntoElement, ListAlignment,
     ListOffset, ListState, ParentElement as _, Render, SharedString,
     StatefulInteractiveElement as _, Styled as _, StyledText, Transformation,
-    UniformListScrollHandle, Window, anchored, div, ease_in_out, list, percentage, point, px, size,
-    svg, uniform_list,
+    UniformListScrollHandle, Window, anchored, div, ease_in_out, list, point, px, size,
+    svg, turns, uniform_list,
 };
 
 use gpui::prelude::FluentBuilder as _;
@@ -1004,9 +1004,8 @@ pub(crate) fn animation_frames() -> SceneSpec {
                                         "rotate",
                                         Animation::new(duration),
                                         |icon, delta| {
-                                            icon.with_transformation(Transformation::rotate(
-                                                percentage(delta),
-                                            ))
+                                            let rotation = Transformation::rotate(turns(delta));
+                                            icon.with_transformation(rotation)
                                         },
                                     ),
                             )

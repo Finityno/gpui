@@ -503,8 +503,7 @@ impl<E: Element> Drawable<E> {
                             let scale = window.scale_factor();
                             node.set_bounds(a11y_device_rect(bounds, scale));
                             self.element.write_a11y_info(&mut node);
-                            window.a11y.node_bounds.insert(node_id, bounds);
-                            pushed_a11y_node = window.a11y.nodes.push(node_id, node);
+                            pushed_a11y_node = window.a11y.push_node(node_id, node, bounds);
                             #[cfg(debug_assertions)]
                             if pushed_a11y_node {
                                 let view = window
@@ -527,18 +526,19 @@ impl<E: Element> Drawable<E> {
                     }
                 }
 
-                let node_id = window.next_frame.dispatch_tree.push_node();
-                let prepaint_scope = window.layout_keys.enter_prepaint_scope(layout_key);
-                let mut prepaint = self.element.prepaint(
-                    global_id.as_ref(),
-                    inspector_id.as_ref(),
-                    bounds,
-                    &mut request_layout,
-                    window,
-                    cx,
-                );
-                window.layout_keys.exit_prepaint_scope(prepaint_scope);
-                window.next_frame.dispatch_tree.pop_node();
+                let (node_id, mut prepaint) = window.prepaint_dispatch_node(|window| {
+                    let prepaint_scope = window.layout_keys.enter_prepaint_scope(layout_key);
+                    let prepaint = self.element.prepaint(
+                        global_id.as_ref(),
+                        inspector_id.as_ref(),
+                        bounds,
+                        &mut request_layout,
+                        window,
+                        cx,
+                    );
+                    window.layout_keys.exit_prepaint_scope(prepaint_scope);
+                    prepaint
+                });
 
                 if pushed_a11y_node {
                     if let Some(global_id) = global_id.as_ref() {
@@ -605,16 +605,17 @@ impl<E: Element> Drawable<E> {
                     debug_assert_eq!(&**global_id.as_ref().unwrap(), &*window.element_id_stack);
                 }
 
-                window.next_frame.dispatch_tree.set_active_node(node_id);
-                self.element.paint(
-                    global_id.as_ref(),
-                    inspector_id.as_ref(),
-                    bounds,
-                    &mut request_layout,
-                    &mut prepaint,
-                    window,
-                    cx,
-                );
+                window.paint_dispatch_node(node_id, |window| {
+                    self.element.paint(
+                        global_id.as_ref(),
+                        inspector_id.as_ref(),
+                        bounds,
+                        &mut request_layout,
+                        &mut prepaint,
+                        window,
+                        cx,
+                    );
+                });
 
                 if global_id.is_some() {
                     window.element_id_stack.pop();
@@ -780,15 +781,7 @@ impl AnyElement {
     /// Prepares the element to be painted by storing its bounds, giving it a chance to draw hitboxes and
     /// request autoscroll before the final paint pass is confirmed.
     pub fn prepaint(&mut self, window: &mut Window, cx: &mut App) -> Option<FocusHandle> {
-        let focus_assigned = window.next_frame.focus.is_some();
-
-        self.0.prepaint(window, cx);
-
-        if !focus_assigned && let Some(focus_id) = window.next_frame.focus {
-            return FocusHandle::for_id(focus_id, &cx.focus_handles);
-        }
-
-        None
+        window.prepaint_and_find_focus(cx, |window, cx| self.0.prepaint(window, cx))
     }
 
     /// Paints the element stored in this `AnyElement`.
@@ -1183,7 +1176,10 @@ mod global_element_id_tests {
 #[cfg(test)]
 mod a11y_rect_tests {
     use super::*;
-    use crate::{point, px, size};
+    use crate::{
+        Context, InteractiveElement as _, Render, StatefulInteractiveElement as _, Styled as _,
+        TestAppContext, div, point, px, size,
+    };
 
     #[test]
     fn edge_a_hair_under_a_device_pixel_rounds_to_it() {
@@ -1215,5 +1211,50 @@ mod a11y_rect_tests {
             2.,
         );
         assert_eq!((rect.x0, rect.y0, rect.x1, rect.y1), (20., 40., 220., 140.));
+    }
+
+    /// A button placed and sized at `logical`. When `logical` times the scale lands a hair
+    /// under a device pixel in f32, the left, right and bottom edges do too.
+    struct HairUnderEdges {
+        logical: f32,
+    }
+
+    impl Render for HairUnderEdges {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().child(
+                div()
+                    .id("edge")
+                    .role(accesskit::Role::Button)
+                    .ml(px(self.logical))
+                    .w(px(self.logical))
+                    .h(px(self.logical)),
+            )
+        }
+    }
+
+    #[crate::test]
+    fn a11y_node_edges_round_to_device_pixels(cx: &mut TestAppContext) {
+        // 786 / 2.625 is one of the device pixels whose nearest f32 multiplies back below it.
+        let logical = 786.0_f32 / 2.625;
+        let (_, cx) = cx.add_window_view(|_, _| HairUnderEdges { logical });
+        cx.simulate_scale_factor_change(2.625);
+        cx.simulate_accessibility_activation();
+        cx.update(|window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+
+            let update = window.last_a11y_tree_update().unwrap();
+            let (_, node) = update
+                .nodes
+                .iter()
+                .find(|(_, node)| node.role() == accesskit::Role::Button)
+                .unwrap();
+            let rect = node.bounds().unwrap();
+            // Left edge 786, right edge 2 * 786, top 0, bottom 786, in device pixels.
+            assert_eq!(
+                (rect.x0, rect.y0, rect.x1, rect.y1),
+                (786., 0., 1572., 786.)
+            );
+        });
     }
 }

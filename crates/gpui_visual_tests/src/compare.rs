@@ -21,7 +21,7 @@ use std::{
 
 use anyhow::{Context as _, Result, bail};
 use image::{Rgba, RgbaImage};
-use serde::Serialize;
+use serde::{Serialize, Serializer};
 
 use crate::{Manifest, Platform, Runner};
 
@@ -362,13 +362,50 @@ impl Finding {
     }
 }
 
+/// How much two platforms' images differ, by image file.
+#[derive(Debug, Clone, Serialize)]
+pub struct PlatformPair {
+    pub platforms: (PlatformName, PlatformName),
+    pub images: BTreeMap<String, Shares>,
+}
+
+/// The share of pixels that differ between two platforms' images, from 0 to 1.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct Shares {
+    pub baseline: f64,
+    pub current: f64,
+}
+
 /// The result of [`compare_render_sets`].
 #[derive(Debug, Clone, Serialize)]
 pub struct Report {
     pub thresholds: Thresholds,
     pub baseline: BTreeMap<PlatformName, SetSummary>,
     pub current: BTreeMap<PlatformName, SetSummary>,
+    /// Serialized with a `failure` field that says whether each fails the comparison.
+    #[serde(serialize_with = "serialize_findings")]
     pub findings: Vec<Finding>,
+    /// Every pair of platforms that both the baseline and today's images have, including the
+    /// images whose share didn't change enough to be a finding.
+    pub platform_pairs: Vec<PlatformPair>,
+}
+
+/// A [`Finding`] as `report.json` has it, with whether it fails the comparison.
+#[derive(Serialize)]
+struct SerializedFinding<'a> {
+    failure: bool,
+    #[serde(flatten)]
+    finding: &'a Finding,
+}
+
+fn serialize_findings<S: Serializer>(
+    findings: &[Finding],
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.collect_seq(findings.iter().map(|finding| SerializedFinding {
+        failure: finding.is_failure(),
+        finding,
+    }))
 }
 
 /// How many rows each table in [`Report::to_markdown`] shows.
@@ -393,7 +430,7 @@ impl Report {
             .filter(|finding| !finding.is_failure())
             .collect();
         if self.baseline.is_empty() {
-            markdown.push_str("There is no baseline yet, so these images become it.\n\n");
+            markdown.push_str("No baseline was available for comparison.\n\n");
         } else if failures.is_empty() {
             markdown.push_str("Nothing differs from the baseline.\n\n");
         } else {
@@ -512,9 +549,10 @@ pub fn compare_render_sets(
         .keys()
         .filter(|platform| baseline_sets.contains_key(*platform))
         .collect();
+    let mut platform_pairs = Vec::new();
     for (index, first) in platforms.iter().enumerate() {
         for second in &platforms[index + 1..] {
-            compare_platforms(
+            let pair = compare_platforms(
                 (first, second),
                 (&baseline_sets[*first], &baseline_sets[*second]),
                 (&current_sets[*first], &current_sets[*second]),
@@ -522,6 +560,7 @@ pub fn compare_render_sets(
                 thresholds,
                 &mut findings,
             )?;
+            platform_pairs.push(pair);
         }
     }
 
@@ -530,6 +569,7 @@ pub fn compare_render_sets(
         baseline: summarize(&baseline_sets),
         current: summarize(&current_sets),
         findings,
+        platform_pairs,
     })
 }
 
@@ -618,7 +658,7 @@ fn compare_platforms(
     out: &Path,
     thresholds: Thresholds,
     findings: &mut Vec<Finding>,
-) -> Result<()> {
+) -> Result<PlatformPair> {
     let baseline_files: BTreeSet<&str> = first_baseline
         .files()
         .intersection(&second_baseline.files())
@@ -631,6 +671,7 @@ fn compare_platforms(
         .filter(|file| baseline_files.contains(file))
         .collect();
     let directory = PathBuf::from(format!("{first}-{second}"));
+    let mut shares = BTreeMap::new();
     for file in files {
         let first_image = first_current.image(file)?;
         let second_image = second_current.image(file)?;
@@ -642,6 +683,13 @@ fn compare_platforms(
         );
         let current_share = share(&current);
         let baseline_share = share(&baseline);
+        shares.insert(
+            file.to_string(),
+            Shares {
+                baseline: baseline_share,
+                current: current_share,
+            },
+        );
         let platforms = (first.clone(), second.clone());
         if current_share > baseline_share + thresholds.cross_platform_margin {
             let mut images: Vec<(&str, &RgbaImage)> = vec![
@@ -671,7 +719,10 @@ fn compare_platforms(
             });
         }
     }
-    Ok(())
+    Ok(PlatformPair {
+        platforms: (first.clone(), second.clone()),
+        images: shares,
+    })
 }
 
 /// `count` and `noun`, with `noun` in the plural unless `count` is 1.

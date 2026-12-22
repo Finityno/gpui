@@ -3,9 +3,9 @@
 #
 # Takes crate directories under `crates/`, as `ci-changes.sh` reports them in
 # `test_crates`, and selects those crates and every workspace crate that
-# depends on them through normal or build dependencies. Crates that only
-# dev-depend on them are left out: Clippy still compiles their tests, and the
-# merge queue runs the whole workspace. Without arguments, or when no
+# depends on them through normal or build dependencies. The merge queue
+# also tests direct dev-dependents of those crates: dev-dependencies affect
+# tests but do not propagate to consumers. Without arguments, or when no
 # directory names a workspace crate, selects the whole workspace.
 #
 # `gpui_visual_tests` is never selected: its tests render every scene, which
@@ -25,11 +25,16 @@ packages=$(cargo metadata --locked --no-deps --format-version 1 |
             name,
             dir: (.manifest_path | [splits("[/\\\\]")] | .[-2]),
             deps: [.dependencies[] | select(.kind != "dev") | .name],
+            dev: [.dependencies[] | select(.kind == "dev") | .name],
         }] as $packages
         | def dependents($names):
             ($names + [$packages[] | select(any(.deps[]; IN($names[]))) | .name] | unique) as $next
             | if $next == $names then $names else dependents($next) end;
         dependents([$packages[] | select(IN(.dir; $ARGS.positional[])) | .name] | unique)
+        | if env.GITHUB_EVENT_NAME == "merge_group" then
+            . as $affected
+            | (. + [$packages[] | select(any(.dev[]; IN($affected[]))) | .name] | unique)
+          else . end
         | map(select(. != "gpui_visual_tests") | "-p \(.)")
         | join(" ")
     ' "$@")

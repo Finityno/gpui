@@ -127,7 +127,7 @@ pub(crate) struct WindowsWindowState {
     fullscreen: Cell<Option<StyleAndBounds>>,
     initial_placement: Cell<Option<WindowOpenStatus>>,
     hwnd: HWND,
-    pub(crate) a11y: RefCell<Option<A11yState>>,
+    pub(crate) a11y: A11yState,
     pub mouse_position: Cell<Point<Pixels>>,
 }
 
@@ -246,7 +246,7 @@ impl WindowsWindowState {
             invalidate_devices,
             draw_coordinator,
             direct_manipulation,
-            a11y: RefCell::new(None),
+            a11y: A11yState::default(),
             mouse_position: Cell::new(Point::default()),
         })
     }
@@ -365,6 +365,20 @@ impl WindowsWindowInner {
             parent_hwnd: context.parent_hwnd,
             windows_build_number: context.windows_build_number,
         }))
+    }
+
+    pub(crate) fn request_window_menu(&self, screen_position: LPARAM) {
+        // TrackPopupMenu pumps messages. Start it outside the GPUI update that requested it.
+        // SAFETY: The message carries only the window token and signed screen coordinates.
+        unsafe {
+            PostMessageW(
+                Some(self.hwnd),
+                WM_GPUI_SHOW_WINDOW_MENU,
+                WPARAM(self.validation_number),
+                screen_position,
+            )
+        }
+        .log_err();
     }
 
     fn toggle_fullscreen(self: &Rc<Self>) {
@@ -953,7 +967,7 @@ impl PlatformWindow for WindowsWindow {
                     let mut config = TASKDIALOGCONFIG::default();
                     config.cbSize = std::mem::size_of::<TASKDIALOGCONFIG>() as _;
                     config.hwndParent = handle;
-                    config.dwFlags = TDF_ALLOW_DIALOG_CANCELLATION;
+                    config.dwFlags = TDF_ALLOW_DIALOG_CANCELLATION | TDF_SIZE_TO_CONTENT;
                     let title;
                     let main_icon;
                     match level {
@@ -1121,6 +1135,19 @@ impl PlatformWindow for WindowsWindow {
 
     fn is_subpixel_rendering_supported(&self) -> bool {
         true
+    }
+
+    fn get_title(&self) -> String {
+        // SAFETY: This window owns a live HWND on the calling thread.
+        let length = unsafe { GetWindowTextLengthW(self.0.hwnd) };
+        if length == 0 {
+            return String::new();
+        }
+        let mut title = vec![0; length as usize + 1];
+        // SAFETY: The slice includes space for the terminator. Windows writes
+        // at most the slice length and does not retain the buffer.
+        let written = unsafe { GetWindowTextW(self.0.hwnd, &mut title) };
+        String::from_utf16_lossy(&title[..written as usize])
     }
 
     fn set_title(&mut self, title: &str) {
@@ -1325,7 +1352,7 @@ impl PlatformWindow for WindowsWindow {
     }
 
     #[cfg(feature = "test-support")]
-    fn render_to_image(&self, scene: &Scene) -> anyhow::Result<image::RgbaImage> {
+    fn render_to_image(&self, scene: &Scene) -> anyhow::Result<gpui::BgraImage> {
         self.state
             .renderer
             .borrow_mut()
@@ -1378,6 +1405,19 @@ impl PlatformWindow for WindowsWindow {
         self.0.update_ime_position(self.0.hwnd, caret_position);
     }
 
+    fn show_window_menu(&self, position: Point<Pixels>) {
+        let position = position.scale(self.scale_factor());
+        let mut screen = POINT {
+            x: position.x.as_f32().round() as i32,
+            y: position.y.as_f32().round() as i32,
+        };
+        // SAFETY: The window is alive and screen is a writable client point.
+        if unsafe { ClientToScreen(self.hwnd, &mut screen) }.as_bool() {
+            let packed = (screen.y as u32) << 16 | screen.x as u16 as u32;
+            self.request_window_menu(LPARAM(packed as isize));
+        }
+    }
+
     fn play_system_bell(&self) {
         // MB_OK: The sound specified as the Windows Default Beep sound.
         let _ = unsafe { MessageBeep(MB_OK) };
@@ -1397,23 +1437,21 @@ impl PlatformWindow for WindowsWindow {
             callback: callbacks.activation,
         };
 
-        *self.state.a11y.borrow_mut() = Some(A11yState {
+        *self.state.a11y.adapter.borrow_mut() = Some(A11yAdapter {
             adapter,
             activation_handler,
         });
     }
 
     fn a11y_tree_update(&self, tree_update: accesskit::TreeUpdate) {
-        let events = {
-            let mut a11y = self.state.a11y.borrow_mut();
-            a11y.as_mut()
-                .and_then(|a11y| a11y.adapter.update_if_active(|| tree_update))
-        };
-        // The borrow must be dropped before raising events, because
+        let events = self
+            .state
+            .a11y
+            .with_adapter(|a11y| a11y.adapter.update_if_active(|| tree_update));
+        // Release the adapter before raising events, because
         // `events.raise()` calls `UiaRaiseAutomationPropertyChangedEvent`
         // which may send a nested `WM_GETOBJECT` back into this window
-        // procedure, re-entering `handle_wm_getobject` which also borrows
-        // `self.state.a11y`.
+        // procedure, re-entering `handle_wm_getobject` which also needs the adapter.
         if let Some(events) = events {
             events.raise();
         }
@@ -1424,7 +1462,55 @@ impl PlatformWindow for WindowsWindow {
     }
 }
 
+#[derive(Default)]
 pub(crate) struct A11yState {
+    adapter: RefCell<Option<A11yAdapter>>,
+    pending_focus: Cell<Option<bool>>,
+}
+
+impl A11yState {
+    pub(crate) fn with_adapter<T>(
+        &self,
+        f: impl FnOnce(&mut A11yAdapter) -> Option<T>,
+    ) -> Option<T> {
+        let result = self.adapter.borrow_mut().as_mut().and_then(f);
+        self.flush_pending_focus();
+        result
+    }
+
+    #[cfg(all(test, feature = "d3d11"))]
+    pub(crate) fn hold_adapter(&self) -> impl Drop + '_ {
+        let adapter = self.adapter.borrow_mut();
+        gpui_util::defer(move || {
+            drop(adapter);
+            self.flush_pending_focus();
+        })
+    }
+
+    fn flush_pending_focus(&self) {
+        if let Some(focused) = self.pending_focus.take() {
+            self.update_window_focus(focused);
+        }
+    }
+
+    pub(crate) fn update_window_focus(&self, focused: bool) {
+        // A nested message loop can run the activation task while AccessKit is still
+        // building the tree. The outer borrow will apply the latest focus on return.
+        let Ok(mut adapter) = self.adapter.try_borrow_mut() else {
+            self.pending_focus.set(Some(focused));
+            return;
+        };
+        let events = adapter
+            .as_mut()
+            .and_then(|a11y| a11y.adapter.update_window_focus_state(focused));
+        drop(adapter);
+        if let Some(events) = events {
+            events.raise();
+        }
+    }
+}
+
+pub(crate) struct A11yAdapter {
     pub(crate) adapter: accesskit_windows::Adapter,
     pub(crate) activation_handler: A11yActivationHandler,
 }
