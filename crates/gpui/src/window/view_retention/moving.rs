@@ -47,10 +47,9 @@
 //! it asks for such a frame once views stop moving, so that state outside
 //! the frame they wrote their position into catches up.
 
-use super::{GroupRead, HoverRead, ViewContext, ViewRecord};
-use crate::{App, Bounds, ContentMask, Hitbox, HitboxId, Pixels, Point, ScaledPixels, SharedString, Window, scene::SceneMove, window::MouseListener};
+use super::{ViewContext, ViewRecord};
+use crate::{App, Bounds, ContentMask, Hitbox, Pixels, Point, ScaledPixels, Window, scene::SceneMove};
 use gpui_util::ResultExt;
-use smallvec::SmallVec;
 use std::{rc::Rc, time::Duration};
 
 /// How long after the last frame that drew a view moved the views drawn
@@ -75,85 +74,12 @@ pub(crate) trait PositionedState {
 /// pushed move with it and the edges of the mask around it are the new
 /// mask's; an edge that is both, by chance, is taken for the mask around
 /// the view, which clips nothing the view drew (it lies inside that mask).
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct ViewMove {
     pub(crate) delta: Point<Pixels>,
     pub(crate) old_outer: ContentMask<Pixels>,
     pub(crate) new_outer: ContentMask<Pixels>,
     pub(crate) inherited_clip_depth: usize,
-    /// The hitboxes of the group containers around it that were built since,
-    /// then and now; see [`GroupMoves`].
-    pub(crate) groups: GroupMoves,
-}
-
-/// The hitboxes of group containers around a view drawn moved that were built
-/// again, as they were when it was built and as they are now: what it copies
-/// that asks whether its group is hovered asks the container drawn now.
-#[derive(Clone, Debug, Default)]
-pub(crate) struct GroupMoves(Option<Rc<[(HitboxId, HitboxId)]>>);
-
-impl GroupMoves {
-    pub(crate) fn hitbox(&self, hitbox: HitboxId) -> HitboxId {
-        self.0
-            .iter()
-            .flat_map(|groups| groups.iter())
-            .find_map(|&(old, new)| (old == hitbox).then_some(new))
-            .unwrap_or(hitbox)
-    }
-
-    pub(super) fn is_empty(&self) -> bool {
-        self.0.is_none()
-    }
-
-    pub(super) fn hovers(&self, hovers: &Rc<[HoverRead]>) -> Rc<[HoverRead]> {
-        if self.is_empty() || !hovers.iter().any(|hover| self.hitbox(hover.hitbox) != hover.hitbox) {
-            return hovers.clone();
-        }
-        hovers
-            .iter()
-            .map(|hover| HoverRead { hitbox: self.hitbox(hover.hitbox), ..*hover })
-            .collect()
-    }
-
-    pub(super) fn reads(&self, reads: &Rc<[GroupRead]>) -> Rc<[GroupRead]> {
-        if self.is_empty() {
-            return reads.clone();
-        }
-        reads
-            .iter()
-            .map(|read| GroupRead {
-                name: read.name.clone(),
-                hitbox: read.hitbox.map(|hitbox| self.hitbox(hitbox)),
-            })
-            .collect()
-    }
-
-    pub(super) fn inherited(
-        &self,
-        groups: &Rc<[(SharedString, HitboxId)]>,
-    ) -> Rc<[(SharedString, HitboxId)]> {
-        if self.is_empty() {
-            return groups.clone();
-        }
-        groups
-            .iter()
-            .map(|(name, hitbox)| (name.clone(), self.hitbox(*hitbox)))
-            .collect()
-    }
-
-    /// Points a listener copied along at the group container drawn now.
-    pub(crate) fn listener(&self, listener: &mut MouseListener) {
-        if self.is_empty() {
-            return;
-        }
-        match listener {
-            MouseListener::Any(_) => {}
-            MouseListener::Hover(listener) => listener.hitbox = self.hitbox(listener.hitbox),
-            MouseListener::Active(listener) => {
-                listener.group_hitbox = listener.group_hitbox.map(|hitbox| self.hitbox(hitbox));
-            }
-        }
-    }
 }
 
 impl ViewMove {
@@ -484,13 +410,14 @@ impl Window {
             Some(MoveRefusal::GlassModeChanged)
         } else if context.text_style != self.text_style() {
             Some(MoveRefusal::TextStyleChanged)
+        } else if !self.groups_unchanged(record) {
+            Some(MoveRefusal::GroupsChanged)
         } else {
             None
         };
         if let Some(refusal) = refusal {
             return Err(refusal);
         }
-        let groups = self.moved_groups(record).ok_or(MoveRefusal::GroupsChanged)?;
         let delta = bounds.origin - context.bounds.origin;
         let scale_factor = self.scale_factor();
         let scaled = delta.scale(scale_factor);
@@ -580,7 +507,6 @@ impl Window {
                     old_outer: context.content_mask,
                     new_outer: mask,
                     inherited_clip_depth: self.rounded_clip.as_ref().map_or(0, |clip| clip.depth()),
-                    groups: GroupMoves::default(),
                 };
                 let mut refusal = None;
                 for hover in record.hovers.iter() {
@@ -641,7 +567,6 @@ impl Window {
                 old_outer: context.content_mask,
                 new_outer: mask,
                 inherited_clip_depth: self.rounded_clip.as_ref().map_or(0, |clip| clip.depth()),
-                groups,
             });
         }
         let hitboxes_clipped_inside = frame.hitboxes
@@ -671,62 +596,7 @@ impl Window {
             old_outer: context.content_mask,
             new_outer: mask,
             inherited_clip_depth: self.rounded_clip.as_ref().map_or(0, |clip| clip.depth()),
-            groups,
         })
-    }
-
-    /// The group containers around the view `record` stands for that were
-    /// built since it was, matched by name with the ones drawn now, or `None`
-    /// if the view would be drawn otherwise in them: it found a container
-    /// that is gone, or did not find one that is there, or the pointer is or
-    /// was over one whose hover it was drawn by.
-    fn moved_groups(&self, record: &ViewRecord) -> Option<GroupMoves> {
-        if self.groups_unchanged(record) {
-            return Some(GroupMoves::default());
-        }
-        if !self.view_retention.group_moves_enabled {
-            return None;
-        }
-        let current = &self.view_retention.prepaint_groups;
-        let mut moves: SmallVec<[(HitboxId, HitboxId); 4]> = SmallVec::new();
-        for read in record.groups.iter() {
-            let now = current.top(&read.name);
-            if now == read.hitbox {
-                continue;
-            }
-            let (Some(old), Some(new)) = (read.hitbox, now) else {
-                return None;
-            };
-            if moves.iter().any(|&(from, to)| from == old && to != new) {
-                return None;
-            }
-            let was_hovered = record
-                .hovers
-                .iter()
-                .any(|hover| hover.hitbox == old && hover.hovered);
-            let under_pointer = self
-                .next_frame
-                .hitboxes
-                .iter()
-                .rev()
-                .find(|hitbox| hitbox.id == new)
-                .is_none_or(|hitbox| hitbox_contains(hitbox, self.mouse_position));
-            if was_hovered || under_pointer {
-                return None;
-            }
-            moves.push((old, new));
-        }
-        // Containers around it that it did not ask for are found by a view
-        // built inside it later on its own.
-        for (name, old) in record.inherited_groups.iter() {
-            if let Some(new) = current.top(name)
-                && new != *old
-                && !moves.iter().any(|(from, _)| from == old)
-            {
-                moves.push((*old, new));
-            }
-        }
-        Some(GroupMoves(Some(moves.as_slice().into())))
     }
 
     /// Draws a frame in which every view drawn moved since it was last built

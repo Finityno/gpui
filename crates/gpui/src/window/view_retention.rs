@@ -61,6 +61,8 @@ mod scenario_tests;
 mod rounded_clip_tests;
 #[cfg(test)]
 mod list_rows_tests;
+#[cfg(test)]
+mod item_tests;
 
 use super::{ArenaClearNeeded, PaintIndex, PrepaintStateIndex, Window};
 use crate::{
@@ -557,8 +559,6 @@ pub(crate) struct ViewRetention {
     /// one was drawn moved in this frame, and the task asking for a frame
     /// that settles them once they stop moving. See [`moving`].
     pub(crate) moves_enabled: bool,
-    /// Whether a view may be drawn moved in group containers built since.
-    pub(crate) group_moves_enabled: bool,
     /// Whether each thing being built now is built only for being somewhere
     /// else than it was, innermost last; see [`list_rows::RecordedItems`].
     pub(crate) build_scopes: Vec<bool>,
@@ -612,7 +612,6 @@ impl ViewRetention {
             frames_since_verification: 0,
             verification_interval: verification_interval(),
             moves_enabled: moves_from_environment(),
-            group_moves_enabled: list_rows::from_environment("GPUI_GROUP_MOVES"),
             build_scopes: Vec::new(),
             splices_enabled: splices_from_environment(),
             mask_reads: Default::default(),
@@ -1503,7 +1502,6 @@ impl Window {
         moved: Option<ViewMove>,
         cx: &mut App,
     ) -> usize {
-        let group_moves = moved.as_ref().map(|moved| moved.groups.clone()).unwrap_or_default();
         let (prepaint_range, dependencies, hovers) = {
             let records = &self.rendered_frame.retained_views.records;
             let record = &records[previous];
@@ -1527,7 +1525,7 @@ impl Window {
             (
                 record.prepaint_range.clone(),
                 record.dependencies.clone(),
-                group_moves.hovers(&record.hovers),
+                record.hovers.clone(),
             )
         };
         let hovers_start = self.view_retention.hovers.len();
@@ -1606,23 +1604,23 @@ impl Window {
                 dependencies: record.dependencies.written_up_to(writes_now),
                 own_dependencies: record.own_dependencies.written_up_to(writes_now),
                 prepaint_dependencies: record.prepaint_dependencies.written_up_to(writes_now),
-                hovers: group_moves.hovers(&record.hovers),
-                own_hovers: group_moves.hovers(&record.own_hovers),
-                groups: group_moves.reads(&record.groups),
+                hovers: record.hovers.clone(),
+                own_hovers: record.own_hovers.clone(),
+                groups: record.groups.clone(),
                 fresh_hitboxes: 0..0,
                 prepaint_layout_keys: record.prepaint_layout_keys.clone(),
                 layout: record.layout.clone(),
                 unsettled: record.unsettled || moved.is_some(),
                 stays_put: record.stays_put,
                 read_mask: record.read_mask,
-                moved: if index == previous { moved.clone() } else { None },
+                moved: if index == previous { moved } else { None },
                 paint_mask: match &moved {
                     Some(moved) if index != previous => moved.mask_of(&record.paint_mask),
                     _ => record.paint_mask,
                 },
                 source: record.source.clone(),
                 layout_scope: record.layout_scope,
-                inherited_groups: group_moves.inherited(&record.inherited_groups),
+                inherited_groups: record.inherited_groups.clone(),
                 layout_blocked: record.layout_blocked,
             });
             unsettled |= record.unsettled || moved.is_some();
@@ -1651,7 +1649,6 @@ impl Window {
             delta: moved.delta,
             old_outer: record.paint_mask,
             new_outer: paint_mask,
-            groups: moved.groups.clone(),
         });
 
         let start = self.paint_index();

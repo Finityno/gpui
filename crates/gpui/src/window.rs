@@ -5866,13 +5866,7 @@ impl Window {
             self.rendered_frame.mouse_listeners
                 [range.start.mouse_listeners_index..range.end.mouse_listeners_index]
                 .iter_mut()
-                .map(|listener| {
-                    let mut listener = listener.take();
-                    if let (Some(moved), Some(listener)) = (moved, listener.as_mut()) {
-                        moved.groups.listener(listener);
-                    }
-                    listener
-                }),
+                .map(|listener| listener.take()),
         );
         // Window controls (the caption, drag strips, minimize, maximize and
         // close buttons) are hit-tested against the rendered frame's list, so
