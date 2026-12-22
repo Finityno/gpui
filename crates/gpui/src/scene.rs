@@ -2167,6 +2167,26 @@ impl Scene {
                 changed.add(bounds, mask);
             }
         }
+        // First, as text that scrolls gives all that masks it, and what draws
+        // inside that needs no comparing.
+        changed.compare_glyphs(
+            [&old.painted_monochrome_sprites, &self.painted_monochrome_sprites],
+            [&old.glyph_lines[0], &self.glyph_lines[0]],
+            &self.copied_glyphs[0],
+            |sprite| clipped(sprite.rounded_clip),
+            |sprite| sprite.effect.animation != 0 || sprite.pad != 0,
+            |sprite| &sprite.content_mask,
+            |sprite| sprite.transformation.is_unit().then_some((sprite.bounds, &sprite.content_mask)),
+        )?;
+        changed.compare_glyphs(
+            [&old.painted_subpixel_sprites, &self.painted_subpixel_sprites],
+            [&old.glyph_lines[1], &self.glyph_lines[1]],
+            &self.copied_glyphs[1],
+            |sprite| clipped(sprite.rounded_clip),
+            |sprite| sprite.effect.animation != 0 || sprite.pad != 0,
+            |sprite| &sprite.content_mask,
+            |sprite| sprite.transformation.is_unit().then_some((sprite.bounds, &sprite.content_mask)),
+        )?;
         let loops = |quad: &Quad| {
             quad.background.time_animation() != 0 || quad.background.time_transition() != 0
         };
@@ -2194,24 +2214,6 @@ impl Scene {
             |path| clipped(path.paint.rounded_clip),
             |_| false,
             |path| Some((path.paint.bounds, &path.paint.content_mask)),
-        )?;
-        changed.compare_glyphs(
-            [&old.painted_monochrome_sprites, &self.painted_monochrome_sprites],
-            [&old.glyph_lines[0], &self.glyph_lines[0]],
-            &self.copied_glyphs[0],
-            |sprite| clipped(sprite.rounded_clip),
-            |sprite| sprite.effect.animation != 0 || sprite.pad != 0,
-            |sprite| &sprite.content_mask,
-            |sprite| sprite.transformation.is_unit().then_some((sprite.bounds, &sprite.content_mask)),
-        )?;
-        changed.compare_glyphs(
-            [&old.painted_subpixel_sprites, &self.painted_subpixel_sprites],
-            [&old.glyph_lines[1], &self.glyph_lines[1]],
-            &self.copied_glyphs[1],
-            |sprite| clipped(sprite.rounded_clip),
-            |sprite| sprite.effect.animation != 0 || sprite.pad != 0,
-            |sprite| &sprite.content_mask,
-            |sprite| sprite.transformation.is_unit().then_some((sprite.bounds, &sprite.content_mask)),
         )?;
         changed.compare(
             &old.polychrome_sprites,
@@ -3061,7 +3063,8 @@ struct Rebuild {
 #[derive(Default)]
 struct ChangedBounds {
     listed: Vec<DamageRect>,
-    /// What came after [`MAX_LISTED_CHANGES`], by the mask it is under.
+    /// What came after [`MAX_LISTED_CHANGES`], and lines that moved, by the
+    /// mask it is under.
     by_mask: smallvec::SmallVec<[(Bounds<ScaledPixels>, Bounds<ScaledPixels>); 8]>,
     /// The largest rectangle in `by_mask`. Changed or not, what draws inside
     /// it is redrawn, so it needs no comparing: most of a column that scrolls.
@@ -3083,6 +3086,18 @@ impl ChangedBounds {
             self.listed.push(DamageRect::from_scaled(&drawn));
             return;
         }
+        self.unite(drawn, mask);
+    }
+
+    /// Adds all that `mask` lets through.
+    fn add_masked(&mut self, mask: &ContentMask<ScaledPixels>) {
+        if !self.covers(&mask.bounds) && !mask.bounds.is_empty() {
+            self.unite(mask.bounds, mask);
+        }
+    }
+
+    /// Adds `drawn` to the rectangle of what is under `mask`.
+    fn unite(&mut self, drawn: Bounds<ScaledPixels>, mask: &ContentMask<ScaledPixels>) {
         let full = self.by_mask.len() == self.by_mask.inline_size();
         let united = match self.by_mask.iter().position(|(under, _)| *under == mask.bounds) {
             None if !full => {
@@ -3119,7 +3134,7 @@ impl ChangedBounds {
                 self.add(&bounds, mask);
             }
             if let Some(glyph) = glyphs[..range.end].get(line.start) {
-                self.add(&mask(glyph).bounds, mask(glyph));
+                self.add_masked(mask(glyph));
             }
             next = line.end.min(range.end);
         }
@@ -3231,7 +3246,7 @@ impl ChangedBounds {
                 // fills that mask as a rule, and one rectangle is cheaper to
                 // tell than each glyph's two.
                 let (_, mask) = extent(glyphs.first()?)?;
-                self.add(&mask.bounds, mask);
+                self.add_masked(mask);
             } else if glyphs.first().is_some_and(&clipped) {
                 for glyph in glyphs {
                     let (bounds, mask) = extent(glyph)?;
