@@ -463,6 +463,11 @@ impl App {
         }
     }
 
+    /// Whether [`App::set_item_replay`] is on.
+    pub fn item_replay(&self) -> bool {
+        self.item_replay
+    }
+
     pub(crate) fn records_items(&self) -> bool {
         self.item_replay && self.view_retention()
     }
