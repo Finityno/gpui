@@ -8111,6 +8111,64 @@ mod partial_present_tests {
         Ok(())
     }
 
+    /// Wherever a border painted after a caret lets it be lifted, the frame
+    /// and the caret's layer together show the bytes drawing both gives.
+    #[test]
+    fn a_caret_lifted_out_of_a_border_has_the_bytes_drawing_it_gives() -> anyhow::Result<()> {
+        let mut renderer = MetalRenderer::new_headless(Arc::new(Mutex::new(InstanceBufferPool::default())))?;
+        renderer.update_intermediate_textures(SIZE)?;
+        let texture = target(&renderer);
+        let blink = OpacityCycle::blink(std::time::Duration::from_secs(3600), std::time::Instant::now());
+        let mut random = Random(23);
+        let mut lifted = 0;
+        for round in 0..600 {
+            let half = |value: u32| value as f32 / 2.;
+            let [h, s, l] = [(); 3].map(|()| random.below(1001) as f32 / 1000.);
+            let area = rect(random.below(90) as f32, random.below(50) as f32, 1. + random.below(4) as f32, 4. + random.below(16) as f32);
+            let caret = Quad { corner_radii: Corners::default(), ..quad(area, gpui::hsla(h, s, l, 1.)) };
+            let outline = rect(half(random.below(40)), half(random.below(30)), 40. + half(random.below(80)), 30. + half(random.below(60)));
+            let mut widths = Edges::all(ScaledPixels(half(random.below(9))));
+            if random.below(3) == 0 {
+                widths.left = ScaledPixels(half(random.below(9)));
+            }
+            let mut border = Quad {
+                border_widths: widths,
+                border_color: gpui::hsla(s, h, l, 0.2 + half(random.below(2))),
+                border_style: if random.below(4) == 0 { gpui::BorderStyle::Dashed } else { gpui::BorderStyle::Solid },
+                corner_radii: Corners::all(ScaledPixels(half(random.below(28)))),
+                ..quad(outline, gpui::hsla(l, s, h, 0.))
+            };
+            if random.below(5) == 0 {
+                let clear = gpui::linear_color_stop(gpui::white().opacity(0.), 0.);
+                border.background = gpui::linear_gradient(90., clear, clear);
+            }
+            let behind = quad(rect(0., 0., 96., 64.), gpui::hsla(l, s, h, 1.));
+
+            let mut scene = Scene::default();
+            scene.insert_primitive(behind);
+            scene.insert_opacity_cycled_quad(caret, blink);
+            scene.insert_primitive(border);
+            scene.finish();
+            scene.advance_time_animations();
+            let drawn = draw(&mut renderer, &scene, &texture, None);
+            if !scene.lift_stepped_quads() {
+                continue;
+            }
+            lifted += 1;
+            let beneath = draw(&mut renderer, &scene, &texture, None);
+            let shown = crate::blinking_layers::shown_bytes(scene.lifted_quads()[0].color);
+            let bounds = scene.lifted_quads()[0].bounds;
+            for (x, y, pixel) in drawn.enumerate_pixels() {
+                let inside = (bounds.left().0..bounds.right().0).contains(&(x as i32))
+                    && (bounds.top().0..bounds.bottom().0).contains(&(y as i32));
+                let expected = if inside { shown } else { beneath.get_pixel(x, y).0 };
+                assert_eq!(pixel.0, expected, "round {round} at ({x}, {y}), caret {area:?}, border {border:?}");
+            }
+        }
+        assert!((100..550).contains(&lifted), "{lifted} of 600 were lifted");
+        Ok(())
+    }
+
     /// Several surfaces taken in any order, each brought up to date from the
     /// frame it was last drawn with, show what a whole frame would.
     #[test]
