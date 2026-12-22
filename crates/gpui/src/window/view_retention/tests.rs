@@ -6187,7 +6187,7 @@ fn a_cached_view_a_nested_view_wrote_is_built() {
             }
         }),
     });
-    let mut widths = |cx: &mut TestAppContext| {
+    let widths = |cx: &mut TestAppContext| {
         cx.update_window(window.into(), |_, window, cx| {
             window.draw(cx).clear(cx);
             let quads = &window.rendered_frame.scene.quads;

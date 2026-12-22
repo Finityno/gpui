@@ -1,8 +1,9 @@
 //! Opt-in presentation diagnostics shared with the platform renderer.
 //! A window's journal stays bounded even if a GPU completion arrives late.
 
+use gpui_scheduler::Instant;
 use parking_lot::Mutex;
-use std::{collections::VecDeque, sync::Arc, time::Instant};
+use std::{collections::VecDeque, sync::Arc};
 
 const LIMIT: usize = 2048;
 

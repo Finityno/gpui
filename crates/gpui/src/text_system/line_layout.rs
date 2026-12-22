@@ -3,6 +3,7 @@ use crate::{
 };
 use gpui_util::collections::{FxHashMap, FxHashSet};
 use itertools::Itertools;
+use gpui_scheduler::Instant;
 use parking_lot::Mutex;
 use smallvec::SmallVec;
 use std::{
@@ -15,7 +16,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use super::LineWrapper;
