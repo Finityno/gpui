@@ -21,7 +21,7 @@ pub use directx_devices::{
     DEVICE_REBUILD_FAILED, DirectXDevices, FAST_RECOVERY_ATTEMPTS, FailedRecovery,
     RecoveryAttempts, SLOW_RECOVERY_INTERVAL, try_to_recover_from_device_lost,
 };
-#[cfg(any(test, feature = "bench-support", feature = "test-support"))]
+#[cfg(any(test, feature = "headless-renderer"))]
 pub use directx_renderer::DirectXHeadlessRenderer;
 pub use directx_renderer::{DISABLE_DIRECT_COMPOSITION, DirectXRenderer};
 

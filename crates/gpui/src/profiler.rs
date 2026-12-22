@@ -2079,7 +2079,7 @@ impl WindowProfiler {
             return Duration::ZERO;
         };
 
-        let draw_end = Instant::now();
+        let draw_end = self.now();
         let draw_us = draw_end.duration_since(draw_start).as_micros();
         breakdown.other_us = draw_us
             .saturating_sub(breakdown.phases_us() as u128)
@@ -2564,7 +2564,7 @@ mod tests {
                 journal::record_window_visibility(id, crate::WindowVisibility::Visible);
             }
             profiler.end_draw(Some(old), 1, DrawBreakdown::default());
-            let now = Instant::now();
+            let now = clock.now();
             profiler.record_present_at(now, now, true, true, false);
             assert_eq!(
                 profiler.draw_duration_histogram.len(),
@@ -2575,8 +2575,8 @@ mod tests {
             assert_eq!(profiler.present_interval_histogram.len(), 0);
             clock.advance(Duration::from_millis(1));
             profiler.begin_draw();
-            profiler.end_draw(Some(Instant::now()), 1, DrawBreakdown::default());
-            let now = Instant::now();
+            profiler.end_draw(Some(clock.now()), 1, DrawBreakdown::default());
+            let now = clock.now();
             profiler.record_present_at(now, now, true, true, false);
             assert_eq!(profiler.dirty_to_present_histogram.len(), 2);
         }
