@@ -2117,6 +2117,20 @@ impl Window {
         self.next_frame.retained_views.records.len()
     }
 
+    /// Keeps what the views last frame's `records` stand for, drawn in a
+    /// deferred draw copied from that frame, accessed as they were laid out.
+    /// The view that deferred them, drawn again too, left it to them, and
+    /// their prepaint, which starts after this, does not include it.
+    pub(crate) fn keep_deferred_layout_states(&mut self, records: Range<usize>) {
+        let Some(records) = self.rendered_frame.retained_views.records.get(records) else {
+            return;
+        };
+        let layouts = records.iter().filter_map(|record| record.layout.as_deref());
+        self.next_frame
+            .accessed_element_states
+            .extend(layouts.flat_map(|layout| layout.element_states.iter().cloned()));
+    }
+
     /// Copies the records of the views a deferred draw drew last frame,
     /// `records` there, along with its prepaint drawn again from `from` to
     /// `to`, returning where they landed. Without them, the views it drew

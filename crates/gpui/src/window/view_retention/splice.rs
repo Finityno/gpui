@@ -1035,41 +1035,43 @@ impl Window {
     /// the views `records` there in `prepaint_range` (see
     /// [`Window::drew_one_view_prepaint`]), builds the view where it was if
     /// something in it has to be built, as a gap of a splice is built (or
-    /// spliced in turn). `None`, with nothing done, to draw it again from the
-    /// last frame: nothing in it has to be built, or it cannot be built on
-    /// its own, which then has the frame drawn again from scratch before it
-    /// is presented.
+    /// spliced in turn), and returns it with where its prepaint began. `None`,
+    /// with nothing done, to draw it again from the last frame: nothing in it
+    /// has to be built, or it cannot be built on its own, which then has the
+    /// frame drawn again from scratch before it is presented.
     pub(crate) fn rebuild_deferred_view(
         &mut self,
         records: &Range<usize>,
         prepaint_range: &Range<PrepaintStateIndex>,
         enclosing: &super::EnclosingViews,
         cx: &mut App,
-    ) -> Option<RebuiltDeferredView> {
-        let view = {
+    ) -> Option<(RebuiltDeferredView, PrepaintStateIndex)> {
+        let (view, whole) = {
             let source = &self.rendered_frame.retained_views.records;
             let view = super::one_view(source, records)?;
-            if !super::prepaint_spans(&source[view].prepaint_range, prepaint_range) {
-                return None;
-            }
-            view
+            (view, super::prepaint_spans(&source[view].prepaint_range, prepaint_range))
         };
         let inside_notified = mem::replace(
             &mut self.view_retention.deferred_inside_notified,
             enclosing.inside_notified(),
         );
-        let rebuilt = self.rebuild_deferred_view_at(view, cx);
+        let rebuilt = self.rebuild_deferred_view_at(view, whole, cx);
         self.view_retention.deferred_inside_notified = inside_notified;
         rebuilt
     }
 
-    fn rebuild_deferred_view_at(&mut self, view: usize, cx: &mut App) -> Option<RebuiltDeferredView> {
+    fn rebuild_deferred_view_at(
+        &mut self,
+        view: usize,
+        whole: bool,
+        cx: &mut App,
+    ) -> Option<(RebuiltDeferredView, PrepaintStateIndex)> {
         let (needs_building, buildable) = {
             let records = &self.rendered_frame.retained_views.records;
             let record = &records[view];
             let needs_building = (view..=view + record.nested)
                 .any(|inner| self.own_rebuild_reason(&records[inner], cx).is_some());
-            (needs_building, Self::buildable_on_its_own(record, record))
+            (needs_building, whole && Self::buildable_on_its_own(record, record))
         };
         #[cfg(test)]
         let buildable =
@@ -1084,31 +1086,36 @@ impl Window {
             return None;
         }
         let built = self.transact(|window| {
+            let prepared = window.prepare_gap(view, cx).ok_or(())?;
+            // Where the draw begins, as one built with its element does: what
+            // the view did to be laid out comes before, not in it.
+            let start = window.prepaint_index();
             let node = window.next_frame.dispatch_tree.push_node();
-            let built = window
-                .prepare_gap(view, cx)
-                .and_then(|prepared| window.prepaint_gap(view, prepared, cx));
+            let built = window.prepaint_gap(view, prepared, cx);
             #[cfg(test)]
             let built = built.filter(|_| {
                 FORCED_REFUSAL.get() != Some(DeferredRebuildRefusal::AnotherLayout)
             });
             window.next_frame.dispatch_tree.pop_node();
-            built.map(|(entity, prepaint)| (node, entity, prepaint)).ok_or(())
+            built.map(|(entity, prepaint)| (start, node, entity, prepaint)).ok_or(())
         });
-        let Ok((node, entity, prepaint)) = built else {
+        let Ok((start, node, entity, prepaint)) = built else {
             // It asked for another layout than the one it had, which only the
             // views around it can lay out: as above, this frame is drawn
             // again from scratch before it is presented.
             self.view_retention.redraw_from_scratch = true;
             return None;
         };
-        Some(RebuiltDeferredView(PrepaintedGap {
-            previous: view,
-            entity,
-            id: self.rendered_frame.retained_views.records[view].id.clone(),
-            node,
-            prepaint,
-        }))
+        Some((
+            RebuiltDeferredView(PrepaintedGap {
+                previous: view,
+                entity,
+                id: self.rendered_frame.retained_views.records[view].id.clone(),
+                node,
+                prepaint,
+            }),
+            start,
+        ))
     }
 
     /// Paints the view [`Window::rebuild_deferred_view`] built, where it was
