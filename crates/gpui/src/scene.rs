@@ -2162,10 +2162,15 @@ impl Scene {
         let clips = self.clips_changed_since(old);
         let clipped = |clip: u32| clips.get(clip as usize).copied().unwrap_or(false);
         let mut changed = ChangedBounds::default();
-        for scene in [old, self] {
-            for (bounds, mask) in scene.over_time.as_ref()? {
-                changed.add(bounds, mask);
+        let (loops, looped) = (self.over_time.as_ref()?, old.over_time.as_ref()?);
+        for (index, reached) in looped.iter().enumerate() {
+            // Where nothing else happened, the same label shimmers in both.
+            if loops.get(index) != Some(reached) {
+                changed.add(&reached.0, &reached.1);
             }
+        }
+        for (bounds, mask) in loops {
+            changed.add(bounds, mask);
         }
         // First, as text that scrolls gives all that masks it, and what draws
         // inside that needs no comparing.
