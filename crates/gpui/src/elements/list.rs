@@ -10,7 +10,7 @@
 use crate::{
     Along as _, AnyElement, App, AvailableSpace, Axis, Bounds, ContentMask, DispatchPhase, Edges,
     Element, EntityId, FocusHandle, GlobalElementId, Hitbox, HitboxBehavior, InspectorElementId,
-    Overflow, Pixels, Point, ScrollDelta, ScrollEvent, Size, Style, StyleRefinement,
+    Overflow, Pixels, Point, ScrollEvent, Size, Style, StyleRefinement,
     Styled, Window, point, px, size, window::view_retention::list_rows::RowLayout,
 };
 use smallvec::SmallVec;
@@ -1910,7 +1910,8 @@ impl StateInner {
         scroll_top: &ListOffset,
         listener: u64,
         height: Pixels,
-        delta: Point<Pixels>,
+        accumulated: &mut Pixels,
+        delta: Pixels,
         current_view: EntityId,
         window: &mut Window,
         cx: &mut App,
@@ -1933,7 +1934,13 @@ impl StateInner {
             self.wheel_listener = Some(listener);
             self.wheel_carry = self.wheel_remainder;
         }
-        let wanted = (base - delta.y + self.wheel_carry).max(px(0.)).min(scroll_max);
+        *accumulated += delta;
+        let unclamped = base - *accumulated + self.wheel_carry;
+        let wanted = unclamped.max(px(0.)).min(scroll_max);
+        // Movement past an edge is spent, so that turning back moves at once.
+        if wanted != unclamped {
+            *accumulated = base + self.wheel_carry - wanted;
+        }
         let new_scroll_top = self.snap_to_device_pixels(wanted, scroll_max);
         self.wheel_remainder = wanted - new_scroll_top;
 
@@ -1955,7 +1962,7 @@ impl StateInner {
             self.logical_scroll_top = Some(scroll_top);
         }
 
-        if delta.y > px(0.) {
+        if delta > px(0.) {
             self.follow_state.stop_following();
         }
         let changed = self.observed() != observed_before;
@@ -1964,7 +1971,14 @@ impl StateInner {
         self.note_at_end();
 
         if let Some(handler) = self.scroll_handler.as_mut() {
-            let visible_range = Self::visible_range(&self.items, height, scroll_top);
+            let (start, ..) =
+                self.items
+                    .find::<ListItemSummary, _>((), &Height(new_scroll_top), Bias::Right);
+            let scroll_top = ListOffset {
+                item_ix: start.count,
+                offset_in_item: new_scroll_top - start.height,
+            };
+            let visible_range = Self::visible_range(&self.items, height, &scroll_top);
             handler(
                 &ListScrollEvent {
                     visible_range,
@@ -2876,24 +2890,23 @@ impl Element for List {
             state.wheel_listeners_painted += 1;
             state.wheel_listeners_painted
         };
-        let mut accumulated_scroll_delta = ScrollDelta::default();
+        let mut accumulated = px(0.);
         window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
             if phase == DispatchPhase::Bubble && hitbox_id.should_handle_scroll(window) {
-                accumulated_scroll_delta = accumulated_scroll_delta.coalesce(event.delta);
-                let pixel_delta = accumulated_scroll_delta.pixel_delta(px(20.));
+                let delta = event.delta.pixel_delta(px(20.)).y;
                 let mut state = list_state.0.borrow_mut();
                 state.scroll(
                     &scroll_top,
                     listener,
                     height,
-                    pixel_delta,
+                    &mut accumulated,
+                    delta,
                     current_view,
                     window,
                     cx,
                 );
                 let maximum = state.max_scroll_offset();
                 let after = state.scroll_top(&state.logical_scroll_top()).min(maximum);
-                let delta = event.delta.pixel_delta(px(20.)).y;
                 if maximum > px(0.) && (delta != px(0.) || matches!(event.touch_phase, crate::TouchPhase::Ended | crate::TouchPhase::Cancelled)) {
                     // Use the arriving step even when it lands exactly on the
                     // boundary: a second outward wheel event is not required.
@@ -3423,6 +3436,38 @@ mod test {
         let offset = state.logical_scroll_top();
         assert_eq!(offset.item_ix, 0);
         assert_eq!(offset.offset_in_item, px(0.));
+    }
+
+    #[gpui::test]
+    fn test_list_applies_scroll_events_in_order_between_paints(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let state = ListState::new(10, crate::ListAlignment::Top, px(200.));
+        let pixels = |dy| ScrollDelta::Pixels(point(px(0.), px(dy)));
+
+        for frame in [
+            [
+                (pixels(-30.), 30.),
+                (pixels(-20.), 50.),
+                (pixels(0.), 50.),
+                (pixels(-10.), 60.),
+            ],
+            [
+                (pixels(-10.), 70.),
+                (ScrollDelta::Lines(point(0., -1.)), 90.),
+                (pixels(-50.), 100.),
+                (pixels(20.), 80.),
+            ],
+        ] {
+            draw_list(&state, 100., |_| div().h(px(20.)).into_any(), cx);
+            for (delta, expected_top) in frame {
+                cx.simulate_event(ScrollEvent {
+                    position: point(px(1.), px(1.)),
+                    delta,
+                    ..Default::default()
+                });
+                assert_eq!(-state.scroll_px_offset_for_scrollbar().y, px(expected_top));
+            }
+        }
     }
 
     #[gpui::test]
