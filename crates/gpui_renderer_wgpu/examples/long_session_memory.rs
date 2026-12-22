@@ -63,7 +63,8 @@ struct Stream {
 
 fn image(seed: usize) -> Arc<RenderImage> {
     let pixels = [(seed * 37) as u8, (seed * 91) as u8, 128, 255].repeat(512 * 512);
-    let frame = ImageFrame::from_bgra(512, 512, pixels, Duration::ZERO).expect("the buffer fits the frame");
+    let frame = ImageFrame::from_bgra(512, 512, pixels, Duration::ZERO)
+        .expect("the buffer fits the frame");
     Arc::new(RenderImage::from_frames([frame]))
 }
 
