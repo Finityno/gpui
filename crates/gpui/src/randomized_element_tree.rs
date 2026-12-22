@@ -3583,6 +3583,10 @@ mod tests {
         underlines: Vec<crate::Underline>,
         paths: Vec<crate::PaintedPath>,
         sprites: Vec<SpriteSnapshot>,
+        sprite_clips: Vec<u32>,
+        /// The rounded clip chains primitives name, in the order they are first
+        /// named. A replayed frame can number the same chains differently.
+        clips: Vec<Vec<crate::RoundedClipNode>>,
         element_ids: BTreeSet<u64>,
     }
 
@@ -3593,6 +3597,41 @@ mod tests {
             let counts = scene.primitive_counts();
             // Neither is generated here. Don't silently accept an unexamined lane.
             assert_eq!((counts.native_views, counts.surfaces), (0, 0));
+            let mut clips = Vec::new();
+            let mut sprite_clips = Vec::new();
+            let mut clip = |mut index: u32| {
+                let mut chain = Vec::new();
+                while let Some(node) = scene.rounded_clips.get((index as usize).wrapping_sub(1)) {
+                    index = node.parent;
+                    chain.push(crate::RoundedClipNode { parent: 0, ..*node });
+                }
+                let position = clips.iter().position(|other| *other == chain);
+                position.unwrap_or_else(|| {
+                    clips.push(chain);
+                    clips.len() - 1
+                }) as u32
+            };
+            let mut quads = scene.quads.clone();
+            quads.iter_mut().for_each(|quad| quad.rounded_clip = clip(quad.rounded_clip));
+            let mut shadows = scene.shadows.clone();
+            shadows.iter_mut().for_each(|shadow| shadow.rounded_clip = clip(shadow.rounded_clip));
+            let mut underlines = scene.underlines.clone();
+            underlines
+                .iter_mut()
+                .for_each(|underline| underline.rounded_clip = clip(underline.rounded_clip));
+            let mut paths = scene.paths.clone();
+            paths
+                .iter_mut()
+                .for_each(|path| path.paint.rounded_clip = clip(path.paint.rounded_clip));
+            for index in scene
+                .monochrome_sprites
+                .iter()
+                .map(|sprite| sprite.rounded_clip)
+                .chain(scene.subpixel_sprites.iter().map(|sprite| sprite.rounded_clip))
+                .chain(scene.polychrome_sprites.iter().map(|sprite| sprite.rounded_clip))
+            {
+                sprite_clips.push(clip(index));
+            }
             let sprites = scene
                 .monochrome_sprites
                 .iter()
@@ -3629,11 +3668,13 @@ mod tests {
             Self {
                 frame: frame.oracle_snapshot(),
                 counts,
-                quads: scene.quads.clone(),
-                shadows: scene.shadows.clone(),
-                underlines: scene.underlines.clone(),
-                paths: scene.paths.clone(),
+                quads,
+                shadows,
+                underlines,
+                paths,
                 sprites,
+                sprite_clips,
+                clips,
                 element_ids: window
                     .rendered_frame
                     .element_states
@@ -4021,7 +4062,6 @@ mod tests {
     }
 
     #[gpui::test(iterations = 2)]
-    #[ignore = "cached entity replay is not yet reliable"]
     fn cached_controls_match_forced_refresh(mut rng: StdRng, cx: &mut TestAppContext) {
         let config =
             RandomizedElementTreeConfig::controls(rng.random(), 128).with_cached_views(true);
@@ -4065,7 +4105,6 @@ mod tests {
     }
 
     #[gpui::test(iterations = 4)]
-    #[ignore = "cached entity replay is not yet reliable"]
     fn cached_updates_match_forced_refresh(mut rng: StdRng, cx: &mut TestAppContext) {
         let config = RandomizedElementTreeConfig::oracle(rng.random())
             .with_cached_views(true)
@@ -4074,13 +4113,10 @@ mod tests {
         compare_frames(config, FrameDriver::CachedUpdates, &mut rng, cx);
     }
 
-    // Keep the strict case reproducible. The existing range cache can replay
-    // stale deferred dispatch IDs (seed 2), old group-hover opacity (7) or
-    // lose output across visibility (16).
-    // Run against frame records with --ignored; compare every frame, not just
-    // the settled result after a compensating refresh.
+    // Views hidden and shown again (seeds 2 and 16) and group hovers at the edge of
+    // a clip (seed 7). A scroll that teleports the pointer onto a cached hover style,
+    // e.g. seed 33, still shows on the next mouse move only.
     #[gpui::test(seeds(2, 7, 16))]
-    #[ignore = "existing cached view replay diverges from a forced refresh"]
     fn cached_frames_match_forced_refresh(mut rng: StdRng, cx: &mut TestAppContext) {
         let config = RandomizedElementTreeConfig::oracle(rng.random()).with_cached_views(true);
         compare_frames(config, FrameDriver::WhenDirty, &mut rng, cx);
@@ -4307,7 +4343,6 @@ mod tests {
     }
 
     #[gpui::test(iterations = 2)]
-    #[ignore = "cached entity replay is not yet reliable"]
     fn cached_entities_match_rebuilding_layout(mut rng: StdRng, cx: &mut TestAppContext) {
         compare_layout_cache(&mut rng, cx, true);
     }
