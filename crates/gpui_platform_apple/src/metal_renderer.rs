@@ -1773,8 +1773,10 @@ impl MetalRenderer {
         let command_buffer = if undamaged.is_some() && self.damage_rects.is_empty() {
             drop(submission);
             self.partial_presents = self.partial_presents.saturating_add(1);
-            // The frame's tiles count as used, as in a frame that is drawn.
+            // The frame counts for the atlas and the blur scratch like one that
+            // is drawn.
             self.sprite_atlas.on_frame_drawn(scene);
+            self.retire_idle_backdrop_scratch();
             None
         } else {
             match self.render_frame(scene, &surface.texture, viewport_size, Some(submission), undamaged) {
@@ -5811,6 +5813,12 @@ mod present_report_tests {
             assert_eq!(renderer.full_presents + renderer.partial_presents, frame + 1);
         }
         let full_presents = renderer.full_presents;
+        renderer.backdrop_scratch(8, 8)?;
+        for _ in 0..=super::BACKDROP_SCRATCH_IDLE_FRAMES {
+            assert_eq!(renderer.draw(&scene).outcome, PresentOutcome::Presented);
+        }
+        assert_eq!(renderer.full_presents, full_presents);
+        assert!(renderer.backdrop_scratch.is_none(), "unchanged frames count against the blur scratch");
         renderer.release_drawables();
         assert_eq!(renderer.draw(&scene).outcome, PresentOutcome::Deferred);
         renderer.restore_drawables();
