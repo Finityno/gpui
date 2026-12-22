@@ -1684,14 +1684,12 @@ impl MacWindow {
                 }
             }
 
-            if focus && show {
-                let _: () =
-                    msg_send![native_window, makeKeyAndOrderFront: ptr::null_mut::<AnyObject>()];
-            } else if show {
-                let _: () = msg_send![native_window, orderFront: ptr::null_mut::<AnyObject>()];
-            }
-            if show {
-                show_when_launch_callback_returns(&window.0, focus);
+            if show && !show_when_launch_callback_returns(&window.0, focus) {
+                if focus {
+                    let _: () = msg_send![native_window, makeKeyAndOrderFront: ptr::null_mut::<AnyObject>()];
+                } else {
+                    let _: () = msg_send![native_window, orderFront: ptr::null_mut::<AnyObject>()];
+                }
             }
 
             // Set the initial position of the window to the specified origin.

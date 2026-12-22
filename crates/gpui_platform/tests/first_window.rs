@@ -86,7 +86,9 @@ mod macos {
     }
 
     /// Opens one window that is shown by opening it and one that is shown by activating it, and
-    /// prints the order in which each drew a frame and AppKit finished launching.
+    /// prints the order in which AppKit finished launching and each was asked for its first frame,
+    /// which it draws and presents in the same call. Rendering alone would not tell: opening a
+    /// window renders it without presenting it.
     fn launch() {
         // The launch and a frame from each window.
         let left = Rc::new(Cell::new(3));
@@ -113,7 +115,11 @@ mod macos {
         };
         gpui_platform::application().run(move |cx: &mut App| {
             cx.spawn(async move |cx| {
-                while left.get() > 0 {
+                // What has not happened by then is missing from the output.
+                for _ in 0..2000 {
+                    if left.get() <= 0 {
+                        break;
+                    }
                     cx.background_executor().timer(Duration::from_millis(5)).await;
                 }
                 cx.update(|cx| cx.quit());

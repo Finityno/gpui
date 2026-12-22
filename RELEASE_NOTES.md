@@ -12,6 +12,7 @@ editing this file or the guide.
 
 Pending upstream entries are in [release_notes/](./release_notes/).
 
+- gpui_platform_macos: An app that runs from a bundle has its launch callback run in `applicationWillFinishLaunching:`, and the windows it shows are drawn and on screen before AppKit finishes launching. An unbundled app launches as before.
 - `gpui`: `aria_position_in_set` takes the 1-based position ARIA uses and converts it to AccessKit's 0-based index. Pass 1 for the first item; 0 is ignored.
 - gpui: Platform windows and headless renderers now return `Rc<dyn PlatformAtlas>` from `sprite_atlas`. Keep atlas access on the renderer thread.
 - gpui: The fork extends scene records and platform traits. Build core, platform and renderer crates from the same revision.
