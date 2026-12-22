@@ -10,13 +10,13 @@
 //! entity access, update and notification.
 
 use crate::{App, EntityId, EntityMap};
+use gpui_scheduler::Instant;
 use gpui_util::collections::{FxHashMap, FxHashSet, TypeIdHashMap};
 use std::{
     any::TypeId,
     cell::{Cell, RefCell},
     ops::Range,
     rc::Rc,
-    time::Instant,
 };
 
 /// The app's half of recording what views read: when each global last
