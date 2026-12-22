@@ -2984,6 +2984,10 @@ impl PlatformWindow for MacWindow {
         report
     }
 
+    fn shows_lifted_quads(&self) -> bool {
+        self.0.lock().renderer.shows_lifted_quads()
+    }
+
     fn sprite_atlas(&self) -> Rc<dyn PlatformAtlas> {
         self.0.lock().renderer.sprite_atlas().clone()
     }

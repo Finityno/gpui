@@ -5008,9 +5008,17 @@ impl Window {
             self.rendered_frame.scene.trace_animation_owners(trace);
         }
         self.rendered_frame.scene.present_trace = trace;
+        let lifted = self.platform_window.shows_lifted_quads()
+            && self.rendered_frame.scene.lift_stepped_quads();
         let report = self.platform_window.present(&self.rendered_frame.scene);
+        let lifted_quads = self.rendered_frame.scene.lifted_quads().len();
+        self.rendered_frame.scene.restore_lifted_quads();
+        if lifted && report.outcome == PresentOutcome::Presented {
+            // The platform runs what is left of the animation.
+            self.scene_animates.set(false);
+        }
         if let Some(trace) = self.rendered_frame.scene.present_trace.take() {
-            trace.record(format_args!("scene={} {report:?}", self.rendered_frame.scene.content_id()));
+            trace.record(format_args!("scene={} lifted={lifted_quads} {report:?}", self.rendered_frame.scene.content_id()));
         }
         // A draw that bailed before rendering (no drawable, a render error)
         // marked nothing, so the scene's tiles are no newer than they were.
@@ -12495,6 +12503,63 @@ mod tests {
                 !takes_deadlines,
                 "takes deadlines: {takes_deadlines}"
             );
+        }
+    }
+
+    struct BlinkingCaret(crate::OpacityCycle);
+
+    impl Render for BlinkingCaret {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let blink = self.0;
+            crate::canvas(|_, _, _| (), move |_, _, window, _| {
+                window.with_opacity_cycle(blink, |window| {
+                    let bounds = Bounds::new(point(px(20.), px(20.)), size(px(2.), px(18.)));
+                    window.paint_quad(crate::fill(bounds, crate::white()));
+                });
+            })
+        }
+    }
+
+    /// A platform that blinks the caret itself is asked for no frame until
+    /// something else changes; one that does not is asked for one at each
+    /// step, and a frame that never reached the screen is still owed.
+    #[gpui::test]
+    fn a_blinking_caret_asks_for_frames_only_where_it_is_drawn(cx: &mut TestAppContext) {
+        let interval = Duration::from_secs(30);
+        for shows_lifted in [true, false] {
+            let shown_at = std::time::Instant::now();
+            let blink = crate::OpacityCycle::blink(interval, shown_at);
+            let window = cx.add_window(|_, _| BlinkingCaret(blink));
+            let test_window = cx.test_window(window.into());
+            test_window.accept_frame_deadlines();
+            if shows_lifted {
+                test_window.show_lifted_quads();
+                test_window.simulate_active_status_change(true);
+                test_window.queue_present_outcomes([PresentOutcome::Deferred]);
+                window.update(cx, |_, window, _| window.refresh()).unwrap();
+                test_window.simulate_frame_request(RequestFrameOptions::default());
+                window.update(cx, |_, window, _| {
+                    assert!(window.scene_animates.get(), "nothing blinks it yet");
+                    assert!(window.needs_present.get());
+                }).unwrap();
+            } else {
+                test_window.simulate_active_status_change(true);
+            }
+            window.update(cx, |_, window, _| window.refresh()).unwrap();
+            test_window.simulate_frame_request(RequestFrameOptions::default());
+            let asked = test_window.frame_deadlines().len();
+            let wakes = test_window.frame_wake_count();
+            test_window.simulate_frame_request(RequestFrameOptions::default());
+
+            let deadlines = test_window.frame_deadlines().split_off(asked);
+            assert_eq!(test_window.lifted_quads(), usize::from(shows_lifted));
+            assert_eq!(test_window.frame_wake_count(), wakes);
+            if shows_lifted {
+                assert_eq!(deadlines, [], "the platform blinks it");
+            } else {
+                assert_eq!(deadlines.len(), 1);
+                assert!(deadlines[0] >= shown_at + interval, "not before the step");
+            }
         }
     }
 

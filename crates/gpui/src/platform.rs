@@ -1713,6 +1713,12 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn request_frame_at(&self, _at: Instant) -> bool {
         false
     }
+    /// Whether this platform shows [`Scene::lifted_quads`] above the window and
+    /// blinks them by itself until the next present. GPUI then leaves them out
+    /// of the scene it presents, and presents nothing for the blinking.
+    fn shows_lifted_quads(&self) -> bool {
+        false
+    }
     /// Tells the platform that this window's frames answer the user (their
     /// input, or an animation they started) until `until`, so it may ask the
     /// system to draw them sooner. Frames after it are left on the system's
