@@ -2475,7 +2475,6 @@ dependencies = [
  "embed-resource",
  "futures",
  "gpui",
- "gpui_platform_windows",
  "gpui_renderer_d3d11",
  "gpui_scheduler",
  "gpui_util",
