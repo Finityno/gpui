@@ -114,6 +114,7 @@ renames **Unreleased** to the version and date, and starts a new empty
 
 ### Fixed
 
+- `gpui`: With view retention on, typing or otherwise updating a view that keeps a menu or other deferred element open no longer slows down with every update. The views around it kept adding the hovers and reads of each build of that element to their own lists.
 - gpui_platform_apple: A partial present sets a depth state Metal allows before it copies the pixels it keeps. Without one, GPUs could leave them out.
 - gpui_platform_apple: The headless renderer reports a size Metal cannot draw as an error instead of aborting.
 - gpui: With view retention on, a view drawn again around its nested views no longer keeps one of them hovered after it scrolled away from the pointer.

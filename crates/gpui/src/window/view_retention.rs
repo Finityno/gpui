@@ -252,14 +252,15 @@ struct ViewRecord {
     /// included.
     dependencies: RenderDependencies,
     /// What the view read itself, outside the views nested in it, and what
-    /// it deferred.
+    /// it deferred, but not what they did.
     own_dependencies: RenderDependencies,
     /// What the view, and the views nested in it, read before painting: all
     /// of `dependencies` but what was read only while painting (a caret).
     /// What a deferred draw of this one view gives the views it was deferred
     /// from; see [`Window::finish_deferred_view`].
     prepaint_dependencies: RenderDependencies,
-    /// The hovers the view was drawn by, likewise, and its own.
+    /// The hovers the view was drawn by, likewise, and its own, with those
+    /// of what it deferred.
     hovers: Rc<[HoverRead]>,
     own_hovers: Rc<[HoverRead]>,
     /// The groups it, and the views nested in it, resolved outside it.
@@ -623,6 +624,7 @@ impl ViewRetention {
 /// drawn by are theirs too, though it is drawn after them.
 #[derive(Clone, Default)]
 pub(crate) struct EnclosingViews {
+    /// Outermost first, so the last is the one that deferred it.
     views: SmallVec<[usize; 4]>,
     /// Whether one of the views around it was notified since the last
     /// frame: drawn later, it has only the view it was deferred from around
@@ -857,33 +859,44 @@ impl RetainedViews {
         index
     }
 
-    /// Adds `dependencies`, read drawing something the views `records`
-    /// deferred, to what they read themselves; read `before_painting`, also
-    /// to what they read before painting.
+    /// Adds `dependencies`, read drawing something deferred inside the views
+    /// `records`, to what they read; read `before_painting`, also to what
+    /// they read before painting. Only the innermost, which deferred it, read
+    /// them itself: a view spliced around that one starts from what it read
+    /// itself last frame, and would otherwise gather what every build of the
+    /// deferred element read.
     fn add_dependencies(
         &mut self,
         records: &[usize],
         dependencies: &RenderDependencies,
         before_painting: bool,
     ) {
-        for &index in records {
-            let record = &mut self.records[index];
+        let innermost = records.last();
+        for index in records {
+            let record = &mut self.records[*index];
             record.dependencies = record.dependencies.union(dependencies);
-            record.own_dependencies = record.own_dependencies.union(dependencies);
+            if Some(index) == innermost {
+                record.own_dependencies = record.own_dependencies.union(dependencies);
+            }
             if before_painting {
                 record.prepaint_dependencies = record.prepaint_dependencies.union(dependencies);
             }
         }
     }
 
+    /// Adds `hovers`, which something deferred inside the views `records` was
+    /// drawn by, as [`Self::add_dependencies`] does.
     fn add_hovers(&mut self, records: &[usize], hovers: &[HoverRead]) {
         if hovers.is_empty() {
             return;
         }
-        for &index in records {
-            let record = &mut self.records[index];
+        let innermost = records.last();
+        for index in records {
+            let record = &mut self.records[*index];
             record.hovers = record.hovers.iter().chain(hovers).copied().collect();
-            record.own_hovers = record.own_hovers.iter().chain(hovers).copied().collect();
+            if Some(index) == innermost {
+                record.own_hovers = record.own_hovers.iter().chain(hovers).copied().collect();
+            }
         }
     }
 
@@ -1945,9 +1958,8 @@ impl Window {
     /// The retained views being prepainted right now, for something deferred
     /// from them to count as theirs.
     pub(crate) fn enclosing_views(&self) -> EnclosingViews {
-        let mut views: SmallVec<[usize; 4]> =
-            self.next_frame.retained_views.open.iter().copied().collect();
-        for &index in &self.view_retention.deferring_views {
+        let mut views = self.view_retention.deferring_views.clone();
+        for &index in &self.next_frame.retained_views.open {
             if !views.contains(&index) {
                 views.push(index);
             }
