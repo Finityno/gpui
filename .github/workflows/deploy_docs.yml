@@ -3,6 +3,10 @@ name: Build and deploy GPUI website
 on:
   pull_request:
     paths:
+      - "RELEASE_NOTES.md"
+      # Fragment-only PRs use check_release_notes.yml. Publish them on main.
+      - "script/release-notes"
+      - "script/lib/release-notes*.mjs"
       - "website/**"
       - "docs/**"
       - "crates/gpui/examples/**"
@@ -10,6 +14,10 @@ on:
   push:
     branches: [main]
     paths:
+      - "RELEASE_NOTES.md"
+      - "release_notes/**"
+      - "script/release-notes"
+      - "script/lib/release-notes*.mjs"
       - "website/**"
       - "docs/**"
       - "crates/gpui/examples/**"
@@ -53,6 +61,13 @@ jobs:
           node-version: "22.23.4"
           cache: pnpm
           cache-dependency-path: website/pnpm-lock.yaml
+
+      - name: Validate release notes and migration links
+        if: github.event_name != 'pull_request'
+        working-directory: .
+        run: |
+          ./script/release-notes check
+          node --test script/lib/release-notes.test.mjs
 
       - name: Install Trunk
         run: |

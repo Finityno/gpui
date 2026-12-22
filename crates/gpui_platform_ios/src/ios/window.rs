@@ -900,7 +900,11 @@ impl PlatformWindow for IosWindow {
 
     fn take_input_handler(&mut self) -> Option<PlatformInputHandler> {
         let handler = self.input_handler.take();
-        self.text_input_view.refresh_keyboard();
+        // A draw takes the handler every frame. With none to take, nothing the
+        // reconciliation reads has changed, so don't schedule one per frame.
+        if handler.is_some() {
+            self.text_input_view.refresh_keyboard();
+        }
         handler
     }
 

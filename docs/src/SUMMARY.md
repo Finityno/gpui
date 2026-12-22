@@ -27,7 +27,7 @@
 
 - [macOS](./platforms/macos.md)
 - [Windows](./platforms/windows.md)
-- [Linux](./platforms/linux.md)
+- [Linux and FreeBSD](./platforms/linux.md)
 - [Web](./platforms/web.md)
 
 # Examples
@@ -37,6 +37,8 @@
 # Reference
 
 - [Versioning and Releases](./reference/versioning.md)
+- [Release Notes](./reference/release-notes.md)
+- [Migration Guide](./reference/migrations.md)
 
 # Contributing
 

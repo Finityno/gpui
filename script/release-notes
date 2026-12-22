@@ -1,0 +1,108 @@
+#!/usr/bin/env node
+import { execFileSync } from "node:child_process";
+import { unlinkSync, writeFileSync } from "node:fs";
+import {
+  guidePath,
+  notesPath,
+  readRelease,
+  renderRelease,
+} from "./lib/release-notes.mjs";
+
+function git(...args) {
+  return execFileSync("git", args, { encoding: "utf8" }).trim();
+}
+
+function pullRequest(path) {
+  const subject = git(
+    "log",
+    "-1",
+    "--diff-filter=A",
+    "--format=%s",
+    "--",
+    path,
+  );
+  const pr = /\(#(\d+)\)$/.exec(subject)?.[1];
+  if (!pr)
+    throw new Error(
+      `${path}: cannot determine introducing PR; supply an explicit link`,
+    );
+  return pr;
+}
+
+function main([command, version, flag, date, ...extra]) {
+  const input = readRelease(process.cwd());
+  if (command === "check" && !version) {
+    renderRelease(input);
+    console.log(`Checked ${input.fragments.length} release notes`);
+    return;
+  }
+  if (command === "preview" && !version) {
+    const { notes, guide } = renderRelease(input);
+    console.log(notes.slice(notes.indexOf("## Unreleased")).trimEnd());
+    console.log("\n# Migration Guide\n");
+    console.log(guide.slice(guide.indexOf("## Unreleased")).trimEnd());
+    return;
+  }
+  if (
+    command !== "release" ||
+    !/^\d+\.\d+\.\d+$/.test(version) ||
+    flag !== "--date" ||
+    !/^\d{4}-\d\d-\d\d$/.test(date) ||
+    !Number.isFinite(Date.parse(date)) ||
+    new Date(date).toISOString().slice(0, 10) !== date ||
+    extra.length
+  )
+    throw new Error(
+      "Usage: script/release-notes check | preview | release X.Y.Z --date YYYY-MM-DD",
+    );
+  if (input.notes.includes(`\n## ${version} `))
+    throw new Error(`${version} already released`);
+  if (!input.fragments.length) throw new Error("No pending release notes");
+  if (git("rev-parse", "--is-shallow-repository") !== "false")
+    throw new Error("Release assembly requires full Git history");
+  if (
+    git(
+      "status",
+      "--porcelain",
+      "--untracked-files=all",
+      "--ignored",
+      "--",
+      notesPath,
+      guidePath,
+      "release_notes",
+    )
+  )
+    throw new Error(
+      "Commit pending changes to release notes and migrations first",
+    );
+
+  // Sparse checkouts can be clean and have full history while omitting files.
+  const paths = new Set(input.fragments.map(({ path }) => path));
+  const tracked = git(
+    "ls-tree",
+    "-r",
+    "--name-only",
+    "HEAD",
+    "--",
+    "release_notes",
+  );
+  for (const path of tracked.split("\n")) {
+    if (path !== "release_notes/README.md" && !paths.has(path))
+      throw new Error(`Missing ${path}; cut releases from a complete checkout`);
+  }
+
+  const { notes, guide } = renderRelease(input, { version, date, pullRequest });
+  writeFileSync(notesPath, notes);
+  if (guide !== input.guide) writeFileSync(guidePath, guide);
+  for (const { path } of input.fragments) unlinkSync(path);
+  console.log(
+    `Assembled ${input.fragments.length} entries for ${version}. Review the diff before committing.`,
+  );
+}
+
+try {
+  main(process.argv.slice(2));
+} catch (error) {
+  console.error(error.message);
+  process.exitCode = 1;
+}

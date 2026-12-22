@@ -30,7 +30,7 @@ cargo add gpui gpui_platform --features gpui_platform/font-kit,gpui_platform/way
 
 `gpui` provides the UI types. `gpui_platform` connects them to your OS.
 `font-kit` renders text on macOS; `wayland` and `x11` let the app open windows
-on Linux. You can leave all three features enabled on Windows.
+on Linux and FreeBSD. You can leave all three features enabled on Windows.
 
 ### From a source checkout {#from-source}
 

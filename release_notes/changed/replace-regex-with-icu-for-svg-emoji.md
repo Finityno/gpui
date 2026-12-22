@@ -1,0 +1,1 @@
+gpui: No longer depends on `regex`. SVG text picks an emoji font using `icu_properties`, already a dependency through `url`, which also recognizes the emoji added in Unicode 17. ([#304](https://github.com/zed-industries/gpui/pull/304))

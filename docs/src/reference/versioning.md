@@ -5,7 +5,10 @@ description: Choose compatible GPUI crates and check for breaking changes.
 
 # Versioning and Releases
 
-Before you upgrade, check the release notes for changes to APIs your app uses.
+Before you upgrade, check the [release notes](./release-notes.md) for changes
+to APIs your app uses.
+For changes that take more than a one-line fix, follow the
+[Migration Guide](./migrations.md).
 GPUI is pre-1.0, so releases can introduce breaking changes. When you look up
 an API on [docs.rs](https://docs.rs/gpui), select the version in your
 `Cargo.lock`. The link opens the latest release by default.
@@ -26,10 +29,7 @@ to check for duplicate versions.
 
 ## Find a release {#releases}
 
-Check the
-[GPUI repository's releases](https://github.com/zed-industries/gpui/releases)
-for release notes and [crates.io](https://crates.io/crates/gpui/versions) for
-published versions. To see what the next release will contain, read the
-**Unreleased** section of
-[`RELEASE_NOTES.md`](https://github.com/zed-industries/gpui/blob/main/RELEASE_NOTES.md).
+Check [crates.io](https://crates.io/crates/gpui/versions) for published
+versions. To see what the next release will contain, read the **Unreleased**
+section of the [release notes](./release-notes.md).
 After updating your lockfile, build and run your app on each platform you ship.

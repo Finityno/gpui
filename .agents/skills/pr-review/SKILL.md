@@ -93,8 +93,9 @@ Present this to the user:
 - **Approach:** how the change solves the problem, the key files and types it
   touches (link to them), and any design choices or alternatives worth
   noting. Also say whether it follows `AGENTS.md` and `CONTRIBUTING.md`: does
-  it add a `RELEASE_NOTES.md` entry when applications would notice the
-  change, cover every backend, and include a regression test?
+  it add a `release_notes/` fragment with any needed migration steps when
+  applications would notice the change, cover every backend, and include a
+  regression test?
 - **Status:** rebase result (clean, conflicting files, or a failed check),
   draft or open state, existing review decisions, and unresolved reviewer
   threads.

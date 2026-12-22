@@ -13,10 +13,10 @@ and `docs/`. For what we merge, read [CONTRIBUTING.md](CONTRIBUTING.md).
 - When renaming or removing public API, keep a `#[deprecated]` alias for a
   release so applications can migrate. Put platform-specific helpers in the
   platform crate, not in `gpui`.
-- Add an entry under **Unreleased** in `RELEASE_NOTES.md` for changes that
+- Add a [release note fragment](release_notes/README.md) for changes that
   applications using GPUI could notice: public API, behavior, observable bug
-  fixes, platform support. See the top of that file for the format and what
-  doesn't need an entry.
+  fixes, platform support. Include nontrivial migration steps in the same
+  fragment. Run `./script/release-notes check`.
 
 ## Platform backends
 

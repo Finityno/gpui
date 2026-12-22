@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { readFile, readdir } from "node:fs/promises";
 import { test } from "node:test";
+import { releaseEntries } from "../src/lib/gpui-docs.mjs";
 
 test("builds the GPUI book with working chapter links, anchors, snippets and images", async () => {
   const dist = new URL("../dist/", import.meta.url);
@@ -91,6 +92,41 @@ test("builds the GPUI book with working chapter links, anchors, snippets and ima
       await page(href),
       /<meta[^>]+http-equiv="refresh"[^>]+url=\/docs\//i,
     );
+  }
+});
+
+test("publishes release entries without contributor instructions", async () => {
+  const { notes: entries, guide } = releaseEntries();
+  const base = new URL("../dist/docs/reference/", import.meta.url);
+  const markdown = await readFile(new URL("release-notes.md", base), "utf8");
+  const html = await readFile(
+    new URL("release-notes/index.html", base),
+    "utf8",
+  );
+  const migrations = await readFile(
+    new URL("migrations/index.html", base),
+    "utf8",
+  );
+  const migrationMarkdown = await readFile(
+    new URL("migrations.md", base),
+    "utf8",
+  );
+  assert.ok(markdown.endsWith(entries.trimEnd() + "\n"));
+  assert.doesNotMatch(markdown + html, /Adding an entry/);
+  assert.match(html, /id="unreleased"/);
+  assert.match(
+    html,
+    /href="https:\/\/github\.com\/zed-industries\/gpui\/blob\/main\/RELEASE_NOTES\.md"/,
+  );
+  for (const [, anchor] of entries.matchAll(
+    /https:\/\/gpui\.rs\/docs\/reference\/migrations\/#([\w-]+)/g,
+  )) {
+    assert.ok(html.includes(`href="/docs/reference/migrations/#${anchor}"`));
+    assert.ok(migrations.includes(`id="${anchor}"`));
+    const heading = guide
+      .split("\n")
+      .find((line) => line.endsWith(` {#${anchor}}`));
+    assert.ok(migrationMarkdown.includes(heading.split(" {#")[0]));
   }
 });
 

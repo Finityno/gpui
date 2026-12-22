@@ -69,9 +69,10 @@ Below, `<upstream>` and `<push-remote>` stand for the names you found.
 5. A PR should be about one thing (`CONTRIBUTING.md`). Stop if the change
    mixes unrelated features or refactoring, and suggest how to split it.
 6. If applications using GPUI could notice the change (see the top of
-   `RELEASE_NOTES.md`), make sure it adds an entry under **Unreleased**. Write
-   one from the diff if it's missing and commit it with the change. Once the PR
-   is open, link it from the entry and push that too.
+   `release_notes/README.md`), make sure it adds a fragment with any nontrivial
+   migration steps. Write one from the diff if it's missing. Run
+   `./script/release-notes check` and commit the fragment with the change.
+   The release command adds the PR link.
 
 ## 4. Branch and rebase
 
