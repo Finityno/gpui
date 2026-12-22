@@ -4208,11 +4208,18 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    fn rgba_pixel(image: &gpui::BgraImage, x: u32, y: u32) -> [u8; 4] {
+        let width = u32::from(image.size().width);
+        let [blue, green, red, alpha] = image.pixels()[(y * width + x) as usize];
+        [red, green, blue, alpha]
+    }
+
     /// Channels are compared with a small tolerance so the assertions hold across
     /// drivers without pinning exact rasterizer output.
     #[cfg(target_os = "linux")]
-    fn assert_pixel(image: &image::RgbaImage, x: u32, y: u32, expected: [u8; 4]) {
-        let actual = image.get_pixel(x, y).0;
+    fn assert_pixel(image: &gpui::BgraImage, x: u32, y: u32, expected: [u8; 4]) {
+        let actual = rgba_pixel(image, x, y);
         assert!(
             actual
                 .iter()
@@ -4239,7 +4246,7 @@ mod tests {
         scene.finish();
 
         let image = renderer.render_scene_to_image(&scene, device_size(64, 32))?;
-        assert_eq!(image.dimensions(), (64, 32));
+        assert_eq!(image.size(), device_size(64, 32));
         assert_pixel(&image, 8, 16, RED);
         assert_pixel(&image, 24, 16, RED);
         assert_pixel(&image, 40, 16, BLUE);
@@ -4344,7 +4351,7 @@ mod tests {
             if quad.rounded_clip != 0 { quad.rounded_clip = 100; }
         }
         let nested = renderer.render_scene_to_image(&scene, device_size(32, 32))?;
-        assert_eq!(nested.get_pixel(3, 3), image.get_pixel(3, 3));
+        assert_eq!(rgba_pixel(&nested, 3, 3), rgba_pixel(&image, 3, 3));
         assert_pixel(&nested, 1, 1, BLUE);
         assert_pixel(&nested, 16, 16, RED);
         Ok(())
@@ -4360,19 +4367,19 @@ mod tests {
 
         // 13 px rows are 52 bytes, forcing readback to strip copy-row padding.
         let image = renderer.render_scene_to_image(&scene, device_size(13, 7))?;
-        assert_eq!(image.dimensions(), (13, 7));
+        assert_eq!(image.size(), device_size(13, 7));
         assert_pixel(&image, 0, 0, BLACK);
         assert_pixel(&image, 3, 3, RED);
         assert_pixel(&image, 12, 6, BLACK);
 
         let image = renderer.render_scene_to_image(&scene, device_size(17, 9))?;
-        assert_eq!(image.dimensions(), (17, 9));
+        assert_eq!(image.size(), device_size(17, 9));
         assert_pixel(&image, 3, 3, RED);
         assert_pixel(&image, 16, 8, BLACK);
 
         let image = renderer.render_scene_to_image(&Scene::default(), device_size(13, 7))?;
-        assert_eq!(image.dimensions(), (13, 7));
-        assert!(image.pixels().all(|pixel| pixel.0 == BLACK));
+        assert_eq!(image.size(), device_size(13, 7));
+        assert!(image.pixels().iter().all(|&pixel| pixel == BLACK));
         Ok(())
     }
 
@@ -4456,7 +4463,7 @@ mod tests {
         fractional_scene.finish();
         let image = renderer.render_scene_to_image(&fractional_scene, device_size(32, 32))?;
         assert_pixel(&image, 8, 8, RED);
-        let edge = image.get_pixel(12, 8).0;
+        let edge = rgba_pixel(&image, 12, 8);
         assert!(
             (100..=155).contains(&edge[0]) && edge[1] == 0 && edge[2] == 0,
             "half-covered edge pixel was {edge:?}"
@@ -4994,7 +5001,7 @@ mod tests {
     fn render_lenses(
         renderer: &mut WgpuHeadlessRenderer,
         origins: &[(f32, f32)],
-    ) -> anyhow::Result<image::RgbaImage> {
+    ) -> anyhow::Result<gpui::BgraImage> {
         let mut scene = Scene::default();
         for &(x, y) in origins {
             scene.insert_primitive(lens_path(x, y, gpui::red())?);
@@ -5004,14 +5011,15 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
-    fn assert_black_outside(image: &image::RgbaImage, boxes: &[(i64, i64)]) {
-        for (x, y, pixel) in image.enumerate_pixels() {
+    fn assert_black_outside(image: &gpui::BgraImage, boxes: &[(i64, i64)]) {
+        for (index, &pixel) in image.pixels().iter().enumerate() {
+            let (x, y) = (index as i32 % TILED_WIDTH, index as i32 / TILED_WIDTH);
             let inside = boxes.iter().any(|&(left, top)| {
                 (left - 2..left + 43).contains(&(x as i64))
                     && (top - 2..top + 43).contains(&(y as i64))
             });
             if !inside {
-                assert_eq!(pixel.0, BLACK, "stray path pixel at ({x}, {y})");
+                assert_eq!(pixel, BLACK, "stray path pixel at ({x}, {y})");
             }
         }
     }
@@ -5043,10 +5051,12 @@ mod tests {
                     {
                         continue;
                     }
-                    let actual = image.get_pixel(x as u32, y as u32).0;
-                    let expected = reference
-                        .get_pixel((reference_x + offset_x) as u32, (reference_y + offset_y) as u32)
-                        .0;
+                    let actual = rgba_pixel(&image, x as u32, y as u32);
+                    let expected = rgba_pixel(
+                        &reference,
+                        (reference_x + offset_x) as u32,
+                        (reference_y + offset_y) as u32,
+                    );
                     for (actual, expected) in actual.iter().zip(expected) {
                         max_difference = max_difference.max(actual.abs_diff(expected));
                     }
@@ -5107,7 +5117,7 @@ mod tests {
 
         // Rejection must leave the renderer usable.
         let image = renderer.render_scene_to_image(&Scene::default(), device_size(4, 4))?;
-        assert_eq!(image.dimensions(), (4, 4));
+        assert_eq!(image.size(), device_size(4, 4));
         Ok(())
     }
 

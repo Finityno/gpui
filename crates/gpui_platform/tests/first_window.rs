@@ -1,12 +1,12 @@
 //! An app that runs from a bundle has its first window drawn and on screen before AppKit
 //! finishes launching it.
 //!
-//! AppKit needs the main thread for this, so the test has no harness. It starts itself again as
-//! a plain executable and from a bundle, and neither run activates itself.
+//! AppKit needs the main thread for this, so the test has a harness of its own. It starts itself
+//! again as a plain executable and from a bundle, and neither run activates itself.
 
 #[cfg(target_os = "macos")]
-fn main() -> anyhow::Result<()> {
-    macos::main()
+fn main() {
+    macos::main();
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -22,6 +22,7 @@ mod macos {
         App, Bounds, Context, Render, Window, WindowBounds, WindowOptions, div, prelude::*, px,
         size,
     };
+    use libtest_mimic::{Arguments, Trial};
     use objc2_foundation::{NSNotification, NSNotificationCenter, ns_string};
 
     const LAUNCHED: &str = "GPUI_FIRST_WINDOW_LAUNCHED";
@@ -38,12 +39,18 @@ mod macos {
 </plist>
 "#;
 
-    pub(crate) fn main() -> Result<()> {
+    pub(crate) fn main() {
         if std::env::var_os(LAUNCHED).is_some() {
             launch();
-            return Ok(());
+            return;
         }
+        let test = Trial::test("the_first_window_is_drawn_before_a_bundled_app_finishes_launching", || {
+            compare_launches().map_err(|error| format!("{error:#}").into())
+        });
+        libtest_mimic::run(&Arguments::from_args(), vec![test]).exit();
+    }
 
+    fn compare_launches() -> Result<()> {
         let executable = std::env::current_exe()?;
         // What an unbundled app shows waits for its Dock icon and menu bar.
         let output = launched(&executable)?;
@@ -59,10 +66,10 @@ mod macos {
         fs::remove_dir_all(&directory)?;
         let output = output?;
         ensure!(output == "frame frame launched", "bundled: {output:?}");
-        println!("the first window is drawn before a bundled app finishes launching ... ok");
         Ok(())
     }
 
+    #[expect(clippy::disallowed_methods, reason = "no executor runs here")]
     fn launched(executable: &Path) -> Result<String> {
         let output = Command::new(executable)
             .env(LAUNCHED, "1")
