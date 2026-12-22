@@ -6840,6 +6840,22 @@ mod backdrop_blur_memory_tests {
     /// in a cache the gauges cannot see, as Metal Performance Shaders' did.
     #[test]
     fn frosted_surfaces_share_one_small_scratch_and_hold_nothing_else() {
+        // The device counts what every renderer of this process holds, so
+        // the other tests would be measured too: this runs again on its own.
+        const ALONE: &str = "GPUI_TEST_ALONE_IN_PROCESS";
+        if std::env::var_os(ALONE).is_none() {
+            let (_, module) = module_path!().split_once("::").expect("a module of this crate");
+            let name = format!("{module}::frosted_surfaces_share_one_small_scratch_and_hold_nothing_else");
+            #[allow(clippy::disallowed_methods, reason = "the test thread has nothing else to do while the child runs")]
+            let output = std::process::Command::new(std::env::current_exe().expect("current test executable path"))
+                .args([name.as_str(), "--exact"])
+                .env(ALONE, "1")
+                .output()
+                .expect("running the test in a process of its own");
+            let printed = String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.success() && printed.contains("1 passed"), "{printed}");
+            return;
+        }
         let mut renderer = MetalRenderer::new_headless(Arc::new(Mutex::new(
             InstanceBufferPool::default(),
         ))).expect("creating a headless Metal renderer");
