@@ -56,6 +56,7 @@ use smallvec::SmallVec;
 use std::{
     any::{Any, TypeId},
     cell::RefCell,
+    collections::hash_map::Entry,
     mem,
     ops::Range,
     rc::Rc,
@@ -74,7 +75,11 @@ pub(crate) struct DispatchTree {
     /// How many nodes there were as each deferred draw began to prepaint.
     deferred_starts: Vec<usize>,
     focusable_node_ids: FxHashMap<FocusId, DispatchNodeId>,
+    /// The latest node of each view.
     view_node_ids: FxHashMap<EntityId, DispatchNodeId>,
+    /// The earlier nodes of views mounted more than once in the frame, oldest
+    /// first. Nearly always empty.
+    shared_view_nodes: Vec<(EntityId, DispatchNodeId)>,
     keymap: Rc<RefCell<Keymap>>,
     action_registry: Rc<ActionRegistry>,
     /// Trackers for `nodes`, `focusable_node_ids` and `view_node_ids`; the
@@ -228,6 +233,9 @@ impl DispatchTree {
         for (&id, &node) in &self.view_node_ids {
             assert_eq!(self.node(node).view_id, Some(id), "stale view lookup");
         }
+        for &(id, node) in &self.shared_view_nodes {
+            assert_eq!(self.node(node).view_id, Some(id), "stale shared view");
+        }
         self.nodes
             .iter()
             .enumerate()
@@ -239,7 +247,10 @@ impl DispatchTree {
                     );
                 }
                 if let Some(id) = node.view_id {
-                    assert!(self.view_node_ids.contains_key(&id), "missing view at {ix}");
+                    assert!(
+                        self.view_nodes(id).any(|node| node.0 == ix),
+                        "missing view at {ix}"
+                    );
                 }
                 assert!(
                     node.parent.is_none_or(|parent| parent.0 < ix),
@@ -276,6 +287,7 @@ impl DispatchTree {
             deferred_starts: Vec::new(),
             focusable_node_ids: FxHashMap::default(),
             view_node_ids: FxHashMap::default(),
+            shared_view_nodes: Vec::new(),
             keymap,
             action_registry,
             shrink: Default::default(),
@@ -287,6 +299,7 @@ impl DispatchTree {
         self.context_stack.clear();
         self.view_stack.clear();
         self.deferred_starts.clear();
+        self.shared_view_nodes.clear();
         let [nodes, focusable_node_ids, view_node_ids] = &mut self.shrink;
         nodes.clear_vec(&mut self.nodes);
         focusable_node_ids.clear_map(&mut self.focusable_node_ids);
@@ -382,7 +395,11 @@ impl DispatchTree {
         if self.view_stack.last().copied() != Some(view_id) {
             let node_id = *self.node_stack.last().unwrap();
             self.nodes[node_id.0].view_id = Some(view_id);
-            self.view_node_ids.insert(view_id, node_id);
+            if let Some(earlier) = self.view_node_ids.insert(view_id, node_id)
+                && earlier != node_id
+            {
+                self.shared_view_nodes.push((view_id, earlier));
+            }
             self.view_stack.push(view_id);
         }
     }
@@ -571,6 +588,17 @@ impl DispatchTree {
 
             if let Some(view_id) = node.view_id {
                 self.view_node_ids.remove(&view_id);
+            }
+        }
+        // A view also mounted before `index` goes back to its latest node there.
+        self.shared_view_nodes.retain(|&(_, node)| node.0 < index);
+        let mut ix = self.shared_view_nodes.len();
+        while ix > 0 {
+            ix -= 1;
+            let (view_id, node) = self.shared_view_nodes[ix];
+            if let Entry::Vacant(entry) = self.view_node_ids.entry(view_id) {
+                entry.insert(node);
+                self.shared_view_nodes.remove(ix);
             }
         }
         self.nodes.truncate(index);
@@ -830,14 +858,30 @@ impl DispatchTree {
         focus_path
     }
 
+    /// The view and its ancestors, innermost first, for every place the
+    /// frame mounted it.
     pub(crate) fn view_path_reversed(&self, view_id: EntityId) -> impl Iterator<Item = EntityId> {
-        let current_node_id = self.view_node_ids.get(&view_id).copied();
+        self.view_nodes(view_id).flat_map(|node_id| {
+            std::iter::successors(Some(self.node(node_id)), |node| {
+                Some(self.node(node.parent?))
+            })
+            .filter_map(|node| node.view_id)
+        })
+    }
 
-        std::iter::successors(
-            current_node_id.map(|node_id| self.node(node_id)),
-            |node_id| Some(self.node(node_id.parent?)),
-        )
-        .filter_map(|node| node.view_id)
+    fn view_nodes(&self, view_id: EntityId) -> impl Iterator<Item = DispatchNodeId> {
+        let latest = self.view_node_ids.get(&view_id).copied();
+        let earlier = self
+            .shared_view_nodes
+            .iter()
+            .filter(move |(id, _)| *id == view_id)
+            .map(|&(_, node)| node);
+        latest.into_iter().chain(earlier)
+    }
+
+    /// Whether the frame mounted any view more than once.
+    pub(crate) fn has_shared_views(&self) -> bool {
+        !self.shared_view_nodes.is_empty()
     }
 
     pub(crate) fn node(&self, node_id: DispatchNodeId) -> &DispatchNode {
@@ -894,6 +938,45 @@ mod tests {
             Rc::new(RefCell::new(Keymap::new(bindings))),
             Rc::new(registry),
         )
+    }
+
+    #[test]
+    fn a_view_mounted_twice_keeps_both_places_and_survives_truncation() {
+        let view = crate::EntityId::from;
+        let mut tree = test_dispatch_tree(Vec::new());
+        let mount = |tree: &mut DispatchTree, ids: &[u64]| {
+            for &id in ids {
+                tree.push_node();
+                tree.set_view_id(view(id));
+            }
+            for _ in ids {
+                tree.pop_node();
+            }
+        };
+        mount(&mut tree, &[1, 9]);
+        assert!(!tree.has_shared_views());
+        mount(&mut tree, &[2, 9]);
+        let end = tree.len();
+        mount(&mut tree, &[3, 9]);
+        assert!(tree.has_shared_views());
+        let mut path: Vec<_> = tree.view_path_reversed(view(9)).collect();
+        path.sort();
+        assert_eq!(path, [1, 2, 3, 9, 9, 9].map(view));
+        tree.snapshot();
+
+        tree.truncate(end);
+        assert_eq!(
+            tree.view_path_reversed(view(9)).collect::<Vec<_>>(),
+            [9, 2, 9, 1].map(view)
+        );
+        tree.snapshot();
+        tree.truncate(2);
+        assert!(!tree.has_shared_views());
+        assert_eq!(
+            tree.view_path_reversed(view(9)).collect::<Vec<_>>(),
+            [9, 1].map(view)
+        );
+        tree.snapshot();
     }
 
     struct PendingInputTestView {

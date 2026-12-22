@@ -102,7 +102,7 @@ impl TestPlatform {
     /// call; once they run out it returns `None`. Replaces any samples an
     /// earlier script left unread, so a draw that took fewer samples than
     /// scripted cannot shift the next script's readings.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "profiler"))]
     pub(crate) fn script_draw_resource_samples(
         &self,
         samples: impl IntoIterator<Item = crate::ResourceSample>,
@@ -113,7 +113,7 @@ impl TestPlatform {
     }
 
     /// Takes the scripted samples no call has read yet.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "profiler"))]
     pub(crate) fn take_unread_draw_resource_samples(&self) -> Vec<crate::ResourceSample> {
         self.draw_resources.borrow_mut().samples.drain(..).collect()
     }
@@ -121,7 +121,7 @@ impl TestPlatform {
     /// Takes the `process_counters` argument of every
     /// [`Platform::sample_draw_resources`] call made since the last time
     /// this was called.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "profiler"))]
     pub(crate) fn take_draw_resource_requests(&self) -> Vec<bool> {
         std::mem::take(&mut self.draw_resources.borrow_mut().requests)
     }
