@@ -1072,6 +1072,9 @@ pub struct App {
     /// Whether lists draw rows again from the last frame on frames that only
     /// scrolled them. See [`App::set_list_row_replay`].
     pub(crate) list_row_replay: bool,
+    /// Whether elements that lay out items of their own draw them again from
+    /// the last frame. See [`App::set_item_replay`].
+    pub(crate) item_replay: bool,
 
     // assets
     loading_assets: FxHashMap<(TypeId, u64), Box<dyn Any>>,
@@ -1184,6 +1187,7 @@ impl App {
                 fixed_views: FxHashSet::default(),
                 list_row_replay:
                     crate::window::view_retention::list_rows::list_row_replay_from_environment(),
+                item_replay: crate::window::view_retention::list_rows::from_environment("GPUI_ITEM_REPLAY"),
                 entities,
                 new_entity_observers: SubscriberSet::new(),
                 windows: SlotMap::with_key(),

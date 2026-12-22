@@ -44,6 +44,10 @@ pub struct FrameWorkStats {
     /// With list row replay on, the rows of `list`s built by the row closure
     /// and recorded, to be drawn again on a later frame.
     pub list_rows_built: u64,
+    /// The items of [`crate::RecordedItems`] drawn again from the last frame.
+    pub items_replayed: u64,
+    /// The items of [`crate::RecordedItems`] built, and recorded.
+    pub items_built: u64,
     /// With view retention on, why the views that were built were built
     /// rather than drawn again from the last frame.
     pub view_rebuilds: ViewRebuildCounts,

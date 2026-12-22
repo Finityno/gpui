@@ -93,7 +93,7 @@ mod tab_stop;
 
 pub use a11y::A11ySubtreeBuilder;
 pub use frame_work::{FrameWorkStats, ViewRebuildCounts};
-pub use view_retention::{DrawDependency, ViewRebuildReason};
+pub use view_retention::{DrawDependency, ViewRebuildReason, list_rows::{RecordedItem, RecordedItems}};
 pub(crate) use frame_work::add_elapsed;
 pub(crate) use glyph_painting::{LineGlyphPainter, LineGlyphsLayout};
 mod native_view;
@@ -4987,7 +4987,8 @@ impl Window {
         let mut views = self.invalidator.take_views();
         if cx.view_retention() {
             self.begin_retained_views_frame(&views);
-            self.view_retention.shrinking_moves = cx.records_list_rows();
+            self.view_retention.shrinking_moves = cx.records_list_rows() || cx.records_items();
+            self.view_retention.build_scopes.clear();
         }
         for entity in views.drain() {
             self.mark_view_dirty(entity);
@@ -5861,7 +5862,13 @@ impl Window {
             self.rendered_frame.mouse_listeners
                 [range.start.mouse_listeners_index..range.end.mouse_listeners_index]
                 .iter_mut()
-                .map(|listener| listener.take()),
+                .map(|listener| {
+                    let mut listener = listener.take();
+                    if let (Some(moved), Some(listener)) = (moved, listener.as_mut()) {
+                        moved.groups.listener(listener);
+                    }
+                    listener
+                }),
         );
         // Window controls (the caption, drag strips, minimize, maximize and
         // close buttons) are hit-tested against the rendered frame's list, so

@@ -557,6 +557,11 @@ pub(crate) struct ViewRetention {
     /// one was drawn moved in this frame, and the task asking for a frame
     /// that settles them once they stop moving. See [`moving`].
     pub(crate) moves_enabled: bool,
+    /// Whether a view may be drawn moved in group containers built since.
+    pub(crate) group_moves_enabled: bool,
+    /// Whether each thing being built now is built only for being somewhere
+    /// else than it was, innermost last; see [`list_rows::RecordedItems`].
+    pub(crate) build_scopes: Vec<bool>,
     /// Whether views dirty only because views nested in them are drawn again
     /// around them (off with `GPUI_RETAINED_VIEW_SPLICES=0`); see [`splice`].
     pub(crate) splices_enabled: bool,
@@ -607,6 +612,8 @@ impl ViewRetention {
             frames_since_verification: 0,
             verification_interval: verification_interval(),
             moves_enabled: moves_from_environment(),
+            group_moves_enabled: list_rows::from_environment("GPUI_GROUP_MOVES"),
+            build_scopes: Vec::new(),
             splices_enabled: splices_from_environment(),
             mask_reads: Default::default(),
             shrinking_moves: false,
@@ -1496,6 +1503,7 @@ impl Window {
         moved: Option<ViewMove>,
         cx: &mut App,
     ) -> usize {
+        let group_moves = moved.as_ref().map(|moved| moved.groups.clone()).unwrap_or_default();
         let (prepaint_range, dependencies, hovers) = {
             let records = &self.rendered_frame.retained_views.records;
             let record = &records[previous];
@@ -1519,7 +1527,7 @@ impl Window {
             (
                 record.prepaint_range.clone(),
                 record.dependencies.clone(),
-                record.hovers.clone(),
+                group_moves.hovers(&record.hovers),
             )
         };
         let hovers_start = self.view_retention.hovers.len();
@@ -1598,23 +1606,23 @@ impl Window {
                 dependencies: record.dependencies.written_up_to(writes_now),
                 own_dependencies: record.own_dependencies.written_up_to(writes_now),
                 prepaint_dependencies: record.prepaint_dependencies.written_up_to(writes_now),
-                hovers: record.hovers.clone(),
-                own_hovers: record.own_hovers.clone(),
-                groups: record.groups.clone(),
+                hovers: group_moves.hovers(&record.hovers),
+                own_hovers: group_moves.hovers(&record.own_hovers),
+                groups: group_moves.reads(&record.groups),
                 fresh_hitboxes: 0..0,
                 prepaint_layout_keys: record.prepaint_layout_keys.clone(),
                 layout: record.layout.clone(),
                 unsettled: record.unsettled || moved.is_some(),
                 stays_put: record.stays_put,
                 read_mask: record.read_mask,
-                moved: if index == previous { moved } else { None },
+                moved: if index == previous { moved.clone() } else { None },
                 paint_mask: match &moved {
                     Some(moved) if index != previous => moved.mask_of(&record.paint_mask),
                     _ => record.paint_mask,
                 },
                 source: record.source.clone(),
                 layout_scope: record.layout_scope,
-                inherited_groups: record.inherited_groups.clone(),
+                inherited_groups: group_moves.inherited(&record.inherited_groups),
                 layout_blocked: record.layout_blocked,
             });
             unsettled |= record.unsettled || moved.is_some();
@@ -1643,6 +1651,7 @@ impl Window {
             delta: moved.delta,
             old_outer: record.paint_mask,
             new_outer: paint_mask,
+            groups: moved.groups.clone(),
         });
 
         let start = self.paint_index();
@@ -2572,8 +2581,10 @@ impl Window {
             let recording = window.begin_view_layout(cx);
             #[cfg(feature = "profiler")]
             window.record_view_render(entity, view_name);
+            window.view_retention.build_scopes.push(false);
             let mut element = render(window, cx);
             let layout_id = element.request_layout(window, cx);
+            window.view_retention.build_scopes.pop();
             let (layout, dependencies) = window.finish_view_layout(recording, layout_id, cx);
             (
                 layout_id,
@@ -2616,12 +2627,15 @@ impl Window {
                 dependencies,
             } => {
                 let recording = window.begin_view_prepaint(global_id, source, cx);
+                window.view_retention.build_scopes.push(false);
                 element.prepaint(window, cx);
+                window.view_retention.build_scopes.pop();
                 let record =
                     window.finish_view_prepaint(recording, bounds, layout, Some(dependencies), cx);
                 ViewPrepaint::Built { element, record }
             }
             ViewLayout::Retained { previous } => {
+                let only_moved;
                 if window.view_context_matches(previous, bounds) {
                     #[cfg(feature = "profiler")]
                     window.draw_clock.count_reuse();
@@ -2637,12 +2651,18 @@ impl Window {
                             cx,
                         ));
                     }
-                    Err(refusal) => culprits::blame_refused_move(entity, refusal),
+                    Err(refusal) => {
+                        only_moved = refusal.is_of_place();
+                        culprits::blame_refused_move(entity, refusal);
+                    }
                 }
                 window.note_rebuild(entity, ViewRebuildReason::ContextChanged);
                 #[cfg(feature = "profiler")]
                 window.record_view_render(entity, view_name);
-                window.build_at_kept_layout(previous, bounds, global_id, source, render, cx)
+                window.view_retention.build_scopes.push(only_moved);
+                let built = window.build_at_kept_layout(previous, bounds, global_id, source, render, cx);
+                window.view_retention.build_scopes.pop();
+                built
             }
             ViewLayout::Spliced(splice) => {
                 let previous = splice.previous;
@@ -2662,9 +2682,13 @@ impl Window {
                 window.note_rebuild(entity, ViewRebuildReason::ContextChanged);
                 #[cfg(feature = "profiler")]
                 window.record_view_render(entity, view_name);
-                window.build_at_kept_layout(previous, bounds, global_id, source, render, cx)
+                window.view_retention.build_scopes.push(false);
+                let built = window.build_at_kept_layout(previous, bounds, global_id, source, render, cx);
+                window.view_retention.build_scopes.pop();
+                built
             }
             ViewLayout::Cached => {
+                let mut only_moved = false;
                 match window.reusable_view(global_id, entity, cx) {
                     Ok(previous) if window.view_context_matches(previous, bounds) => {
                         #[cfg(feature = "profiler")]
@@ -2684,7 +2708,10 @@ impl Window {
                                     cx,
                                 ));
                             }
-                            Err(refusal) => culprits::blame_refused_move(entity, refusal),
+                            Err(refusal) => {
+                                only_moved = refusal.is_of_place();
+                                culprits::blame_refused_move(entity, refusal);
+                            }
                         }
                         window.note_rebuild(entity, ViewRebuildReason::ContextChanged)
                     }
@@ -2699,7 +2726,10 @@ impl Window {
                 }
                 #[cfg(feature = "profiler")]
                 window.record_view_render(entity, view_name);
-                window.build_view_at(bounds, global_id, source, render, cx)
+                window.view_retention.build_scopes.push(only_moved);
+                let built = window.build_view_at(bounds, global_id, source, render, cx);
+                window.view_retention.build_scopes.pop();
+                built
             }
         });
         cx.pop_untracked_reads(untracked);

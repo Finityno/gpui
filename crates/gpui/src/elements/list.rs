@@ -2799,7 +2799,7 @@ impl Element for List {
         // scrolled as they were and drawn again only when that lands them on
         // whole device pixels.
         state.snap_scale = Some(window.scale_factor())
-            .filter(|scale| cx.records_list_rows() && scale.fract() == 0.);
+            .filter(|scale| (cx.records_list_rows() || cx.records_items()) && scale.fract() == 0.);
         let mut records = cx.records_list_rows().then(|| RowRecords {
             replay: window.list_rows_replayable(
                 &[&state.scrolls, &state.version, &state.item_version, &state.at_end],
