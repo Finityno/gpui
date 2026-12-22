@@ -374,6 +374,8 @@ pub struct MetalRenderer {
     backdrop_downsample_override: Option<u32>,
     depth_write_state: MetalDepthStencilState,
     depth_test_state: MetalDepthStencilState,
+    /// Draws everywhere, whatever is in front, and leaves the depth alone.
+    depth_ignore_state: MetalDepthStencilState,
     instance_buffer_pool: Arc<Mutex<InstanceBufferPool>>,
     sprite_atlas: Rc<MetalAtlas>,
     core_video_texture_cache: CFRetained<CVMetalTextureCache>,
@@ -882,8 +884,9 @@ impl MetalRenderer {
             BACKDROP_SCRATCH_FORMAT,
         )?;
 
-        let depth_write_state = build_depth_stencil_state(&device, true)?;
-        let depth_test_state = build_depth_stencil_state(&device, false)?;
+        let depth_write_state = build_depth_stencil_state(&device, MTLCompareFunction::Greater, true)?;
+        let depth_test_state = build_depth_stencil_state(&device, MTLCompareFunction::Greater, false)?;
+        let depth_ignore_state = build_depth_stencil_state(&device, MTLCompareFunction::Always, false)?;
 
         let command_queue = device.newCommandQueue().context("creating command queue")?;
         let supports_shared_storage = cfg!(target_os = "ios") || is_apple_gpu;
@@ -942,6 +945,7 @@ impl MetalRenderer {
             backdrop_downsample_override: None,
             depth_write_state,
             depth_test_state,
+            depth_ignore_state,
             instance_buffer_pool,
             sprite_atlas,
             core_video_texture_cache,
@@ -2192,6 +2196,7 @@ impl MetalRenderer {
         // Headless callers do not have a Cocoa event-loop pool to release
         // autoreleased command buffers and render-pass descriptors.
         objc2::rc::autoreleasepool(|_| {
+            check_render_target_size(size)?;
             self.update_intermediate_textures(size)?;
             self.render_offscreen(scene, size)
         })
@@ -2255,9 +2260,7 @@ impl MetalRenderer {
         scene: &Scene,
         size: Size<DevicePixels>,
     ) -> Result<MetalCommandBuffer> {
-        if size.width.0 <= 0 || size.height.0 <= 0 {
-            anyhow::bail!("Invalid size for render_scene: {:?}", size);
-        }
+        check_render_target_size(size)?;
 
         objc2::rc::autoreleasepool(|_| {
             self.update_intermediate_textures(size)?;
@@ -2574,7 +2577,8 @@ impl MetalRenderer {
         if let (Some(previous), Some(rects), Some(pipeline)) =
             (previous_frame.filter(|_| joined.is_none()), &damage, &self.previous_frame_pipeline)
         {
-            command_encoder.setDepthStencilState(None);
+            // Metal does not allow going back to no state at all.
+            command_encoder.setDepthStencilState(Some(&self.depth_ignore_state));
             draw_undamaged(&command_encoder, pipeline, previous, rects, viewport_size);
         }
         command_encoder.endEncoding();
@@ -3777,10 +3781,11 @@ fn build_backdrop_blur_pass_pipeline_state(
 
 fn build_depth_stencil_state(
     device: &ProtocolObject<dyn MTLDevice>,
+    compare: MTLCompareFunction,
     write_depth: bool,
 ) -> Result<MetalDepthStencilState> {
     let descriptor = MTLDepthStencilDescriptor::new();
-    descriptor.setDepthCompareFunction(MTLCompareFunction::Greater);
+    descriptor.setDepthCompareFunction(compare);
     descriptor.setDepthWriteEnabled(write_depth);
     device
         .newDepthStencilStateWithDescriptor(&descriptor)
