@@ -3231,6 +3231,12 @@ impl ChangedBounds {
         mask: impl Fn(&T) -> &ContentMask<ScaledPixels>,
         extent: impl Fn(&T) -> Option<(Bounds<ScaledPixels>, &ContentMask<ScaledPixels>)>,
     ) -> Option<()> {
+        // A line of text that moved, all of it under one mask. What scrolls
+        // fills that mask as a rule, and one rectangle is cheaper to tell
+        // than each glyph's two. First, as it covers most of what is left.
+        for run in copied.iter().filter(|run| run.shifted) {
+            self.add_masked(mask(&new[run.to]));
+        }
         let (mut old_done, mut new_done) = (0, 0);
         for run in copied {
             // Painted before one it used to come after: compared below, with
@@ -3241,13 +3247,7 @@ impl ChangedBounds {
             let glyphs = &new[run.to..run.to + run.count];
             let between = [old_done..run.from, new_done..run.to];
             self.compare_between([old, new], lines, between, &clipped, &loops, &mask, &extent)?;
-            if run.shifted {
-                // A line of text, all of it under one mask. What scrolls
-                // fills that mask as a rule, and one rectangle is cheaper to
-                // tell than each glyph's two.
-                let (_, mask) = extent(glyphs.first()?)?;
-                self.add_masked(mask);
-            } else if glyphs.first().is_some_and(&clipped) {
+            if !run.shifted && glyphs.first().is_some_and(&clipped) {
                 for glyph in glyphs {
                     let (bounds, mask) = extent(glyph)?;
                     self.add(&bounds, mask);
