@@ -22,7 +22,7 @@ use anyhow::{Context as _, Result};
 use gpui::{DevicePixels, Size};
 use objc2::{rc::Retained, runtime::{AnyObject, ProtocolObject}};
 use objc2_core_foundation::{CFDictionary, CFRetained, CFString, CFType, kCFBooleanTrue};
-use objc2_core_graphics::{CGColorSpace, kCGColorSpaceDisplayP3};
+use objc2_core_graphics::{CGColorSpace, kCGColorSpaceDisplayP3, kCGColorSpaceSRGB};
 use objc2_core_video::{
     CVPixelBuffer, CVPixelBufferCreate, CVPixelBufferGetIOSurface,
     kCVPixelBufferIOSurfacePropertiesKey, kCVPixelBufferMetalCompatibilityKey,
@@ -283,9 +283,7 @@ fn new_surface(
             .and_then(|surface| Ok((surface_texture(device, &surface, size)?, surface)));
         match made {
             Ok((texture, surface)) => {
-                if use_display_p3 {
-                    tag_display_p3(&surface);
-                }
+                tag_color_space(&surface, use_display_p3)?;
                 return Ok(WindowSurface { surface, texture, held: None, presented_at: None });
             }
             Err(error) => failure = Some(error),
@@ -344,18 +342,18 @@ fn surface_texture(
         .context("making a texture of a window surface")
 }
 
-/// An untagged surface is shown as a layer without a color space shows its
-/// drawables: unconverted, in the display's own colors.
-fn tag_display_p3(surface: &IOSurfaceRef) {
-    // SAFETY: The constant is extern, from Core Graphics.
-    let name = unsafe { kCGColorSpaceDisplayP3 };
-    let Some(properties) = CGColorSpace::with_name(Some(name)).and_then(|space| space.property_list())
-    else {
-        log::error!("unable to create the Display P3 color space");
-        return;
-    };
-    // SAFETY: The key takes a color space's property list, which this is.
+/// Has the window server convert the surface from the color space it is drawn
+/// in. AppKit makes a view's `CAMetalLayer` sRGB when it has no color space; a
+/// surface without one would show in the display's own, wider on most Macs.
+fn tag_color_space(surface: &IOSurfaceRef, use_display_p3: bool) -> Result<()> {
+    // SAFETY: Both are constants CoreGraphics exports.
+    let name = unsafe { if use_display_p3 { kCGColorSpaceDisplayP3 } else { kCGColorSpaceSRGB } };
+    let properties = CGColorSpace::with_name(Some(name))
+        .and_then(|space| space.property_list())
+        .context("the window's color space")?;
+    // SAFETY: The key is documented to take a color space's property list.
     unsafe { surface.set_value(kIOSurfaceColorSpace, &properties) };
+    Ok(())
 }
 
 #[cfg(test)]
@@ -419,6 +417,24 @@ mod tests {
         swapchain.surfaces[waiting].surface.decrement_use_count();
         let acquired = swapchain.acquire(&device, false)?.context("the surface that came back")?;
         assert_eq!((acquired.index, acquired.held), (waiting, Some(frame(1))));
+        Ok(())
+    }
+
+    /// Without a color space the window server would show the surface in the
+    /// display's own.
+    #[test]
+    fn surfaces_carry_the_windows_color_space() -> anyhow::Result<()> {
+        let device = MTLCreateSystemDefaultDevice().context("a Metal device")?;
+        // SAFETY: Both are constants CoreGraphics exports.
+        let names = unsafe { [(false, kCGColorSpaceSRGB), (true, kCGColorSpaceDisplayP3)] };
+        for (use_display_p3, name) in names {
+            let surface = super::new_surface(&device, SIZE, use_display_p3)?.surface;
+            // SAFETY: Reading a documented property of a live surface.
+            let tagged = unsafe { surface.value(kIOSurfaceColorSpace) };
+            let expected = CGColorSpace::with_name(Some(name)).and_then(|space| space.property_list());
+            assert!(expected.is_some());
+            assert_eq!(tagged, expected);
+        }
         Ok(())
     }
 
