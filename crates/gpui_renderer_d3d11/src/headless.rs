@@ -28,7 +28,7 @@ impl D3D11HeadlessRenderer {
             .context("Creating headless DirectX renderer")?;
         Ok(Self {
             #[cfg(feature = "bench-support")]
-            gpu_frame_profiler: profiler::GpuFrameProfiler::new(devices.device_context.clone()),
+            gpu_frame_profiler: profiler::GpuFrameProfiler::new(devices.device_context),
             renderer,
         })
     }
@@ -331,6 +331,8 @@ mod tests {
             },
         };
         Quad {
+            clip_padding: 0,
+            rounded_clip: 0,
             order: 0,
             border_style: BorderStyle::Solid,
             bounds,

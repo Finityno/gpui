@@ -12,6 +12,9 @@ editing this file or the guide.
 
 Pending upstream entries are in [release_notes/](./release_notes/).
 
+- gpui_platform_macos: An app that runs from a bundle has its launch callback run in `applicationWillFinishLaunching:`, and the windows it shows are drawn and on screen before AppKit finishes launching. An unbundled app launches as before.
+- gpui_platform_apple: Emoji that Apple's font stores as the mirror image of another one, such as a person running to the right, are drawn in color. They were drawn as silhouettes.
+- gpui_platform_apple: The first emoji an app lays out no longer reads the emoji font's 80 MB of largest images. Whether a glyph has a color image is looked up for the glyphs that are used, when they are. `FontFaceInfo` can keep a table for this (`from_kept_tables`) and takes the table's type as a parameter that defaults to `Vec<u8>`.
 - `gpui`: `aria_position_in_set` takes the 1-based position ARIA uses and converts it to AccessKit's 0-based index. Pass 1 for the first item; 0 is ignored.
 - gpui: Platform windows and headless renderers now return `Rc<dyn PlatformAtlas>` from `sprite_atlas`. Keep atlas access on the renderer thread.
 - gpui: The fork extends scene records and platform traits. Build core, platform and renderer crates from the same revision.
@@ -48,6 +51,7 @@ Pending upstream entries are in [release_notes/](./release_notes/).
 - gpui_platform_macos: Keep high-rate input pacing armed while skipping optional presents of unchanged frames.
 - gpui_platform_apple: Reuse unchanged pixels during scene animations in the render pass on supported GPUs.
 - gpui_platform_windows: Retain the DirectWrite family lookup fallback when font set lookup fails.
+- gpui_platform_macos: Each window shows its frames from a thread of its own. The main thread no longer waits for Metal and Core Animation, about 0.2 ms a frame, except for frames that have to appear together with a change to the window, such as a resize or its activation, and in windows that show native views. Set `GPUI_PRESENT_THREAD=0` to show frames from the main thread.
 - gpui: Free a long timer soon after it is dropped. The platform kept a dropped timer until it would have fired, so a window that asked on every frame for a wakeup a day ahead kept one for each frame.
 - `gpui`: With view retention on, typing or otherwise updating a view that keeps a menu or other deferred element open no longer slows down with every update. The views around it kept adding the hovers and reads of each build of that element to their own lists.
 - gpui_platform_apple: A partial present sets a depth state Metal allows before it copies the pixels it keeps. Without one, GPUs could leave them out.

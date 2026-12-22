@@ -322,14 +322,22 @@ impl LineLayout {
 
     /// The corresponding Font at the given index
     pub fn font_id_for_index(&self, index: usize) -> Option<FontId> {
+        // Glyphs are stored as they are drawn, so in right-to-left text the first one past
+        // `index` can belong to a later character.
+        let mut nearest = None;
         for run in &self.runs {
             for glyph in &run.glyphs {
-                if glyph.index >= index {
+                if glyph.index == index {
                     return Some(run.font_id);
+                }
+                if glyph.index > index
+                    && nearest.is_none_or(|(nearest_index, _)| glyph.index < nearest_index)
+                {
+                    nearest = Some((glyph.index, run.font_id));
                 }
             }
         }
-        None
+        nearest.map(|(_, font_id)| font_id)
     }
 
     /// Split this layout at a byte index, returning `(prefix, suffix)`.

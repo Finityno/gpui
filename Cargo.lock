@@ -2276,6 +2276,7 @@ dependencies = [
  "anyhow",
  "async-io",
  "async-process",
+ "block2 0.6.2",
  "console_error_panic_hook",
  "criterion",
  "futures",
@@ -2291,6 +2292,7 @@ dependencies = [
  "gpui_renderer_wgpu",
  "inventory",
  "libtest-mimic",
+ "objc2-foundation 0.3.2",
 ]
 
 [[package]]
@@ -2473,7 +2475,6 @@ dependencies = [
  "embed-resource",
  "futures",
  "gpui",
- "gpui_platform_windows",
  "gpui_renderer_d3d11",
  "gpui_scheduler",
  "gpui_util",

@@ -1222,13 +1222,22 @@ impl MetalRenderer {
         ))
     }
 
-    fn set_layer_opaque(&self, opaque: bool) {
+    /// Has to be called before the bounds or the scale of the window's layer
+    /// change, so that no frame on its way to it lands in between.
+    #[cfg(target_os = "macos")]
+    pub fn layer_will_change(&mut self) {
+        if let Some(swapchain) = &mut self.swapchain {
+            swapchain.layer_will_change();
+        }
+    }
+
+    fn set_layer_opaque(&mut self, opaque: bool) {
         if let Some(layer) = &self.layer {
             layer.setOpaque(opaque);
         }
         #[cfg(target_os = "macos")]
-        if let Some(swapchain) = &self.swapchain {
-            swapchain.layer().setOpaque(opaque);
+        if let Some(swapchain) = &mut self.swapchain {
+            swapchain.set_opaque(opaque);
         }
     }
 
@@ -1863,7 +1872,9 @@ impl MetalRenderer {
     /// nothing puts no work on the GPU at all.
     ///
     /// `acquire` is finding a surface the window server is done with, and
-    /// `commit` includes the wait for the command buffer to be scheduled.
+    /// `commit` handing the frame to the GPU and to the thread that shows it.
+    /// It includes showing it, and the wait for the command buffer to be
+    /// scheduled, for a frame that has to land with the main thread's changes.
     #[cfg(target_os = "macos")]
     fn draw_to_surface(&mut self, scene: &Scene) -> PresentReport {
         let mut breakdown = PresentBreakdown {
@@ -1947,7 +1958,7 @@ impl MetalRenderer {
         breakdown.encode = encode_start.elapsed();
 
         let commit_start = Instant::now();
-        if let Some(command_buffer) = command_buffer {
+        if let Some(command_buffer) = &command_buffer {
             let surfaces_damaged = self.surfaces_damaged.clone();
             let block = RcBlock::new(move |buffer: NonNull<CommandBufferRef>| {
                 // SAFETY: Metal holds the completed buffer for this callback.
@@ -1958,7 +1969,6 @@ impl MetalRenderer {
             // SAFETY: Metal copies the live block, whose capture is an atomic flag shared by `Arc`.
             unsafe { command_buffer.addCompletedHandler(RcBlock::as_ptr(&block)) };
             command_buffer.commit();
-            command_buffer.waitUntilScheduled();
         }
         if let Some(swapchain) = &mut self.swapchain {
             let held = HeldFrame {
@@ -1966,7 +1976,11 @@ impl MetalRenderer {
                 content_id: scene.content_id(),
                 advanced_at: scene.last_advanced_at(),
             };
-            swapchain.present(surface, held, scene.lifted_quads(), Instant::now());
+            // Native views are moved on the main thread after this returns, so
+            // the frame around them stays on it too.
+            let lands_with_main = required || shows_native_views;
+            swapchain.present(surface, held, scene.lifted_quads(), command_buffer, lands_with_main,
+                scene.present_trace.clone(), Instant::now());
         }
         breakdown.commit = commit_start.elapsed();
         self.maybe_log_gpu_stats();
@@ -5991,7 +6005,7 @@ mod present_report_tests {
         }
         assert!(!renderer.backing_layer_ptr().is_null());
         if let Some(swapchain) = &mut renderer.swapchain {
-            swapchain.detached = true;
+            swapchain.detach();
         }
         let mut scene = solid_quad_scene(32.);
         assert_eq!(renderer.draw(&scene).outcome, PresentOutcome::Dropped, "no size yet");
@@ -6840,6 +6854,26 @@ mod backdrop_blur_memory_tests {
     /// in a cache the gauges cannot see, as Metal Performance Shaders' did.
     #[test]
     fn frosted_surfaces_share_one_small_scratch_and_hold_nothing_else() {
+        // The device counts the memory of the whole process, so the renderers of tests running
+        // beside this one would show up in it. Measure in a process that runs this test alone.
+        const ALONE: &str = "GPUI_FROSTED_MEMORY_TEST_ALONE";
+        if std::env::var_os(ALONE).is_none() {
+            let test = std::thread::current().name().expect("tests run on named threads").to_owned();
+            #[expect(clippy::disallowed_methods, reason = "no executor runs here")]
+            let output = std::process::Command::new(std::env::current_exe().expect("the test binary has a path"))
+                .args([test.as_str(), "--exact", "--nocapture", "--test-threads=1"])
+                .env(ALONE, "1")
+                .output()
+                .expect("starting the test binary again");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
         let mut renderer = MetalRenderer::new_headless(Arc::new(Mutex::new(
             InstanceBufferPool::default(),
         ))).expect("creating a headless Metal renderer");
@@ -8143,6 +8177,86 @@ mod partial_present_tests {
                     "round {round} at ({x}, {y}), damaged {changed}, {damage:?}, blurs {blurs:?}");
             }
         }
+        Ok(())
+    }
+
+    /// Every frame lands whole and in order, and nothing writes to the one on
+    /// the layer until the next lands, however late that is.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn frames_that_land_late_are_never_torn_or_stale() -> anyhow::Result<()> {
+        use gpui::PresentOutcome;
+        use objc2_core_foundation::CFRetained;
+        use objc2_io_surface::IOSurfaceRef;
+        use std::time::Duration;
+
+        fn read(surface: &IOSurfaceRef) -> image::RgbaImage {
+            let device = objc2_metal::MTLCreateSystemDefaultDevice().expect("a Metal device");
+            let texture = crate::surface_swapchain::surface_texture(&device, surface, SIZE)
+                .expect("a texture of the surface");
+            super::readback::rgba_image(read_texture_to_image(&texture, true).expect("readback succeeds"))
+        }
+
+        #[derive(Default)]
+        struct Shown {
+            frames: Vec<image::RgbaImage>,
+            surface: Option<CFRetained<IOSurfaceRef>>,
+            written_while_shown: Vec<usize>,
+        }
+        // SAFETY: The surface is only read, by the thread that holds the lock around this.
+        unsafe impl Send for Shown {}
+
+        let mut renderer = MetalRenderer::new(Arc::new(Mutex::new(InstanceBufferPool::default())), false, false)?;
+        let shown = Arc::new(Mutex::new(Shown::default()));
+        let Some(swapchain) = &renderer.swapchain else { return Ok(()) };
+        swapchain.presenter.record({
+            let shown = shown.clone();
+            move |frame| {
+                if let Some(command_buffer) = &frame.command_buffer {
+                    command_buffer.waitUntilCompleted();
+                }
+                let shown = &mut *shown.lock();
+                std::thread::sleep(Duration::from_micros(shown.frames.len() as u64 % 5 * 700));
+                if let (Some(surface), Some(last)) = (&shown.surface, shown.frames.last()) && read(surface) != *last {
+                    shown.written_while_shown.push(shown.frames.len());
+                }
+                shown.frames.push(read(&frame.surface));
+                shown.surface = Some(frame.surface.clone());
+            }
+        });
+        renderer.update_drawable_size(SIZE);
+        let tile = glyph_tile(&renderer)?;
+        let mut random = Random(11);
+        let mut presented: Vec<Scene> = Vec::new();
+        while presented.len() < 120 {
+            // Now and then the same frame again, which needs no GPU work.
+            let scene = match presented.pop() {
+                Some(last) if random.below(4) == 0 => last,
+                last => {
+                    presented.extend(last);
+                    let blurs: Vec<_> = (0..random.below(3)).map(|_| random.rect(24)).collect();
+                    random_scene(&mut random, tile, &blurs)
+                }
+            };
+            renderer.set_presents_with_transaction(random.below(6) == 0);
+            // Every surface may be busy: the GPU counts as reading one until
+            // it has drawn the frame.
+            while renderer.draw(&scene).outcome == PresentOutcome::Deferred {
+                std::thread::sleep(Duration::from_micros(200));
+            }
+            presented.push(scene);
+        }
+        let Some(swapchain) = &renderer.swapchain else { return Ok(()) };
+        swapchain.presenter.wait();
+        let shown = std::mem::take(&mut *shown.lock());
+        assert_eq!(shown.written_while_shown, Vec::<usize>::new());
+        let mut frames = shown.frames;
+        frames.dedup();
+        for (index, scene) in presented.iter().enumerate() {
+            let expected = super::readback::rgba_image(renderer.render_scene_to_image(scene, SIZE)?);
+            assert!(frames.get(index) == Some(&expected), "frame {index} is not what was presented");
+        }
+        assert_eq!(frames.len(), presented.len());
         Ok(())
     }
 
