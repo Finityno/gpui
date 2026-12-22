@@ -8,6 +8,7 @@ use std::{
     marker::PhantomData,
     mem::{self, DropGuard},
     ops::{Deref, DerefMut},
+    panic::Location,
     path::{Path, PathBuf},
     rc::{Rc, Weak},
     sync::Arc,
@@ -1559,8 +1560,9 @@ impl App {
 
     /// Schedules all windows in the application to be redrawn. This can be called
     /// multiple times in an update cycle and still result in a single redraw.
+    #[track_caller]
     pub fn refresh_windows(&mut self) {
-        self.pending_effects.push_back(Effect::RefreshWindows);
+        self.pending_effects.push_back(Effect::RefreshWindows { caller: Location::caller() });
     }
 
     /// Returns whether a window's last frame read this entity without drawing it as a view.
@@ -2389,7 +2391,7 @@ impl App {
                 }
             }
             Effect::Emit { .. }
-            | Effect::RefreshWindows
+            | Effect::RefreshWindows { .. }
             | Effect::Defer { .. }
             | Effect::EntityCreated { .. } => {}
         };
@@ -2416,8 +2418,8 @@ impl App {
                         event,
                     } => self.apply_emit_effect(emitter, event_type, &*event),
 
-                    Effect::RefreshWindows => {
-                        self.apply_refresh_effect();
+                    Effect::RefreshWindows { caller } => {
+                        self.apply_refresh_effect(caller);
                     }
 
                     Effect::NotifyGlobalObservers { global_type } => {
@@ -2549,12 +2551,13 @@ impl App {
             });
     }
 
-    fn apply_refresh_effect(&mut self) {
+    fn apply_refresh_effect(&mut self, caller: &'static Location<'static>) {
         for window in self.windows.values_mut() {
             if let Some(window) = window.as_deref_mut() {
                 window.refreshing = true;
-                window.invalidator.set_dirty(
+                window.invalidator.set_dirty_from(
                     true,
+                    caller,
                     #[cfg(feature = "profiler")]
                     || window.window_profiler.now(),
                 );
@@ -3055,13 +3058,13 @@ impl App {
     /// Register key bindings.
     pub fn bind_keys(&mut self, bindings: impl IntoIterator<Item = KeyBinding>) {
         self.keymap.borrow_mut().add_bindings(bindings);
-        self.pending_effects.push_back(Effect::RefreshWindows);
+        self.refresh_windows();
     }
 
     /// Clear all key bindings in the app.
     pub fn clear_key_bindings(&mut self) {
         self.keymap.borrow_mut().clear();
-        self.pending_effects.push_back(Effect::RefreshWindows);
+        self.refresh_windows();
     }
 
     /// Get all key bindings in the app.
@@ -3511,7 +3514,17 @@ impl App {
     }
 
     /// Tell GPUI that an entity has changed and observers of it should be notified.
+    ///
+    /// A frame this has a window draw is counted under the line that called
+    /// this; see [`crate::Window::frame_causes`].
+    #[track_caller]
     pub fn notify(&mut self, entity_id: EntityId) {
+        self.notify_from(entity_id, Location::caller());
+    }
+
+    /// [`Self::notify`] on behalf of `caller`, for a helper that notifies for
+    /// the code that set it up (a timer, say) and is not itself why.
+    pub fn notify_from(&mut self, entity_id: EntityId, caller: &'static Location<'static>) {
         crate::window::view_retention::dependencies::note_notify(&mut self.entities, entity_id);
         let window_invalidators = mem::take(
             self.window_invalidators_by_entity
@@ -3540,7 +3553,7 @@ impl App {
             }
         } else {
             for invalidator in &live_invalidators {
-                invalidator.invalidate_view(entity_id, self);
+                invalidator.invalidate_view(entity_id, caller, self);
             }
         }
 
@@ -3854,7 +3867,9 @@ pub(crate) enum Effect {
         event_type: TypeId,
         event: ArenaBox<dyn Any>,
     },
-    RefreshWindows,
+    RefreshWindows {
+        caller: &'static Location<'static>,
+    },
     NotifyGlobalObservers {
         global_type: TypeId,
     },
@@ -3873,7 +3888,7 @@ impl std::fmt::Debug for Effect {
         match self {
             Effect::Notify { emitter } => write!(f, "Notify({})", emitter),
             Effect::Emit { emitter, .. } => write!(f, "Emit({:?})", emitter),
-            Effect::RefreshWindows => write!(f, "RefreshWindows"),
+            Effect::RefreshWindows { .. } => write!(f, "RefreshWindows"),
             Effect::NotifyGlobalObservers { global_type } => {
                 write!(f, "NotifyGlobalObservers({:?})", global_type)
             }

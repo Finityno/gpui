@@ -105,6 +105,22 @@ impl From<bool> for PaddedBool32 {
     }
 }
 
+/// What in a scene moves by itself, by kind, as counts of its primitives.
+/// Each has the window presented again and again though nothing is drawn.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct SceneAnimations {
+    /// Turning icons, such as a spinner.
+    pub rotating: usize,
+    /// Glyphs under a sweeping highlight.
+    pub shimmer: usize,
+    /// Quads that pulse or cycle.
+    pub cycling: usize,
+    /// One-shot moves still under way.
+    pub transitions: usize,
+    /// Quads that travel, such as bouncing dots.
+    pub moving: usize,
+}
+
 #[derive(Default)]
 #[expect(missing_docs)]
 pub struct Scene {
@@ -1549,10 +1565,20 @@ impl Scene {
     }
 
     pub(crate) fn trace_animation_owners(&self, trace: &crate::PresentTrace) {
+        let animations = self.animations();
         trace.record(format_args!("scene={} rotating={} shimmer={} cycling={} transitions={} moving={}",
-            self.content_id, self.rotating_monochrome_sprites.len(),
-            self.animated_monochrome_sprites.len() + self.animated_subpixel_sprites.len(),
-            self.animated_quads.len(), self.transitions.len(), self.offset_quads.len()));
+            self.content_id, animations.rotating, animations.shimmer, animations.cycling,
+            animations.transitions, animations.moving));
+    }
+
+    pub(crate) fn animations(&self) -> SceneAnimations {
+        SceneAnimations {
+            rotating: self.rotating_monochrome_sprites.len(),
+            shimmer: self.animated_monochrome_sprites.len() + self.animated_subpixel_sprites.len(),
+            cycling: self.animated_quads.len(),
+            transitions: self.transitions.len(),
+            moving: self.offset_quads.len(),
+        }
     }
 
     /// Which finished frame this scene holds; see [`Self::content_id`]'s
