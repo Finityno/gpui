@@ -1238,7 +1238,7 @@ impl Scene {
         self.finish();
         if compare {
             self.compare_static_quads(previous);
-        } else if put_off {
+        } else if put_off && self.is_comparable_with(previous) {
             self.fruitless_comparisons = fruitless.wrapping_add(1);
         }
     }
@@ -3794,6 +3794,12 @@ mod tests {
             assert_eq!(!next.rebuilds.is_empty(), known);
             previous = next;
         }
+
+        // Nor does one keep them off that began while text scrolled.
+        previous.fruitless_comparisons = 9;
+        let mut next = blinking_caret(OpacityCycle::blink(std::time::Duration::from_secs(1), gpui_scheduler::Instant::now()), |_| {});
+        next.finish_frame(&mut previous, true);
+        assert_eq!(next.fruitless_comparisons, 0);
     }
 
     /// Replaying a line copies its sprites a run of consecutive indices at a
