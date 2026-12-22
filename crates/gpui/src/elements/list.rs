@@ -4256,7 +4256,9 @@ mod test {
             cx.set_global(crate::ScrollEdgeBounce(true));
         });
         cx.run_until_parked();
-        let state = ListState::new(10, crate::ListAlignment::Top, px(0.));
+        // The overdraw measures every row above the tail, so the list knows how
+        // far it scrolls.
+        let state = ListState::new(10, crate::ListAlignment::Top, px(300.));
         struct TestView(ListState);
         impl Render for TestView {
             fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
@@ -4276,7 +4278,7 @@ mod test {
         assert_eq!(state.scroll_px_offset_for_scrollbar(), offset);
         assert!(state.is_following_tail());
         cx.update(|window, cx| {
-            assert!(state.0.borrow().scroll_bounce.offset(offset.y, px(300.), window, cx) < px(0.));
+            assert!(state.0.borrow().scroll_bounce.displacement_at(offset.y, px(300.), window, cx).is_some_and(|displacement| displacement < px(0.)));
         });
         cx.draw(point(px(0.), px(0.)), size(px(100.), px(200.)), |_, _| view.into_any_element());
         assert_eq!(state.scroll_px_offset_for_scrollbar(), offset);
