@@ -113,6 +113,7 @@ renames **Unreleased** to the version and date, and starts a new empty
 - gpui: The profiler and hang detector read the time from the app's scheduler clock instead of the system clock, so under `TestAppContext` they measure the deterministic test clock: work only takes time when the test advances the clock. ([#288](https://github.com/zed-industries/gpui/pull/288))
 - gpui: `paint_line` skips lines that lie entirely above or below the content mask and works out glyph paint state once per line instead of once per glyph, so text paints faster. A background appearance set while text is being painted, such as from an underline handler, may apply to that text only from the next frame. ([#309](https://github.com/zed-industries/gpui/pull/309))
 - gpui: Replaying cached views is faster: a layer without nested layers is re-inserted with the bounds recorded when it was painted instead of being rebuilt, and fewer copies are made of each primitive added to the scene. ([#310](https://github.com/zed-industries/gpui/pull/310))
+- gpui_platform_macos: On Apple GPUs, a window whose content changed draws only the parts that differ from the frame its surface still holds. Set `GPUI_REBUILT_DAMAGE=0` to draw every such frame whole.
 
 ### Fixed
 

@@ -129,6 +129,9 @@ pub struct Scene {
     /// What each of the last scenes changed, oldest first, up to this one:
     /// a surface can still hold a frame several presents old.
     rebuilds: smallvec::SmallVec<[Rebuild; MAX_REBUILDS]>,
+    /// How many scenes in a row, up to this one, were compared with the one
+    /// before for nothing, or not compared because of that.
+    fruitless_comparisons: u32,
     // Ranges into this stream survive cached-view replay. Keep one small
     // entry per operation, with the unsorted originals in append-only arrays.
     paint_operations: Vec<PaintOperation>,
@@ -291,6 +294,7 @@ impl Scene {
         self.step_hold = None;
         self.lifted_quads.clear();
         self.lift_refusal = None;
+        self.fruitless_comparisons = 0;
         self.loop_damage.take();
     }
 
@@ -1220,6 +1224,9 @@ impl Scene {
     /// are only read again when comparing frames for partial presentation.
     pub(crate) fn finish_frame(&mut self, previous: &mut Self, compare: bool) {
         std::mem::swap(&mut self.draw_order_scratch, &mut previous.draw_order_scratch);
+        let fruitless = previous.fruitless_comparisons;
+        let put_off = compare && !comparison_is_due(fruitless);
+        let compare = compare && !put_off;
         if !compare {
             let [monochrome, subpixel] = &mut previous.glyph_shrink;
             monochrome.clear_vec(&mut previous.monochrome_sprites);
@@ -1231,7 +1238,20 @@ impl Scene {
         self.finish();
         if compare {
             self.compare_static_quads(previous);
+        } else if put_off {
+            self.fruitless_comparisons = fruitless.saturating_add(1);
         }
+    }
+
+    /// Whether windows work out what a rebuilt frame changed, to draw only
+    /// that. `GPUI_REBUILT_DAMAGE=0` has them draw every rebuilt frame whole.
+    /// Only the macOS renderer draws into surfaces that keep their pixels.
+    pub fn compares_rebuilt_frames() -> bool {
+        static COMPARES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *COMPARES.get_or_init(|| {
+            cfg!(target_os = "macos")
+                && std::env::var("GPUI_REBUILT_DAMAGE").as_deref() != Ok("0")
+        })
     }
 
     pub fn finish(&mut self) {
@@ -1945,8 +1965,13 @@ impl Scene {
     /// ownership or borrowed scene data survive the comparison.
     pub fn compare_static_quads(&mut self, old: &Self) {
         self.rebuilds.clear();
+        self.fruitless_comparisons = 0;
         // Zero is the id of a scene that was never finished.
-        let Some(changed) = (old.content_id != 0).then(|| self.changed_since(old)).flatten() else {
+        if old.content_id == 0 || !self.is_comparable_with(old) {
+            return;
+        }
+        let Some(changed) = self.changed_since(old) else {
+            self.fruitless_comparisons = old.fruitless_comparisons.saturating_add(1);
             return;
         };
         let kept = old.rebuilds.len().saturating_sub(MAX_REBUILDS - 1);
@@ -1957,23 +1982,25 @@ impl Scene {
         });
     }
 
-    /// Where a primitive of this scene differs from `old`'s, both where it
-    /// was drawn and where it is. `None` if that cannot be bounded, or is so
-    /// much that the frame is better drawn whole.
-    fn changed_since(&self, old: &Self) -> Option<Vec<Bounds<ScaledPixels>>> {
+    /// Whether what this scene changed since `old` can be told by comparing
+    /// primitives. Costs next to nothing, unlike the comparison.
+    fn is_comparable_with(&self, old: &Self) -> bool {
         let bounded = |scene: &Self| {
             scene.surfaces.is_empty()
                 && scene.native_views.is_empty()
                 && scene.transitions.is_empty()
                 && !scene.has_time_animations()
         };
-        if !bounded(self)
-            || !bounded(old)
-            || self.rounded_clips != old.rounded_clips
-            || self.backdrop_blurs != old.backdrop_blurs
-        {
-            return None;
-        }
+        bounded(self)
+            && bounded(old)
+            && self.rounded_clips == old.rounded_clips
+            && self.backdrop_blurs == old.backdrop_blurs
+    }
+
+    /// Where a primitive of this scene differs from `old`'s, both where it
+    /// was drawn and where it is. `None` if that cannot be bounded, or is so
+    /// much that the frame is better drawn whole.
+    fn changed_since(&self, old: &Self) -> Option<Vec<Bounds<ScaledPixels>>> {
         let mut changed = ChangedBounds::default();
         changed.compare(&old.quads, &self.quads, |quad| quad.order, PartialEq::eq, |quad| {
             Some((quad.bounds, &quad.content_mask))
@@ -2824,6 +2851,16 @@ const MAX_REBUILDS: usize = 3;
 /// Laying out a page of text again is drawn whole.
 const MAX_CHANGED_PRIMITIVES: usize = 2048;
 
+/// Whether to compare the next scene after `fruitless` comparisons in a row.
+///
+/// While text scrolls, every frame changes more than is worked out and is
+/// drawn whole anyway, so only one in eight is still compared. It takes a few
+/// in a row to get there: a reply that follows its end moves everything at
+/// each new line, and the frames between are what comparing is for.
+fn comparison_is_due(fruitless: u32) -> bool {
+    fruitless < 3 || fruitless.is_multiple_of(8)
+}
+
 /// Where a scene drew something else than the one finished before it.
 #[derive(Clone)]
 struct Rebuild {
@@ -3657,6 +3694,90 @@ mod tests {
         // One glyph went, and nothing took its place.
         assert_eq!(next.rebuilds.len(), 1);
         assert_eq!(next.rebuilds[0].changed.len(), 1);
+    }
+
+    /// Text that scrolls is seldom compared, text that changes in places
+    /// always, and no scene knows what changed since one before a gap.
+    #[test]
+    fn scrolling_text_is_compared_one_frame_in_eight() {
+        let page = |top: f32, last: u32| {
+            let mut scene = Scene::default();
+            for index in 0..MAX_CHANGED_PRIMITIVES as u32 {
+                let mut glyph = shimmering_glyph(0);
+                glyph.effect = SpriteEffect::default();
+                glyph.tile.tile_id = crate::TileId(if index == 0 { last } else { 7 });
+                glyph.bounds = scaled_bounds((index % 100) as f32 * 8., top + (index / 100) as f32 * 10., 8., 10.);
+                glyph.content_mask = ContentMask { bounds: scaled_bounds(0., 0., 800., 600.) };
+                scene.insert_monochrome_sprite(glyph);
+            }
+            scene
+        };
+        let viewport = device_viewport(800, 600);
+        let mut damage = Vec::new();
+        let mut previous = page(0., 1);
+        previous.finish();
+        previous.advance_time_animations();
+        let mut show = |mut next: Scene| {
+            next.finish_frame(&mut previous, true);
+            next.advance_time_animations();
+            // An outgoing scene that is not compared gives its glyphs away.
+            let compared = !previous.monochrome_sprites.is_empty();
+            let known = next.rebuilt_damage(previous.content_id, previous.last_advanced_at, viewport, &mut damage);
+            let shown = (previous.content_id, previous.last_advanced_at);
+            previous = next;
+            (compared, known, shown)
+        };
+        // Moving everything now and then does not stop the comparisons.
+        for frame in 1..40u32 {
+            let (compared, known, _) = show(page((frame / 4) as f32, frame));
+            assert!(compared, "frame {frame}");
+            assert_eq!(known, !frame.is_multiple_of(4), "frame {frame}");
+        }
+        let scrolled: Vec<bool> = (0..64).map(|frame| {
+            let (compared, known, _) = show(page(20. + frame as f32, 1));
+            assert!(!known, "frame {frame}");
+            compared
+        }).collect();
+        assert_eq!(scrolled[..3], [true; 3]);
+        assert_eq!(scrolled[3..].iter().filter(|&&compared| compared).count(), 7, "{scrolled:?}");
+
+        let mut before_the_gap = None;
+        let whole = (0..).take_while(|&edit| {
+            let (_, known, shown) = show(page(90., 100 + edit));
+            before_the_gap.get_or_insert(shown);
+            !known
+        }).count();
+        assert!(whole <= 8, "{whole} edits were drawn whole");
+        let (content, at) = before_the_gap.unwrap();
+        for edit in 0..5 {
+            assert!(show(page(90., 200 + edit)).1, "edit {edit}");
+        }
+        assert!(!previous.rebuilt_damage(content, at, viewport, &mut Vec::new()), "nothing spans the gap");
+    }
+
+    /// Frames that animate are never compared, which costs nothing, so the
+    /// first still one after them is.
+    #[test]
+    fn animating_frames_do_not_put_comparisons_off() {
+        let still = || {
+            let mut scene = Scene::default();
+            scene.insert_primitive(opaque_quad());
+            scene
+        };
+        let mut previous = still();
+        previous.finish();
+        for _ in 0..20 {
+            let mut next = blinking_caret(OpacityCycle::blink(std::time::Duration::from_secs(1), gpui_scheduler::Instant::now()), |_| {});
+            next.finish_frame(&mut previous, true);
+            assert!(next.rebuilds.is_empty());
+            previous = next;
+        }
+        for known in [false, true] {
+            let mut next = still();
+            next.finish_frame(&mut previous, true);
+            assert_eq!(!next.rebuilds.is_empty(), known);
+            previous = next;
+        }
     }
 
     /// Replaying a line copies its sprites a run of consecutive indices at a
