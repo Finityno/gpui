@@ -388,6 +388,8 @@ pub struct MetalRenderer {
     backdrop_downsample_override: Option<u32>,
     depth_write_state: MetalDepthStencilState,
     depth_test_state: MetalDepthStencilState,
+    /// Draws everywhere, whatever is in front, and leaves the depth alone.
+    depth_ignore_state: MetalDepthStencilState,
     instance_buffer_pool: Arc<Mutex<InstanceBufferPool>>,
     sprite_atlas: Rc<MetalAtlas>,
     core_video_texture_cache: CFRetained<CVMetalTextureCache>,
@@ -952,8 +954,9 @@ impl MetalRenderer {
             BACKDROP_SCRATCH_FORMAT,
         )?;
 
-        let depth_write_state = build_depth_stencil_state(&device, true)?;
-        let depth_test_state = build_depth_stencil_state(&device, false)?;
+        let depth_write_state = build_depth_stencil_state(&device, MTLCompareFunction::Greater, true)?;
+        let depth_test_state = build_depth_stencil_state(&device, MTLCompareFunction::Greater, false)?;
+        let depth_ignore_state = build_depth_stencil_state(&device, MTLCompareFunction::Always, false)?;
 
         let command_queue = device.newCommandQueue().context("creating command queue")?;
         let supports_shared_storage = cfg!(target_os = "ios") || is_apple_gpu;
@@ -1018,6 +1021,7 @@ impl MetalRenderer {
             backdrop_downsample_override: None,
             depth_write_state,
             depth_test_state,
+            depth_ignore_state,
             instance_buffer_pool,
             sprite_atlas,
             core_video_texture_cache,
@@ -2881,7 +2885,8 @@ impl MetalRenderer {
         if let (Some(Undamaged::CopiedFrom(previous)), Some(rects), Some(pipeline)) =
             (undamaged.filter(|_| joined.is_none()), &damage, &self.previous_frame_pipeline)
         {
-            command_encoder.setDepthStencilState(None);
+            // Metal does not allow going back to no state at all.
+            command_encoder.setDepthStencilState(Some(&self.depth_ignore_state));
             draw_undamaged(&command_encoder, pipeline, previous, rects, viewport_size);
         }
         command_encoder.endEncoding();
@@ -4159,10 +4164,11 @@ fn build_backdrop_blur_pass_pipeline_state(
 
 fn build_depth_stencil_state(
     device: &ProtocolObject<dyn MTLDevice>,
+    compare: MTLCompareFunction,
     write_depth: bool,
 ) -> Result<MetalDepthStencilState> {
     let descriptor = MTLDepthStencilDescriptor::new();
-    descriptor.setDepthCompareFunction(MTLCompareFunction::Greater);
+    descriptor.setDepthCompareFunction(compare);
     descriptor.setDepthWriteEnabled(write_depth);
     device
         .newDepthStencilStateWithDescriptor(&descriptor)
@@ -8819,20 +8825,27 @@ mod rounded_clip_pixel_tests {
     };
     use std::sync::Arc;
 
+    /// Laying out the nested fixtures without optimizations needs more than a
+    /// test thread's 2 MiB of stack, so they get the main thread's 8 MiB.
     #[test]
     fn rounded_clip_fixtures_render_on_metal() -> anyhow::Result<()> {
-        let mut cx = TestAppContext::build_with_platform(
-            TestDispatcher::new(0),
-            None,
-            Arc::new(NoopTextSystem),
-            Some(Box::new(|| {
-                Ok(Some(
-                    Box::new(MetalHeadlessRenderer::new()?) as Box<dyn PlatformHeadlessRenderer>
-                ))
-            })),
-        );
-        let failures = check_rounded_clip_fixtures(&mut cx)?;
-        assert!(failures.is_empty(), "{}", failures.join("\n"));
-        Ok(())
+        std::thread::Builder::new()
+            .stack_size(8 << 20)
+            .spawn(|| {
+                let mut cx = TestAppContext::build_with_platform(
+                    TestDispatcher::new(0),
+                    None,
+                    Arc::new(NoopTextSystem),
+                    Some(Box::new(|| {
+                        Ok(Some(
+                            Box::new(MetalHeadlessRenderer::new()?) as Box<dyn PlatformHeadlessRenderer>
+                        ))
+                    })),
+                );
+                check_rounded_clip_fixtures(&mut cx)
+            })?
+            .join()
+            .map_err(|_| anyhow::anyhow!("the fixtures panicked"))?
+            .map(|failures| assert!(failures.is_empty(), "{}", failures.join("\n")))
     }
 }
