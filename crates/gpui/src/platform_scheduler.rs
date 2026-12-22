@@ -378,7 +378,10 @@ mod tests {
                 wakeups += 1;
             }
             assert_eq!(*queue.elapsed.lock(), duration);
-            assert!(wakeups <= most_wakeups, "{wakeups} wakeups for a {seconds} s timer");
+            assert!(
+                wakeups <= most_wakeups,
+                "{wakeups} wakeups for a {seconds} s timer"
+            );
             assert!(queue.pending.lock().is_empty());
         }
     }
