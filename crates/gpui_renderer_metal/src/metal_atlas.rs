@@ -60,7 +60,7 @@ impl MetalAtlas {
             monochrome_textures: AtlasTextureList::default(),
             polychrome_textures: AtlasTextureList::default(),
             next_texture_generation: 0,
-            upload_generation: 0,
+            reuse_generation: 0,
             next_frame_id: 0,
             in_flight_frames: Arc::default(),
             oldest_at_last_reclaim: None,
@@ -74,10 +74,12 @@ impl MetalAtlas {
         }
     }
 
-    // A rebuilt scene can name the same tile coordinates after an
-    // eviction. Comparing instance records alone cannot detect new pixels.
-    pub(crate) fn upload_generation(&self) -> u64 {
-        self.state.borrow().backend.upload_generation
+    /// Changes when space a tile held becomes free for another one. While it
+    /// stays the same, two scenes that name the same tile show the same
+    /// pixels: a new tile went where none was before. After it changed,
+    /// comparing instance records alone cannot detect new pixels.
+    pub(crate) fn reuse_generation(&self) -> u64 {
+        self.state.borrow().backend.reuse_generation
     }
 
     /// Metal drops the guard on completion or cancellation, possibly on another thread.
@@ -139,7 +141,7 @@ struct MetalAtlasTextures {
     monochrome_textures: AtlasTextureList<MetalAtlasTexture>,
     polychrome_textures: AtlasTextureList<MetalAtlasTexture>,
     next_texture_generation: u64,
-    upload_generation: u64,
+    reuse_generation: u64,
     next_frame_id: u64,
     in_flight_frames: Arc<Mutex<Vec<u64>>>,
     oldest_at_last_reclaim: Option<u64>,
@@ -226,7 +228,6 @@ impl AtlasBackend for MetalAtlasTextures {
             .texture(tile.texture_id)
             .context("looking up allocated atlas texture")?;
         texture.upload(tile.bounds.origin, &upload)?;
-        self.upload_generation = self.upload_generation.wrapping_add(1);
         Ok(tile)
     }
 
@@ -244,6 +245,7 @@ impl AtlasBackend for MetalAtlasTextures {
 
         let mut dropped_generation = None;
         let mut deferred_deallocation = None;
+        let mut freed_space = false;
 
         if let Some(mut texture) = texture_slot.take() {
             if texture.id != id {
@@ -254,6 +256,7 @@ impl AtlasBackend for MetalAtlasTextures {
             if texture.is_unreferenced() {
                 textures.free_list.push(id.index as usize);
                 dropped_generation = Some(texture.generation);
+                freed_space = true;
             } else {
                 if let Some(required_frame) = required_frame {
                     deferred_deallocation = Some(PendingTileDeallocation {
@@ -264,11 +267,15 @@ impl AtlasBackend for MetalAtlasTextures {
                     });
                 } else {
                     texture.deallocate_tile(tile.tile_id);
+                    freed_space = true;
                 }
                 *texture_slot = Some(texture);
             }
         }
 
+        if freed_space {
+            self.reuse_generation = self.reuse_generation.wrapping_add(1);
+        }
         if let Some(generation) = dropped_generation {
             self.pending_deallocations
                 .retain(|entry| entry.texture_id != id || entry.texture_generation != generation);
@@ -347,6 +354,7 @@ impl MetalAtlasTextures {
                 && texture.generation == entry.texture_generation
             {
                 texture.deallocate_tile(entry.tile_id);
+                self.reuse_generation = self.reuse_generation.wrapping_add(1);
             }
         }
     }
@@ -671,6 +679,36 @@ mod tests {
 
         // The texture must actually exist — this would panic before the fix.
         assert!(atlas.metal_texture(tile_a2.texture_id).is_some());
+    }
+
+    /// The generation moves when a tile's space can hold another tile, which
+    /// for one a frame still reads is when that frame is done.
+    #[test]
+    fn test_reuse_generation_follows_freed_space_only() {
+        let Some(atlas) = create_atlas() else { return };
+        let side = size(DevicePixels(64), DevicePixels(64));
+        let start = atlas.reuse_generation();
+        for id in 1..=4 {
+            insert_tile(&atlas, make_image_key(id, 0), side);
+        }
+        assert_eq!(atlas.reuse_generation(), start, "a new tile goes where none was");
+
+        atlas.remove(&make_image_key(1, 0));
+        let removed = atlas.reuse_generation();
+        assert_ne!(removed, start, "no frame reads the tile, so its space is free");
+
+        let frame = atlas.begin_frame();
+        atlas.remove(&make_image_key(2, 0));
+        assert_eq!(atlas.reuse_generation(), removed, "the frame still reads the tile");
+        drop(frame);
+        drop(atlas.begin_frame());
+        let reclaimed = atlas.reuse_generation();
+        assert_ne!(reclaimed, removed, "its space is free once the frame is done");
+
+        atlas.remove(&make_image_key(3, 0));
+        let before_last = atlas.reuse_generation();
+        atlas.remove(&make_image_key(4, 0));
+        assert_ne!(atlas.reuse_generation(), before_last, "the texture went with its last tile");
     }
 
     #[test]

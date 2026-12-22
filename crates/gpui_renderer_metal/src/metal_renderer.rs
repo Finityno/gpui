@@ -1670,7 +1670,7 @@ impl MetalRenderer {
 
         let encode_start = Instant::now();
         let texture = drawable.texture();
-        let upload_generation = self.compare_rebuilds.then(|| self.sprite_atlas.upload_generation());
+        let reuse_generation = self.compare_rebuilds.then(|| self.sprite_atlas.reuse_generation());
         let previous_frame =
             self.previous_frame_to_copy(presented_frame, scene, &texture, viewport_size);
         let undamaged = previous_frame.as_deref().map(Undamaged::CopiedFrom);
@@ -1701,7 +1701,7 @@ impl MetalRenderer {
             }
         };
         self.presented_frame = Some(PresentedFrame {
-            upload_generation,
+            reuse_generation,
             texture,
             content_id: scene.content_id(),
             advanced_at: scene.last_advanced_at(),
@@ -1783,7 +1783,7 @@ impl MetalRenderer {
         self.consecutive_deferred_presents = 0;
 
         let encode_start = Instant::now();
-        let upload_generation = self.compare_rebuilds.then(|| self.sprite_atlas.upload_generation());
+        let reuse_generation = self.compare_rebuilds.then(|| self.sprite_atlas.reuse_generation());
         let undamaged = self
             .damage_since(surface.held, scene, viewport_size)
             .then_some(Undamaged::Kept);
@@ -1831,7 +1831,7 @@ impl MetalRenderer {
         }
         if let Some(swapchain) = &mut self.swapchain {
             let held = HeldFrame {
-                upload_generation,
+                reuse_generation,
                 content_id: scene.content_id(),
                 advanced_at: scene.last_advanced_at(),
             };
@@ -1867,7 +1867,7 @@ impl MetalRenderer {
             && if held.content_id == scene.content_id() {
                 scene.time_animation_damage(viewport_size, held.advanced_at, &mut self.damage_rects)
             } else {
-                held.upload_generation.is_some_and(|version| version == self.sprite_atlas.upload_generation())
+                held.reuse_generation.is_some_and(|version| version == self.sprite_atlas.reuse_generation())
                     && scene.rebuilt_damage(held.content_id, held.advanced_at, viewport_size, &mut self.damage_rects)
             }
     }
@@ -1900,7 +1900,7 @@ impl MetalRenderer {
             && if presented.content_id == scene.content_id() {
                 scene.time_animation_damage(viewport_size, presented.advanced_at, &mut self.damage_rects)
             } else {
-                presented.upload_generation.is_some_and(|version| version == self.sprite_atlas.upload_generation())
+                presented.reuse_generation.is_some_and(|version| version == self.sprite_atlas.reuse_generation())
                     && scene.rebuilt_damage(presented.content_id, presented.advanced_at, viewport_size, &mut self.damage_rects)
             };
         usable.then_some(presented.texture)
@@ -3394,7 +3394,7 @@ fn partial_presents_disabled() -> bool {
 
 /// The drawable a renderer presented last, for [`MetalRenderer::previous_frame_to_copy`].
 struct PresentedFrame {
-    upload_generation: Option<u64>,
+    reuse_generation: Option<u64>,
     texture: MetalTexture,
     content_id: u64,
     /// When the scene's time animations were advanced for it, which says
@@ -8077,7 +8077,7 @@ mod partial_present_tests {
                 scene.advance_time_animations_to(now);
                 let index = random.below(3) as usize;
                 let held = surfaces[index].1.replace(super::HeldFrame {
-                    upload_generation: None,
+                    reuse_generation: None,
                     content_id: scene.content_id(),
                     advanced_at: scene.last_advanced_at(),
                 });
@@ -8093,6 +8093,129 @@ mod partial_present_tests {
             }
         }
         assert!(kept > 100, "only {kept} frames were drawn in part");
+        Ok(())
+    }
+
+    /// A glyph whose pixels are different for each `id`.
+    fn glyph_key(id: u32) -> gpui::AtlasKey {
+        gpui::AtlasKey::Glyph(gpui::RenderGlyphParams {
+            font_id: gpui::FontId(0), glyph_id: gpui::GlyphId(id), font_size: gpui::px(14.),
+            subpixel_variant: Default::default(), scale_factor: 2., is_emoji: false,
+            subpixel_rendering: false, dilation: 0,
+        })
+    }
+
+    fn glyph_of(renderer: &MetalRenderer, id: u32) -> anyhow::Result<gpui::AtlasTile> {
+        use gpui::PlatformAtlas as _;
+        renderer.sprite_atlas().get_or_insert_with(glyph_key(id), &mut || {
+            let mut random = Random(u64::from(id) + 1);
+            let bytes = (0..64).map(|_| random.below(256) as u8).collect();
+            Ok(Some((gpui::size(DevicePixels(8), DevicePixels(8)), std::borrow::Cow::Owned(bytes))))
+        })?.ok_or_else(|| anyhow::anyhow!("missing glyph"))
+    }
+
+    /// Text edited at random, drawn into surfaces of random age from what
+    /// each still holds, shows what a whole frame would: also when a glyph
+    /// is new to the atlas, and when it takes the place of one that left it.
+    #[test]
+    fn edited_text_drawn_over_older_frames_matches_a_whole_frame() -> anyhow::Result<()> {
+        use gpui::PlatformAtlas as _;
+        #[derive(Clone, Copy)]
+        struct Cell { glyph: u32, x: f32, y: f32, hue: f32 }
+
+        let mut renderer = MetalRenderer::new_headless(Arc::new(Mutex::new(InstanceBufferPool::default())))?;
+        renderer.update_transparency(true);
+        renderer.update_intermediate_textures(SIZE)?;
+        renderer.compare_rebuilds = true;
+        let reference = target(&renderer);
+        let mut surfaces = [(); 3].map(|()| (target(&renderer), None));
+        let mut random = Random(29);
+        let mut next_glyph = 8;
+        let mut cells: Vec<Cell> = (0..24)
+            .map(|index| Cell { glyph: index % 8, x: (index % 12) as f32 * 8., y: (index / 12) as f32 * 20. + 4., hue: 0.1 })
+            .collect();
+        let mut old = Scene::default();
+        let (mut partial_after_upload, mut reused, mut partial) = (0, 0, 0);
+        for step in 0..600 {
+            let index = random.below(cells.len() as u32) as usize;
+            let mut uploads = false;
+            match random.below(8) {
+                0 => cells[index].x += random.below(5) as f32 - 2.,
+                1 => cells[index].hue = random.below(100) as f32 / 100.,
+                2 if cells.len() > 12 => { cells.remove(index); }
+                3 if cells.len() < 40 => {
+                    let copy = cells[index];
+                    cells.insert(random.below(cells.len() as u32) as usize, Cell { x: random.below(90) as f32, y: random.below(56) as f32, ..copy });
+                }
+                4 | 5 => {
+                    uploads = true;
+                    cells[index].glyph = next_glyph;
+                    next_glyph += 1;
+                }
+                6 => {
+                    // The glyph leaves the atlas and another takes its place,
+                    // in the text and, once it is free, in the atlas too.
+                    let gone = cells[index].glyph;
+                    let place = glyph_of(&renderer, gone)?;
+                    renderer.sprite_atlas().remove(&glyph_key(gone));
+                    for cell in cells.iter_mut().filter(|cell| cell.glyph == gone) {
+                        cell.glyph = next_glyph;
+                    }
+                    let successor = glyph_of(&renderer, next_glyph)?;
+                    reused += usize::from((successor.texture_id, successor.bounds) == (place.texture_id, place.bounds));
+                    next_glyph += 1;
+                }
+                _ => (),
+            }
+            let viewport = rect(0., 0., 96., 64.);
+            let mut scene = Scene::default();
+            scene.insert_primitive(quad(viewport, gpui::hsla(0.6, 0.4, 0.2, 0.7)));
+            for (index, cell) in cells.iter().enumerate() {
+                let bounds = rect(cell.x, cell.y, 8., 8.);
+                scene.insert_primitive(gpui::MonochromeSprite {
+                    tile: glyph_of(&renderer, cell.glyph)?, bounds, content_mask: ContentMask { bounds: viewport },
+                    color: gpui::hsla(cell.hue, 0.8, 0.7, 0.9), effect: Default::default(),
+                    transformation: gpui::TransformationMatrix::unit(),
+                    rounded_clip: 0, clip_padding: 0, order: 0, pad: 0,
+                });
+                if index % 7 == 0 {
+                    scene.insert_primitive(Underline {
+                        order: 0, clip_padding: 0, bounds: rect(cell.x, cell.y + 8., 8., 1.),
+                        content_mask: ContentMask { bounds: viewport }, color: gpui::white(),
+                        thickness: ScaledPixels(1.), wavy: false.into(), rounded_clip: 0, wave_thickness: ScaledPixels(1.),
+                    });
+                }
+            }
+            let frosted = rect(60., 40., 30., 20.);
+            scene.insert_backdrop_blur(BackdropBlur {
+                order: 0, blur_radius: ScaledPixels(2.), saturation: 1.4, opacity: 1., bounds: frosted,
+                content_mask: ContentMask { bounds: frosted }, corner_radii: Corners::all(ScaledPixels(4.)),
+            });
+            scene.finish();
+            scene.compare_static_quads(&old);
+            scene.advance_time_animations();
+
+            let surface = random.below(3) as usize;
+            let held = surfaces[surface].1.replace(super::HeldFrame {
+                reuse_generation: Some(renderer.sprite_atlas.reuse_generation()),
+                content_id: scene.content_id(),
+                advanced_at: scene.last_advanced_at(),
+            });
+            let texture = surfaces[surface].0.clone();
+            let actual = if renderer.damage_since(held, &scene, SIZE) {
+                partial += 1;
+                partial_after_upload += usize::from(uploads);
+                draw_kept(&mut renderer, &scene, &texture)
+            } else {
+                draw(&mut renderer, &scene, &texture, None)
+            };
+            let full = draw(&mut renderer, &scene, &reference, None);
+            assert!(actual == full, "step {step}, damage {:?}", renderer.damage_rects);
+            old = scene;
+        }
+        assert!(partial > 100, "only {partial} frames were drawn in part");
+        assert!(partial_after_upload > 20, "only {partial_after_upload} of them after an upload");
+        assert!(reused > 20, "only {reused} glyphs took another's place");
         Ok(())
     }
 
