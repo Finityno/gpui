@@ -255,6 +255,8 @@ impl DispatchTree {
         nodes.shrink_vec_idle(&mut self.nodes, nodes_len);
         focusable_node_ids.shrink_map_idle(&mut self.focusable_node_ids, focusable_node_ids_len);
         view_node_ids.shrink_map_idle(&mut self.view_node_ids, view_node_ids_len);
+        self.shared_view_nodes
+            .shrink_to(self.shared_view_nodes.len() * 2);
     }
 
     pub(crate) fn len(&self) -> usize {

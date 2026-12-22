@@ -3645,7 +3645,8 @@ impl Window {
     fn mark_view_dirty(&mut self, view_id: EntityId) {
         // Mark ancestor views as dirty. If already in the `dirty_views` set, then all its ancestors
         // should already be dirty, unless a view is mounted twice: the mark may have come
-        // from the other copy, whose ancestors are different ones.
+        // from the other copy, whose ancestors are different ones. The view itself may be
+        // mounted once and still have such an ancestor, so any shared view counts.
         let shared_views = self.rendered_frame.dispatch_tree.has_shared_views();
         for view_id in self
             .rendered_frame
