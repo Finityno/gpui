@@ -34,7 +34,7 @@ gpui_util.workspace = true
 libc.workspace = true
 log.workspace = true
 objc2.workspace = true
-objc2-core-foundation = { workspace = true, features = ["std", "CFBase", "CFCGTypes", "CFDictionary", "CFPropertyList", "CFString"] }
+objc2-core-foundation = { workspace = true, features = ["std", "CFBase", "CFCGTypes", "CFDictionary", "CFNumber", "CFPropertyList", "CFString"] }
 objc2-core-graphics = { workspace = true, features = ["CGColor", "CGColorSpace"] }
 objc2-core-video = { workspace = true, features = ["CVPixelBuffer", "CVPixelBufferIOSurface", "CVMetalTexture", "CVMetalTextureCache", "CVReturn", "objc2", "objc2-io-surface", "objc2-metal"] }
 objc2-io-surface = { version = "0.3.2", default-features = false, features = ["std", "IOSurfaceRef", "libc", "objc2-core-foundation", "objc2"] }

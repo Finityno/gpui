@@ -15,6 +15,15 @@ use objc2_quartz_core::{
     CACurrentMediaTime, CAKeyframeAnimation, CALayer, CAMediaTiming, kCAAnimationDiscrete,
 };
 
+/// How the layer that quads are shown above maps device pixels, when the
+/// frame they were lifted out of was presented.
+#[derive(Clone, Copy)]
+pub(crate) struct Placement {
+    pub(crate) size: Size<DevicePixels>,
+    pub(crate) scale: f64,
+    pub(crate) flipped: bool,
+}
+
 pub(crate) struct BlinkingLayers {
     color_space: Option<CFRetained<CGColorSpace>>,
     shown: Vec<BlinkingLayer>,
@@ -37,17 +46,22 @@ impl BlinkingLayers {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn frames(&self) -> Vec<CGRect> {
+        self.shown.iter().map(|shown| shown.layer.frame()).collect()
+    }
+
     pub(crate) fn is_available(&self) -> bool {
         self.color_space.is_some()
     }
 
-    /// Makes `quads` what is shown above `parent`, which is `size` large. To
+    /// Makes `quads` what is shown above `parent`, placed by `placement`. To
     /// be called in the transaction that shows the frame they were lifted
     /// out of, with implicit animations off.
     ///
     /// A quad that did not change keeps its layer as it is, so that a frame
     /// for something else does not restart its blinking.
-    pub(crate) fn show(&mut self, quads: &[LiftedQuad], parent: &CALayer, size: Size<DevicePixels>) {
+    pub(crate) fn show(&mut self, quads: &[LiftedQuad], parent: &CALayer, placement: Placement) {
         for removed in self.shown.drain(quads.len().min(self.shown.len())..) {
             removed.layer.removeFromSuperlayer();
         }
@@ -57,12 +71,12 @@ impl BlinkingLayers {
                     configure(&shown.layer, quad, self.color_space.as_deref());
                 }
                 // The scale can change under a quad that stays the same.
-                place(&shown.layer, quad, parent, size);
+                place(&shown.layer, quad, placement);
                 shown.quad = *quad;
             } else {
                 let layer = CALayer::new();
                 configure(&layer, quad, self.color_space.as_deref());
-                place(&layer, quad, parent, size);
+                place(&layer, quad, placement);
                 parent.addSublayer(&layer);
                 self.shown.push(BlinkingLayer { layer, quad: *quad });
             }
@@ -96,10 +110,10 @@ pub(crate) fn shown_bytes(color: gpui::Hsla) -> [u8; 4] {
     [color.r, color.g, color.b, 1.0].map(|part| (part.clamp(0.0, 1.0) * 255.0).round() as u8)
 }
 
-fn place(layer: &CALayer, quad: &LiftedQuad, parent: &CALayer, size: Size<DevicePixels>) {
-    let scale = parent.contentsScale();
+fn place(layer: &CALayer, quad: &LiftedQuad, placement: Placement) {
+    let Placement { size, scale, flipped } = placement;
     let bounds = quad.bounds;
-    let top = if parent.isGeometryFlipped() {
+    let top = if flipped {
         bounds.top().0
     } else {
         size.height.0 - bounds.bottom().0
@@ -143,15 +157,19 @@ fn blinking(cycle: &OpacityCycle) -> Option<Retained<CAKeyframeAnimation>> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use anyhow::Context as _;
     use gpui::{Background, Bounds, ContentMask, Quad, ScaledPixels, Scene, point, size};
     use std::time::{Duration, Instant};
 
-    const SIZE: Size<DevicePixels> = Size { width: DevicePixels(200), height: DevicePixels(120) };
+    const PLACEMENT: Placement = Placement {
+        size: Size { width: DevicePixels(200), height: DevicePixels(120) },
+        scale: 2.0,
+        flipped: false,
+    };
 
-    fn carets(positions: &[(f32, f32)], blink: OpacityCycle) -> Scene {
+    pub(crate) fn carets(positions: &[(f32, f32)], blink: OpacityCycle) -> Scene {
         let mut scene = Scene::default();
         for &(x, y) in positions {
             let bounds = Bounds::new(point(ScaledPixels(x), ScaledPixels(y)), size(ScaledPixels(3.), ScaledPixels(18.)));
@@ -180,12 +198,11 @@ mod tests {
     #[test]
     fn layers_follow_the_lifted_quads() -> anyhow::Result<()> {
         let parent = CALayer::new();
-        parent.setContentsScale(2.0);
         let mut layers = BlinkingLayers::new(false);
         assert!(layers.is_available());
         let blink = OpacityCycle::blink(Duration::from_millis(500), Instant::now());
 
-        layers.show(carets(&[(10., 20.), (50., 20.)], blink).lifted_quads(), &parent, SIZE);
+        layers.show(carets(&[(10., 20.), (50., 20.)], blink).lifted_quads(), &parent, PLACEMENT);
         assert_eq!(layers.shown.len(), 2);
         let first = layers.shown[0].layer.clone();
         assert!(first.superlayer().is_some());
@@ -193,16 +210,16 @@ mod tests {
         assert_eq!(first.frame(), CGRect::new(CGPoint::new(5., 41.), CGSize::new(1.5, 9.)));
         let since = began(&first)?;
 
-        layers.show(carets(&[(10., 20.)], blink).lifted_quads(), &parent, SIZE);
+        layers.show(carets(&[(10., 20.)], blink).lifted_quads(), &parent, PLACEMENT);
         assert_eq!(layers.shown.len(), 1);
         assert_eq!(began(&first)?, since, "a frame for something else does not restart the blink");
 
         let typed = OpacityCycle::blink(Duration::from_millis(500), Instant::now() + Duration::from_millis(250));
-        layers.show(carets(&[(14., 20.)], typed).lifted_quads(), &parent, SIZE);
+        layers.show(carets(&[(14., 20.)], typed).lifted_quads(), &parent, PLACEMENT);
         assert_eq!(first.frame().origin.x, 7.);
         assert_ne!(began(&first)?, since, "a caret that moved starts again");
 
-        layers.show(&[], &parent, SIZE);
+        layers.show(&[], &parent, PLACEMENT);
         assert!(first.superlayer().is_none(), "a frame that draws its caret shows no layer");
         Ok(())
     }
