@@ -159,10 +159,13 @@ pub struct Scene {
     /// How many scenes in a row, up to this one, were compared with the one
     /// before for nothing, or not compared because of that.
     fruitless_comparisons: u32,
-    /// Whether everything that animates in this finished scene has bounds.
-    /// Kept because the glyphs that say so are gone once a scene is replaced
-    /// without being compared.
-    bounded_over_time: bool,
+    /// What [`Self::reached_over_time`] gave when this scene was finished,
+    /// or `None`. Kept because the glyphs it asks are gone once the scene is
+    /// replaced.
+    over_time: Option<Vec<(Bounds<ScaledPixels>, ContentMask<ScaledPixels>)>>,
+    /// The monochrome and the subpixel glyphs painted by copying them from
+    /// the scene before, in the order they were painted in this one.
+    copied_glyphs: [Vec<CopiedGlyphs>; 2],
     // Ranges into this stream survive cached-view replay. Keep one small
     // entry per operation, with the unsorted originals in append-only arrays.
     paint_operations: Vec<PaintOperation>,
@@ -326,6 +329,8 @@ impl Scene {
         self.lifted_quads.clear();
         self.lift_refusal = None;
         self.fruitless_comparisons = 0;
+        self.over_time = None;
+        self.copied_glyphs.iter_mut().for_each(Vec::clear);
         self.loop_damage.take();
     }
 
@@ -590,33 +595,51 @@ impl Scene {
             }
             let sources = first as usize..first as usize + run;
             if subpixel {
+                let clip = self.current_rounded_clip;
+                let mut alike = pad == 0;
                 let start = append_replayed_sprites(
                     &mut self.painted_subpixel_sprites,
                     &prev_scene.painted_subpixel_sprites[sources],
                     |sprite| {
+                        alike &= (sprite.order == order) & (sprite.pad == 0)
+                            & (sprite.rounded_clip == clip) & (sprite.effect.animation == 0);
                         if shift_y != 0. {
                             sprite.bounds.origin.y.0 += shift_y;
                         }
                         sprite.order = order;
                         sprite.pad = pad;
-                        sprite.rounded_clip = self.current_rounded_clip;
+                        sprite.rounded_clip = clip;
                     },
                 );
+                if alike {
+                    CopiedGlyphs::record(&mut self.copied_glyphs[1], CopiedGlyphs {
+                        from: first as usize, to: start as usize, count: run, shifted: shift_y != 0.,
+                    });
+                }
                 self.paint_operations
                     .extend((start..start + run as u32).map(PaintOperation::SubpixelSprite));
             } else {
+                let clip = self.current_rounded_clip;
+                let mut alike = pad == 0;
                 let start = append_replayed_sprites(
                     &mut self.painted_monochrome_sprites,
                     &prev_scene.painted_monochrome_sprites[sources],
                     |sprite| {
+                        alike &= (sprite.order == order) & (sprite.pad == 0)
+                            & (sprite.rounded_clip == clip) & (sprite.effect.animation == 0);
                         if shift_y != 0. {
                             sprite.bounds.origin.y.0 += shift_y;
                         }
                         sprite.order = order;
                         sprite.pad = pad;
-                        sprite.rounded_clip = self.current_rounded_clip;
+                        sprite.rounded_clip = clip;
                     },
                 );
+                if alike {
+                    CopiedGlyphs::record(&mut self.copied_glyphs[0], CopiedGlyphs {
+                        from: first as usize, to: start as usize, count: run, shifted: shift_y != 0.,
+                    });
+                }
                 self.paint_operations
                     .extend((start..start + run as u32).map(PaintOperation::MonochromeSprite));
             }
@@ -1259,25 +1282,21 @@ impl Scene {
     }
 
     /// Only call after replay: the outgoing frame is about to be cleared.
-    /// Paint-order storage is needed during replay, but draw-order glyphs
-    /// are only read again when comparing frames for partial presentation.
+    /// Paint-order storage is needed during replay and to compare frames for
+    /// partial presentation. Draw-order glyphs are not read again.
     pub(crate) fn finish_frame(&mut self, previous: &mut Self, compare: bool, viewport: Size<DevicePixels>) {
         std::mem::swap(&mut self.draw_order_scratch, &mut previous.draw_order_scratch);
         let fruitless = previous.fruitless_comparisons;
-        let put_off = compare && !comparison_is_due(fruitless);
-        let compare = compare && !put_off;
-        if !compare {
-            let [monochrome, subpixel] = &mut previous.glyph_shrink;
-            monochrome.clear_vec(&mut previous.monochrome_sprites);
-            subpixel.clear_vec(&mut previous.subpixel_sprites);
-            std::mem::swap(&mut self.glyph_shrink, &mut previous.glyph_shrink);
-            std::mem::swap(&mut self.monochrome_sprites, &mut previous.monochrome_sprites);
-            std::mem::swap(&mut self.subpixel_sprites, &mut previous.subpixel_sprites);
-        }
+        let [monochrome, subpixel] = &mut previous.glyph_shrink;
+        monochrome.clear_vec(&mut previous.monochrome_sprites);
+        subpixel.clear_vec(&mut previous.subpixel_sprites);
+        std::mem::swap(&mut self.glyph_shrink, &mut previous.glyph_shrink);
+        std::mem::swap(&mut self.monochrome_sprites, &mut previous.monochrome_sprites);
+        std::mem::swap(&mut self.subpixel_sprites, &mut previous.subpixel_sprites);
         self.finish();
-        if compare {
+        if compare && comparison_is_due(fruitless) {
             self.compare_static_quads(previous, viewport);
-        } else if put_off && self.is_comparable_with(previous) {
+        } else if compare && self.is_comparable_with(previous) {
             self.fruitless_comparisons = fruitless.wrapping_add(1);
         }
     }
@@ -1373,7 +1392,11 @@ impl Scene {
         self.step_hold = None;
         self.lifted_quads.clear();
         self.loop_damage.take();
-        self.bounded_over_time = self.reached_over_time(|_, _| {}).is_some();
+        let mut over_time = self.over_time.take().unwrap_or_default();
+        over_time.clear();
+        self.over_time = self
+            .reached_over_time(|bounds, mask| over_time.push((*bounds, *mask)))
+            .map(|()| over_time);
     }
 
     /// Drops every occurrence of a native view but the one painted first,
@@ -2093,7 +2116,7 @@ impl Scene {
         let bounded = |scene: &Self| {
             scene.surfaces.is_empty()
                 && scene.native_views.is_empty()
-                && scene.bounded_over_time
+                && scene.over_time.is_some()
         };
         bounded(self) && bounded(old) && self.backdrop_blurs == old.backdrop_blurs
     }
@@ -2127,7 +2150,9 @@ impl Scene {
         let clipped = |clip: u32| clips.get(clip as usize).copied().unwrap_or(false);
         let mut changed = ChangedBounds::default();
         for scene in [old, self] {
-            scene.reached_over_time(|bounds, mask| changed.add(bounds, mask))?;
+            for (bounds, mask) in scene.over_time.as_ref()? {
+                changed.add(bounds, mask);
+            }
         }
         let loops = |quad: &Quad| {
             quad.background.time_animation() != 0 || quad.background.time_transition() != 0
@@ -2157,37 +2182,21 @@ impl Scene {
             |_| false,
             |path| Some((path.paint.bounds, &path.paint.content_mask)),
         )?;
-        let loops = |sprite: &MonochromeSprite| sprite.effect.animation != 0 || sprite.pad != 0;
-        let clip = |sprite: &MonochromeSprite| clipped(sprite.rounded_clip);
-        let (old_sprites, sprites) =
-            without_common_bits(&old.monochrome_sprites, &self.monochrome_sprites, clip, loops);
-        changed.compare(
-            old_sprites,
-            sprites,
-            |sprite| (sprite.order, sprite.tile.texture_id.index, sprite.tile.tile_id.0),
-            same_sprite,
-            clip,
-            loops,
-            |sprite| {
-                sprite.transformation.is_unit()
-                    .then_some((sprite.bounds, &sprite.content_mask))
-            },
+        changed.compare_glyphs(
+            &old.painted_monochrome_sprites,
+            &self.painted_monochrome_sprites,
+            &self.copied_glyphs[0],
+            |sprite| clipped(sprite.rounded_clip),
+            |sprite| sprite.effect.animation != 0 || sprite.pad != 0,
+            |sprite| sprite.transformation.is_unit().then_some((sprite.bounds, &sprite.content_mask)),
         )?;
-        let loops = |sprite: &SubpixelSprite| sprite.effect.animation != 0 || sprite.pad != 0;
-        let clip = |sprite: &SubpixelSprite| clipped(sprite.rounded_clip);
-        let (old_sprites, sprites) =
-            without_common_bits(&old.subpixel_sprites, &self.subpixel_sprites, clip, loops);
-        changed.compare(
-            old_sprites,
-            sprites,
-            |sprite| (sprite.order, sprite.tile.texture_id.index, sprite.tile.tile_id.0),
-            same_sprite,
-            clip,
-            loops,
-            |sprite| {
-                sprite.transformation.is_unit()
-                    .then_some((sprite.bounds, &sprite.content_mask))
-            },
+        changed.compare_glyphs(
+            &old.painted_subpixel_sprites,
+            &self.painted_subpixel_sprites,
+            &self.copied_glyphs[1],
+            |sprite| clipped(sprite.rounded_clip),
+            |sprite| sprite.effect.animation != 0 || sprite.pad != 0,
+            |sprite| sprite.transformation.is_unit().then_some((sprite.bounds, &sprite.content_mask)),
         )?;
         changed.compare(
             &old.polychrome_sprites,
@@ -3139,6 +3148,113 @@ impl ChangedBounds {
         }
         Some(())
     }
+
+    /// [`Self::compare`] for glyphs, `old` and `new` as they were painted: a
+    /// window has thousands, almost all of them where they were, and which
+    /// those are is mostly known from `copied`.
+    ///
+    /// Two that match are drawn in the order they were. Their matches come in
+    /// the order they were painted in, and that is what orders two glyphs of
+    /// one draw order and tile, all other orders being part of what matches.
+    fn compare_glyphs<T: WithoutPadding + PartialEq>(
+        &mut self,
+        old: &[T],
+        new: &[T],
+        copied: &[CopiedGlyphs],
+        clipped: impl Fn(&T) -> bool,
+        loops: impl Fn(&T) -> bool,
+        extent: impl Fn(&T) -> Option<(Bounds<ScaledPixels>, &ContentMask<ScaledPixels>)>,
+    ) -> Option<()> {
+        let (mut old_done, mut new_done) = (0, 0);
+        for run in copied {
+            // Painted before one it used to come after: compared below, with
+            // whatever is there now.
+            if run.from < old_done {
+                continue;
+            }
+            let glyphs = &new[run.to..run.to + run.count];
+            self.compare_between(&old[old_done..run.from], &new[new_done..run.to], &clipped, &loops, &extent)?;
+            if run.shifted {
+                // A line of text, all of it under one mask. What scrolls
+                // fills that mask as a rule, and one rectangle is cheaper to
+                // tell than each glyph's two.
+                let (_, mask) = extent(glyphs.first()?)?;
+                self.add(&mask.bounds, mask);
+            } else if glyphs.first().is_some_and(&clipped) {
+                for glyph in glyphs {
+                    let (bounds, mask) = extent(glyph)?;
+                    self.add(&bounds, mask);
+                }
+            }
+            (old_done, new_done) = (run.from + run.count, run.to + run.count);
+        }
+        self.compare_between(&old[old_done..], &new[new_done..], &clipped, &loops, &extent)
+    }
+
+    /// Adds where glyphs differ that nothing is known about: all between a
+    /// common start and a common end, except that of as many in both those
+    /// that match one by one stay out.
+    fn compare_between<T: WithoutPadding + PartialEq>(
+        &mut self,
+        old: &[T],
+        new: &[T],
+        clipped: &impl Fn(&T) -> bool,
+        loops: &impl Fn(&T) -> bool,
+        extent: &impl Fn(&T) -> Option<(Bounds<ScaledPixels>, &ContentMask<ScaledPixels>)>,
+    ) -> Option<()> {
+        if old.is_empty() && new.is_empty() {
+            return Some(());
+        }
+        let (old, new) = without_common_bits(old, new, clipped, loops);
+        let one_by_one = old.len() == new.len();
+        for (index, glyph) in old.iter().chain(new).enumerate() {
+            if loops(glyph) {
+                continue;
+            }
+            let (bounds, mask) = extent(glyph)?;
+            if self.covers(&bounds) {
+                continue;
+            }
+            if one_by_one {
+                let index = index % old.len();
+                if same_sprite(&old[index], &new[index]) && !clipped(&new[index]) {
+                    continue;
+                }
+            }
+            self.add(&bounds, mask);
+        }
+        Some(())
+    }
+}
+
+/// Glyphs one scene painted by copying them from the scene before it, which
+/// spares comparing them: they differ at most in their height.
+#[derive(Clone, Copy)]
+struct CopiedGlyphs {
+    /// The first one, among those the scene before painted.
+    from: usize,
+    /// The first one, among those of this scene.
+    to: usize,
+    count: usize,
+    shifted: bool,
+}
+
+impl CopiedGlyphs {
+    /// Adds `copied` to `runs`, as part of the last one if it goes on there.
+    fn record(runs: &mut Vec<Self>, copied: Self) {
+        if let Some(last) = runs.last_mut()
+            && last.shifted == copied.shifted
+            && last.from + last.count == copied.from
+            && last.to + last.count == copied.to
+            // One that moved is redrawn by its mask, which another line of
+            // text need not share.
+            && !copied.shifted
+        {
+            last.count += copied.count;
+        } else {
+            runs.push(copied);
+        }
+    }
 }
 
 /// `old` and `new` without the items both start with, and both end with.
@@ -3925,8 +4041,9 @@ mod tests {
             std::mem::swap(&mut previous, &mut next);
         }
         previous.last_advanced_at = Some(gpui_scheduler::Instant::now());
+        // Comparing the two needs them no more than drawing the next does.
         next.finish_frame(&mut previous, true, device_viewport(800, 600));
-        assert_eq!(previous.monochrome_sprites.len(), 1);
+        assert_eq!(previous.monochrome_sprites.capacity(), 0);
         assert!(next.monochrome_sprites.is_empty());
         // One glyph went, and nothing took its place.
         assert_eq!(next.rebuilds.len(), 1);
@@ -3976,10 +4093,9 @@ mod tests {
         previous.finish();
         previous.advance_time_animations();
         let mut show = |mut next: Scene| {
+            let compared = comparison_is_due(previous.fruitless_comparisons);
             next.finish_frame(&mut previous, true, device_viewport(800, 600));
             next.advance_time_animations();
-            // An outgoing scene that is not compared gives its glyphs away.
-            let compared = !previous.monochrome_sprites.is_empty();
             let known = next.rebuilt_damage(previous.content_id, previous.last_advanced_at, viewport, &mut damage);
             let shown = (previous.content_id, previous.last_advanced_at);
             previous = next;
@@ -4473,7 +4589,7 @@ mod tests {
             }
             3 if rng.random_bool(0.3) => shown.push(Shown::Unbounded),
             _ => match &mut shown[index] {
-                Shown::Line { x, glyphs, hue, underlined, shimmers, fading, .. } => match rng.random_range(0..10) {
+                Shown::Line { x, y, glyphs, hue, underlined, shimmers, fading } => match rng.random_range(0..12) {
                     // Typed, erased, or streamed onto the end.
                     0..=3 => {
                         let at = rng.random_range(0..=glyphs.len());
@@ -4486,6 +4602,7 @@ mod tests {
                     6 => *underlined = !*underlined,
                     7 => *shimmers = !*shimmers,
                     8 => *fading = if rng.random_bool(0.2) { rng.random_range(1..4) } else { 0 },
+                    9..=10 => *y = (*y + rng.random_range(-6..6) as f32).clamp(4., 80.),
                     _ => *x += 0.25,
                 },
                 Shown::Card { bounds, hue, shadow, motion, enters, clip } => match rng.random_range(0..6) {
@@ -4524,7 +4641,26 @@ mod tests {
         }
     }
 
+    /// The paint operations of the lines a scene shows that another can copy
+    /// the glyphs of.
+    type PaintedLines = Vec<(Shown, Range<usize>)>;
+
+    /// Lines are cut off at the top or the bottom part of the window, as if
+    /// each scrolled by itself.
+    fn line_mask(y: f32) -> Bounds<ScaledPixels> {
+        if y < 40. { rebuilt_rect(4., 4., 150., 36.) } else { rebuilt_rect(4., 40., 150., 48.) }
+    }
+
     fn scene_of(shown: &[Shown]) -> Scene {
+        scene_after(shown, None).0
+    }
+
+    /// A scene that shows `shown`, with the glyphs of a line copied from the
+    /// scene before where that has them, as a window does.
+    fn scene_after(shown: &[Shown], before: Option<(&Scene, PaintedLines)>) -> (Scene, PaintedLines) {
+        let (before, mut to_copy) = before.unzip();
+        let to_copy = to_copy.get_or_insert_default();
+        let mut painted = PaintedLines::new();
         let mut scene = Scene::default();
         // What is clipped draws nothing past here.
         let mask = ContentMask { bounds: rebuilt_rect(4., 4., 150., 88.) };
@@ -4540,7 +4676,27 @@ mod tests {
                         travel: 100.,
                     }));
                     let width = glyphs.len() as f32 * 5.5;
+                    let line = line_mask(*y);
                     scene.push_layer(rebuilt_rect(*x, *y, width, 9.));
+                    let plain = !*underlined && !*shimmers && *fading == 0;
+                    let whole = |y: f32| y >= line.top().0 && y + 8. <= line.bottom().0;
+                    let copied = to_copy.iter().position(|(one, _)| match one {
+                        Shown::Line { x: old_x, y: old_y, glyphs: old, hue: old_hue, .. } => {
+                            plain && (x, glyphs, hue) == (old_x, old, old_hue)
+                                && (y == old_y || line == line_mask(*old_y) && whole(*y) && whole(*old_y))
+                        }
+                        _ => false,
+                    });
+                    let start = scene.glyph_watermark();
+                    if let (Some(index), Some(before)) = (copied, before) {
+                        let (one, operations) = to_copy.swap_remove(index);
+                        let Shown::Line { y: old_y, .. } = one else { unreachable!() };
+                        assert!(scene.replay_glyph_sprites(before, operations, y - old_y));
+                        painted.push((Shown::Line { x: *x, y: *y, glyphs: glyphs.clone(), hue: *hue, underlined: false, shimmers: false, fading: 0 },
+                            scene.glyph_sprites_since(start).expect("only glyphs")));
+                        scene.pop_layer();
+                        continue;
+                    }
                     // The last ones arrived later, each on its own.
                     for (index, &tile) in glyphs.iter().enumerate() {
                         if index + fading >= glyphs.len() {
@@ -4552,7 +4708,7 @@ mod tests {
                         glyph.effect = SpriteEffect { animation: shimmer.unwrap_or(0), ..SpriteEffect::default() };
                         glyph.tile.tile_id = crate::TileId(tile);
                         glyph.bounds = rebuilt_rect(x + index as f32 * 5.5, *y, 6., 8.);
-                        glyph.content_mask = mask;
+                        glyph.content_mask = ContentMask { bounds: line };
                         glyph.color = color(*hue);
                         if tile == 4 {
                             scene.insert_subpixel_sprite(SubpixelSprite {
@@ -4570,6 +4726,9 @@ mod tests {
                         } else {
                             scene.insert_monochrome_sprite(glyph);
                         }
+                    }
+                    if plain {
+                        painted.push((one.clone(), scene.glyph_sprites_since(start).expect("only glyphs")));
                     }
                     if *underlined {
                         // Under the last fade, if any.
@@ -4702,7 +4861,7 @@ mod tests {
             }
         }
         scene.finish();
-        scene
+        (scene, painted)
     }
 
     /// Advances what loops in `scene` to a random moment, each on its own,
@@ -4849,6 +5008,8 @@ mod tests {
         let mut refused = 0;
         // Of those answered, with something that loops; and with it lifted.
         let (mut looping, mut lifted, mut fading) = (0, 0, 0);
+        // Lines whose glyphs were copied, where they were and elsewhere.
+        let (mut copied, mut shifted) = (0, 0);
         for seed in 0..150u64 {
             let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
             let mut shown: Vec<Shown> = (0..rng.random_range(1..14)).map(|_| random_shown(&mut rng)).collect();
@@ -4856,7 +5017,7 @@ mod tests {
             if only_blinks {
                 only_blink(&mut shown);
             }
-            let mut first = scene_of(&shown);
+            let (mut first, mut painted) = scene_after(&shown, None);
             advance_at_random(&mut first, &mut rng);
             let mut held = vec![(first.content_id(), first.last_advanced_at(), pixels_shown(&first))];
             let mut previous = first;
@@ -4870,7 +5031,15 @@ mod tests {
                 if only_blinks {
                     only_blink(&mut shown);
                 }
-                let mut scene = scene_of(&shown);
+                // Now and then nothing is copied, as after the atlas dropped
+                // tiles.
+                if rng.random_bool(0.1) {
+                    painted.clear();
+                }
+                let (mut scene, lines) = scene_after(&shown, Some((&previous, painted)));
+                painted = lines;
+                copied += scene.copied_glyphs.iter().flatten().filter(|run| !run.shifted).count();
+                shifted += scene.copied_glyphs.iter().flatten().filter(|run| run.shifted).count();
                 scene.compare_static_quads(&previous, viewport);
                 // What loops goes on from there without another comparison.
                 for present in 0..rng.random_range(1..4) {
@@ -4914,6 +5083,7 @@ mod tests {
             looping > 1000 && fading > 1000 && lifted > 50,
             "{looping} answers for scenes that loop, {fading} for ones that fade, {lifted} presents lifted",
         );
+        assert!(copied > 1000 && shifted > 100, "{copied} lines copied, {shifted} shifted");
         assert!(answered[1..].iter().all(|&count| count > 1000), "{answered:?}, refused {refused}");
         // What cannot be bounded, and what is older than the history.
         assert!(refused > 1000, "{answered:?}, refused {refused}");
