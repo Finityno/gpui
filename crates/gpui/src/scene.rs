@@ -613,7 +613,7 @@ impl Scene {
                 );
                 if alike {
                     CopiedGlyphs::record(&mut self.copied_glyphs[1], CopiedGlyphs {
-                        from: first as usize, to: start as usize, count: run, shifted: shift_y != 0.,
+                        from: first as usize, to: start as usize, count: run, shifted: shift_y != 0., clip,
                     });
                 }
                 self.paint_operations
@@ -637,7 +637,7 @@ impl Scene {
                 );
                 if alike {
                     CopiedGlyphs::record(&mut self.copied_glyphs[0], CopiedGlyphs {
-                        from: first as usize, to: start as usize, count: run, shifted: shift_y != 0.,
+                        from: first as usize, to: start as usize, count: run, shifted: shift_y != 0., clip,
                     });
                 }
                 self.paint_operations
@@ -2129,6 +2129,7 @@ impl Scene {
                 // Transitions are numbered anew in every scene, and none
                 // that is compared moves a clip.
                 (Some(old), Some(new)) => {
+                    debug_assert!(new.parent as usize <= index, "a clip comes after the one it is in");
                     RoundedClipNode { transition: 0, ..*old } != RoundedClipNode { transition: 0, ..*new }
                         || changed[new.parent as usize]
                 }
@@ -3011,9 +3012,10 @@ pub fn quad_depth(quad_id: u32) -> f32 {
 
 static NEXT_SCENE_CONTENT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
-/// As many surfaces as a renderer alternates between: the one it draws into
-/// next can hold a frame that many presents old.
-const MAX_REBUILDS: usize = 3;
+/// How many scenes back a surface can be and still catch up. A renderer goes
+/// between two surfaces and takes a third only when a frame comes early, so
+/// that one is often ten scenes old.
+const MAX_REBUILDS: usize = 12;
 /// Past this many primitives that changed, the rest counts together: all of
 /// it that one content mask holds, such as the text that scrolls in a view.
 const MAX_LISTED_CHANGES: usize = if cfg!(test) { 16 } else { 256 };
@@ -3246,6 +3248,8 @@ struct CopiedGlyphs {
     to: usize,
     count: usize,
     shifted: bool,
+    /// The rounded clip all of them are under, which can have changed.
+    clip: u32,
 }
 
 impl CopiedGlyphs {
@@ -3253,6 +3257,7 @@ impl CopiedGlyphs {
     fn record(runs: &mut Vec<Self>, copied: Self) {
         if let Some(last) = runs.last_mut()
             && last.shifted == copied.shifted
+            && last.clip == copied.clip
             && last.from + last.count == copied.from
             && last.to + last.count == copied.to
             // One that moved is redrawn by its mask, which another line of
@@ -4247,6 +4252,70 @@ mod tests {
         }
     }
 
+    /// A line is the same as before only while the clip it is under is, copied
+    /// or not, whichever other lines it was copied together with, and where it
+    /// comes in another order it is told apart as if it had not been copied.
+    #[test]
+    fn lines_under_changed_clips_or_in_another_order_are_redrawn() {
+        let viewport = device_viewport(800, 600);
+        // Each line in paint order: which one, how far down, under which clip.
+        type Lines = [(usize, f32, u32); 2];
+        let page = |radii: [f32; 2], lines: Lines, before: Option<(&Scene, &[Range<usize>; 2])>| {
+            let mut scene = Scene::default();
+            for (top, radius) in [(10., radii[0]), (300., radii[1])] {
+                let bounds = scaled_bounds(10., top, 80., 250.);
+                scene.rounded_clips.push(RoundedClipNode {
+                    bounds, corner_radii: Corners::all(ScaledPixels(radius)), base_origin: bounds.origin, ..Default::default()
+                });
+            }
+            let mut operations = [0..0, 0..0];
+            for (line, top, clip) in lines {
+                let bounds = scaled_bounds(10., top, 80., 20.);
+                scene.current_rounded_clip = clip;
+                scene.push_layer(bounds);
+                let start = scene.glyph_watermark();
+                if let Some((before, operations)) = before {
+                    let shift = top - [10., 300.][line];
+                    assert!(scene.replay_glyph_sprites(before, operations[line].clone(), shift));
+                } else {
+                    let mut glyph = shimmering_glyph(0);
+                    glyph.effect = SpriteEffect::default();
+                    glyph.tile.tile_id = crate::TileId(line as u32);
+                    glyph.bounds = bounds;
+                    glyph.content_mask = ContentMask { bounds: scaled_bounds(0., 0., 100., 600.) };
+                    scene.insert_monochrome_sprite(glyph);
+                }
+                operations[line] = scene.glyph_sprites_since(start).expect("only glyphs");
+                scene.pop_layer();
+            }
+            scene.finish();
+            scene.advance_time_animations();
+            (scene, operations)
+        };
+        let still = [(0, 10., 1), (1, 300., 2)];
+        let (old, operations) = page([4., 4.], still, None);
+        for (radii, lines, places) in [
+            ([4., 4.], still, vec![]),
+            ([4., 9.], still, vec![300]),
+            ([9., 4.], still, vec![10]),
+            ([9., 9.], still, vec![10, 300]),
+            ([4., 4.], [(0, 10., 1), (1, 300., 0)], vec![300]),
+            ([4., 4.], [(1, 300., 2), (0, 200., 1)], vec![10, 200]),
+        ] {
+            for before in [Some((&old, &operations)), None] {
+                let mut new = page(radii, lines, before).0;
+                new.compare_static_quads(&old, viewport);
+                let mut damage = Vec::new();
+                assert!(new.rebuilt_damage(old.content_id(), old.last_advanced_at(), viewport, &mut damage));
+                for line in [10, 200, 300] {
+                    let redrawn = damage.iter().any(|rect| rect.top().0 <= line && rect.bottom().0 >= line + 20);
+                    assert!(redrawn || !places.contains(&line), "{radii:?}, {lines:?}: {line} is not in {damage:?}");
+                }
+                assert_eq!(damage.is_empty(), places.is_empty(), "{radii:?}, {lines:?}: {damage:?}");
+            }
+        }
+    }
+
     #[test]
     fn comparisons_put_off_for_ever_still_come_due() {
         let mut previous = Scene::default();
@@ -5005,7 +5074,7 @@ mod tests {
     }
 
     /// Redrawing only the damage of a rebuilt scene, on a surface that holds
-    /// any of the last three, leaves what drawing all of it would: outside
+    /// any of the last few, leaves what drawing all of it would: outside
     /// the damage, every pixel shows the same things in the same order.
     #[test]
     fn rebuilt_damage_covers_every_pixel_that_changed_since_any_recent_scene() {
@@ -5055,7 +5124,12 @@ mod tests {
                     advance_at_random(&mut scene, &mut rng);
                     lifted += usize::from(!scene.lifted_quads().is_empty());
                     let pixels = pixels_shown(&scene);
+                    // The newest, and one of the older ones.
+                    let older = rng.random_range(3..=MAX_REBUILDS);
                     for (age, (content, at, old)) in held.iter().rev().enumerate() {
+                        if age > 2 && age != older {
+                            continue;
+                        }
                         if !scene.rebuilt_damage(*content, *at, viewport, &mut damage) {
                             assert!(damage.is_empty());
                             refused += 1;
@@ -5090,10 +5164,11 @@ mod tests {
         }
         assert!(
             looping > 1000 && fading > 1000 && lifted > 50,
-            "{looping} answers for scenes that loop, {fading} for ones that fade, {lifted} presents lifted",
+            "{answered:?}, {looping} answers for scenes that loop, {fading} for ones that fade, {lifted} presents lifted",
         );
         assert!(copied > 1000 && shifted > 100, "{copied} lines copied, {shifted} shifted");
-        assert!(answered[1..].iter().all(|&count| count > 1000), "{answered:?}, refused {refused}");
+        assert!(answered[1..4].iter().all(|&count| count > 1000), "{answered:?}, refused {refused}");
+        assert!(answered[4..].iter().all(|&count| count > 20), "{answered:?}, refused {refused}");
         // What cannot be bounded, and what is older than the history.
         assert!(refused > 1000, "{answered:?}, refused {refused}");
         // One that was never advanced was never drawn into a surface.
