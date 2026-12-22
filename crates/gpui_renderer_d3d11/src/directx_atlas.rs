@@ -703,9 +703,11 @@ mod tests {
             let leak_key = make_image_key(100 + id);
             assert!(atlas.get_or_insert_with(leak_key, &mut short_upload).is_err());
         }
+        // As large as a tile gets before it has a texture of its own, and too large for what
+        // 200 leaked tiles would leave free in the shared one.
         let big = Size {
-            width: DevicePixels(700),
-            height: DevicePixels(700),
+            width: DevicePixels(DEDICATED_TEXTURE_THRESHOLD),
+            height: DevicePixels(DEDICATED_TEXTURE_THRESHOLD),
         };
         let big_tile = insert_tile(&atlas, make_image_key(2), big);
         assert_eq!(
