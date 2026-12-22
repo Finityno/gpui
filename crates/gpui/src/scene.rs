@@ -4498,7 +4498,7 @@ mod tests {
         let caret = || blinking_caret(blink, |_| {});
         let over = scaled_bounds(8., 8., 10., 10.);
         let unclipped = ContentMask { bounds: scaled_bounds(0., 0., 100., 100.) };
-        let glyph = |bounds| MonochromeSprite { bounds, content_mask: unclipped.clone(), ..shimmering_glyph(0) };
+        let glyph = |bounds| MonochromeSprite { bounds, content_mask: unclipped, ..shimmering_glyph(0) };
 
         assert!(lifts(caret()));
 
