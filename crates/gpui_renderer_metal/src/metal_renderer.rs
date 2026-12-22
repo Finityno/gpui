@@ -1222,6 +1222,15 @@ impl MetalRenderer {
         ))
     }
 
+    /// Has to be called before the bounds or the scale of the window's layer
+    /// change, so that no frame on its way to it lands in between.
+    #[cfg(target_os = "macos")]
+    pub fn layer_will_change(&mut self) {
+        if let Some(swapchain) = &mut self.swapchain {
+            swapchain.layer_will_change();
+        }
+    }
+
     fn set_layer_opaque(&mut self, opaque: bool) {
         if let Some(layer) = &self.layer {
             layer.setOpaque(opaque);

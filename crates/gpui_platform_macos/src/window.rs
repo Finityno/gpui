@@ -4237,6 +4237,7 @@ fn update_window_scale_factor(window_state: &Arc<Mutex<MacWindowState>>) {
     let scale_factor = lock.scale_factor();
     let size = lock.content_size();
     let drawable_size = size.to_device_pixels(scale_factor);
+    lock.renderer.layer_will_change();
     let layer = lock.renderer.backing_layer_ptr().cast::<AnyObject>();
     if !layer.is_null() {
         unsafe {
@@ -4503,6 +4504,8 @@ extern "C" fn set_frame_size(this: &AnyObject, _: Sel, size: NSSize) {
         return;
     }
 
+    // This resizes the layer.
+    lock.renderer.layer_will_change();
     unsafe {
         let _: () = msg_send![super(this, class!(NSView)), setFrameSize: size];
     }

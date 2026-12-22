@@ -25,8 +25,8 @@
 //! - The surface it shows and the one it replaces are never handed out. The
 //!   use count protects neither yet: the first is not on the layer, and the
 //!   second still is.
-//! - A present that has to land with changes the main thread made waits for
-//!   the queued ones and then lands on the main thread, in its transaction.
+//! - No present is queued while the main thread's open transaction holds
+//!   changes to the layer (see [`MainThreadChange`]).
 
 use anyhow::{Context as _, Result};
 use crate::blinking_layers::{BlinkingLayers, Placement};
@@ -41,8 +41,8 @@ use objc2_core_video::{
     kCVPixelFormatType_32BGRA, kCVPixelFormatType_Lossless_32BGRA, kCVReturnSuccess,
 };
 use objc2_io_surface::{IOSurfaceRef, kIOSurfaceColorSpace};
-use objc2_metal::{MTLCommandBuffer, MTLDevice, MTLPixelFormat, MTLStorageMode, MTLTexture, MTLTextureUsage};
-use objc2_quartz_core::{CAAutoresizingMask, CALayer};
+use objc2_metal::{MTLCommandBuffer, MTLCommandBufferStatus, MTLDevice, MTLPixelFormat, MTLStorageMode, MTLTexture, MTLTextureUsage};
+use objc2_quartz_core::CALayer;
 use std::{ptr::{self, NonNull}, time::{Duration, Instant}};
 
 type MetalTexture = Retained<ProtocolObject<dyn MTLTexture>>;
@@ -78,6 +78,23 @@ struct WindowSurface {
     changed_by: u64,
 }
 
+/// What the main thread's open transaction may hold for the layer.
+///
+/// A commit on another thread sends all pending changes of the layers it
+/// changes itself, though of no others. A frame landing from the presenter's
+/// thread would show the layer's new bounds ahead of the window's, and an
+/// older frame stretched to them. So presents land on the main thread from
+/// before such a change until it is committed.
+enum MainThreadChange {
+    None,
+    /// The layer changed, or is about to, and no frame was presented since.
+    Pending,
+    /// The front surface was put on the layer in the same transaction. Core
+    /// Animation raises its use count when it commits that, not before. So
+    /// does the GPU while it draws it, with this command buffer.
+    Committing(Option<CommandBuffer>),
+}
+
 /// A surface to draw the next frame into, by [`SurfaceSwapchain::acquire`].
 pub(crate) struct AcquiredSurface {
     index: usize,
@@ -96,10 +113,7 @@ pub(crate) struct SurfaceSwapchain {
     /// The surface the layer shows.
     front: Option<usize>,
     released: bool,
-    /// Whether the next present has to land with changes the main thread made
-    /// to the layer or its window, which its open transaction may still hold:
-    /// a frame of a new size shows squeezed until the new bounds do.
-    lands_with_main: bool,
+    main_thread_change: MainThreadChange,
 }
 
 impl SurfaceSwapchain {
@@ -107,9 +121,9 @@ impl SurfaceSwapchain {
         let layer = CALayer::new();
         layer.setOpaque(opaque);
         layer.setNeedsDisplayOnBoundsChange(true);
-        layer.setAutoresizingMask(
-            CAAutoresizingMask::LayerWidthSizable | CAAutoresizingMask::LayerHeightSizable,
-        );
+        // Not autoresizing: the superlayer would resize it before its view
+        // hears of the new size and can call `layer_will_change`. The view
+        // sizes its layer itself.
         let blinking = BlinkingLayers::new(use_display_p3);
         let shows_lifted_quads = blinking.is_available();
         Self {
@@ -121,7 +135,7 @@ impl SurfaceSwapchain {
             surfaces: Vec::new(),
             front: None,
             released: false,
-            lands_with_main: true,
+            main_thread_change: MainThreadChange::Pending,
         }
     }
 
@@ -141,8 +155,29 @@ impl SurfaceSwapchain {
     }
 
     pub(crate) fn set_opaque(&mut self, opaque: bool) {
+        self.layer_will_change();
         self.layer.setOpaque(opaque);
-        self.lands_with_main = true;
+    }
+
+    /// Has to be called before the main thread changes the layer, such as its
+    /// bounds or scale.
+    pub(crate) fn layer_will_change(&mut self) {
+        self.presenter.wait();
+        self.main_thread_change = MainThreadChange::Pending;
+    }
+
+    fn main_thread_changes_layer(&self) -> bool {
+        match &self.main_thread_change {
+            MainThreadChange::None => false,
+            MainThreadChange::Pending => true,
+            MainThreadChange::Committing(command_buffer) => {
+                let drawn = command_buffer.as_ref().is_none_or(|command_buffer| {
+                    matches!(command_buffer.status(), MTLCommandBufferStatus::Completed | MTLCommandBufferStatus::Error)
+                });
+                let front = self.front.and_then(|front| self.surfaces.get(front));
+                !(drawn && front.is_some_and(|front| front.surface.is_in_use()))
+            }
+        }
     }
 
     pub(crate) fn size(&self) -> Size<DevicePixels> {
@@ -156,7 +191,7 @@ impl SurfaceSwapchain {
             self.size = size;
             self.surfaces.clear();
             self.front = None;
-            self.lands_with_main = true;
+            self.layer_will_change();
         }
     }
 
@@ -172,7 +207,7 @@ impl SurfaceSwapchain {
 
     pub(crate) fn restore(&mut self) {
         self.released = false;
-        self.lands_with_main = true;
+        self.layer_will_change();
     }
 
     /// Has every surface drawn whole the next time it is used.
@@ -296,8 +331,9 @@ impl SurfaceSwapchain {
     /// work. `lifted` are the quads left out of the frame, which appear above
     /// it at the same moment.
     ///
-    /// The frame lands shortly after this returns, unless it `lands_with_main`:
-    /// then it is part of whatever transaction the main thread has open.
+    /// The frame lands shortly after this returns, unless it `lands_with_main`
+    /// or the main thread is changing the layer: then it is part of whatever
+    /// transaction the main thread has open.
     pub(crate) fn present(
         &mut self,
         acquired: AcquiredSurface,
@@ -308,6 +344,12 @@ impl SurfaceSwapchain {
         trace: Option<PresentTrace>,
         now: Instant,
     ) {
+        let lands_with_main = lands_with_main || self.main_thread_changes_layer();
+        self.main_thread_change = if lands_with_main {
+            MainThreadChange::Committing(command_buffer.clone())
+        } else {
+            MainThreadChange::None
+        };
         let replaced = self.front.replace(acquired.index);
         let surface = &mut self.surfaces[acquired.index];
         surface.held = Some(held);
@@ -325,7 +367,6 @@ impl SurfaceSwapchain {
             },
             trace,
         };
-        let lands_with_main = std::mem::take(&mut self.lands_with_main) || lands_with_main;
         let present = self.presenter.present(frame, lands_with_main);
         for index in replaced.into_iter().chain([acquired.index]) {
             self.surfaces[index].changed_by = present;
@@ -504,7 +545,7 @@ mod tests {
             swapchain.acquire(&device, false)?.context("a free surface")?
         };
         shown.push(swapchain.surface_id(acquired.index));
-        held.release_soon();
+        swapchain.presenter.release_when_waiting(held);
         swapchain.present(acquired, frame(2), &[], None, true, None, Instant::now());
         assert_eq!(landed.lock().iter().map(|&(id, _)| id).collect::<Vec<_>>(), shown);
         Ok(())
@@ -521,7 +562,7 @@ mod tests {
         let second = swapchain.show_next(&device)?;
         assert_eq!(swapchain.waiting(), 1, "the first surface is still shown");
         assert!(swapchain.free_surface().is_none());
-        held.release_soon();
+        swapchain.presenter.release_when_waiting(held);
         let acquired = swapchain.acquire(&device, false)?.context("the first surface")?;
         assert_eq!(landed.lock().last().map(|&(id, _)| id), Some(second), "it came back before it was replaced");
         assert_eq!(swapchain.surface_id(acquired.index), first);
@@ -535,7 +576,7 @@ mod tests {
     fn a_frame_lands_with_a_change_to_its_layer() -> anyhow::Result<()> {
         let (mut swapchain, device) = swapchain()?;
         let landed = recorded(&swapchain);
-        let changes: [fn(&mut SurfaceSwapchain); 4] = [
+        let changes: [fn(&mut SurfaceSwapchain); 5] = [
             |_| {},
             |swapchain| swapchain.set_size(Size { width: DevicePixels(100), height: DevicePixels(80) }),
             |swapchain| {
@@ -543,6 +584,7 @@ mod tests {
                 swapchain.restore();
             },
             |swapchain| swapchain.set_opaque(false),
+            |swapchain| swapchain.layer_will_change(),
         ];
         for change in changes {
             change(&mut swapchain);
@@ -553,6 +595,44 @@ mod tests {
             let here = thread::current().id();
             assert_eq!(landed.iter().map(|&(_, thread)| thread == here).collect::<Vec<_>>(), [true, false]);
         }
+        Ok(())
+    }
+
+    /// A commit on another thread would send the main thread's change along,
+    /// before the rest of what it changes.
+    #[test]
+    fn frames_stay_on_the_main_thread_until_it_commits_a_change() -> anyhow::Result<()> {
+        let (mut swapchain, device) = swapchain()?;
+        let landed = recorded(&swapchain);
+        for _ in 0..3 {
+            swapchain.show_next(&device)?;
+            // The window server only hears of it with the open transaction.
+            let front = swapchain.front.context("a frame was shown")?;
+            swapchain.surfaces[front].surface.decrement_use_count();
+        }
+        let front = swapchain.front.context("a frame was shown")?;
+        swapchain.surfaces[front].surface.increment_use_count();
+        swapchain.show_next(&device)?;
+        swapchain.presenter.wait();
+        let here = thread::current().id();
+        assert_eq!(landed.lock().iter().map(|&(_, thread)| thread == here).collect::<Vec<_>>(), [true, true, true, false]);
+        Ok(())
+    }
+
+    /// Or a frame of the old size would show stretched to the new one.
+    #[test]
+    fn a_queued_frame_lands_before_its_layer_changes() -> anyhow::Result<()> {
+        let (mut swapchain, device) = swapchain()?;
+        let landed = recorded(&swapchain);
+        swapchain.show_next(&device)?;
+        let held = swapchain.presenter.hold();
+        swapchain.show_next(&device)?;
+        assert_eq!(landed.lock().len(), 1);
+        swapchain.presenter.release_when_waiting(held);
+        swapchain.layer_will_change();
+        assert_eq!(landed.lock().len(), 2);
+        // The superlayer must not change it either, as nothing says so first.
+        assert!(swapchain.layer.autoresizingMask().is_empty());
         Ok(())
     }
 
@@ -567,7 +647,7 @@ mod tests {
         let held = swapchain.presenter.hold();
         swapchain.show_next(&device)?;
         assert_eq!(layers.strong_count(), 2, "the queued present holds the layers");
-        held.release_soon();
+        swapchain.presenter.release_when_waiting(held);
         drop(swapchain);
         assert_eq!(landed.lock().len(), 2);
         assert_eq!(layers.strong_count(), 0);
@@ -605,6 +685,7 @@ mod tests {
         swapchain.show_next(&device)?;
         let scene = crate::blinking_layers::tests::carets(&[(10., 20.)],
             gpui::OpacityCycle::blink(Duration::from_millis(500), Instant::now()));
+        swapchain.surfaces[0].surface.increment_use_count();
         let held = swapchain.presenter.hold();
         let acquired = swapchain.acquire(&device, false)?.context("a free surface")?;
         swapchain.present(acquired, frame(1), scene.lifted_quads(), None, false, None, Instant::now());

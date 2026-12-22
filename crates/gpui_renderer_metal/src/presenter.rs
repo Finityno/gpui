@@ -12,9 +12,11 @@
 //!   so an earlier frame never lands on top of a later one, and the layers
 //!   are changed by one thread at a time.
 //! - Core Animation keeps its layers consistent when several threads change
-//!   them, and gives each thread a transaction of its own. A commit here
-//!   neither sends what the main thread has pending nor runs its layout or
-//!   display callbacks. The frame's own transaction is explicit, as this
+//!   them, and gives each thread a transaction of its own. A commit here does
+//!   not run the main thread's layout or display callbacks, and sends nothing
+//!   of what it has pending for other layers. What it has pending for these
+//!   layers is sent, so the swapchain queues nothing while there is any (see
+//!   `MainThreadChange`). The frame's own transaction is explicit, as this
 //!   thread has no run loop to commit an implicit one.
 //! - The main thread may wait for this one at any time, as nothing here
 //!   waits for the main thread: Core Animation does not hold its lock while
@@ -59,13 +61,13 @@ struct Layers {
     landed: AtomicU64,
     /// Takes the frames instead of the layers.
     #[cfg(test)]
-    recorder: Mutex<Option<Box<dyn FnMut(&Frame) + Send>>>,
+    recorder: Mutex<Option<Recorder>>,
 }
 
 // SAFETY: The layers are changed only by `Layers::land`, which runs on one thread at a time: on
 // the presenter's serial queue, or on the main thread after waiting for that queue. Core
-// Animation allows changing a layer from any thread, and the main thread's own changes to the
-// window's layer (its bounds and scale) at the same time.
+// Animation allows changing a layer from any thread. The main thread changes the window's layer
+// itself (its bounds and scale) only after waiting for the queue.
 unsafe impl Send for Layers {}
 // SAFETY: As above; everything else in it is `Sync` by itself.
 unsafe impl Sync for Layers {}
@@ -90,7 +92,7 @@ impl Layers {
     fn show(&self, frame: &Frame) {
         #[cfg(test)]
         if let Some(recorder) = &mut *self.recorder.lock() {
-            return recorder(frame);
+            return recorder.show(frame);
         }
         let contents: &AnyObject = frame.surface.as_ref();
         // On the main thread this joins the transaction that is open there,
@@ -111,6 +113,8 @@ pub(crate) struct Presenter {
     layers: Arc<Layers>,
     /// The number of the last present made.
     presented: u64,
+    #[cfg(test)]
+    held: std::cell::RefCell<Option<Held>>,
 }
 
 impl Presenter {
@@ -126,6 +130,8 @@ impl Presenter {
                 recorder: Mutex::new(None),
             }),
             presented: 0,
+            #[cfg(test)]
+            held: Default::default(),
         }
     }
 
@@ -156,8 +162,14 @@ impl Presenter {
     /// the GPU needs to schedule their frames.
     pub(crate) fn wait(&self) {
         if !self.has_landed(self.presented) {
-            self.queue.exec_sync(|| {});
+            self.drain();
         }
+    }
+
+    fn drain(&self) {
+        #[cfg(test)]
+        self.held.take();
+        self.queue.exec_sync(|| {});
     }
 }
 
@@ -165,7 +177,7 @@ impl Drop for Presenter {
     fn drop(&mut self) {
         // Also when the last present has landed: the queue may not have let
         // go of the layers yet.
-        self.queue.exec_sync(|| {});
+        self.drain();
     }
 }
 
@@ -181,16 +193,22 @@ impl Presenter {
     /// layers and so from Core Animation.
     pub(crate) fn record(&self, recorder: impl FnMut(&Frame) + Send + 'static) {
         self.wait();
-        *self.layers.recorder.lock() = Some(Box::new(recorder));
+        *self.layers.recorder.lock() = Some(Recorder { record: Box::new(recorder), shown: None });
     }
 
     /// Lets no queued present land until the returned guard is dropped, which
-    /// has to happen before the presenter is.
+    /// has to happen before the presenter is, or this one waits for them
+    /// after [`Self::release_when_waiting`].
     pub(crate) fn hold(&self) -> Held {
         use dispatch2::DispatchObject as _;
         self.wait();
         self.queue.suspend();
         Held(self.queue.clone())
+    }
+
+    /// Lets presents land again once this waits for them, and not before.
+    pub(crate) fn release_when_waiting(&self, held: Held) {
+        self.held.replace(Some(held));
     }
 
     pub(crate) fn layers(&self) -> std::sync::Weak<impl Sized + use<>> {
@@ -206,26 +224,33 @@ impl Presenter {
 #[cfg(test)]
 pub(crate) struct Held(DispatchRetained<DispatchQueue>);
 
-// SAFETY: A dispatch queue may be used from any thread.
-#[cfg(test)]
-unsafe impl Send for Held {}
-
-#[cfg(test)]
-impl Held {
-    /// Lets presents land again in a moment, from another thread, for a test
-    /// whose next step has to wait for one.
-    pub(crate) fn release_soon(self) {
-        std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(50));
-            drop(self);
-        });
-    }
-}
-
 #[cfg(test)]
 impl Drop for Held {
     fn drop(&mut self) {
         use dispatch2::DispatchObject as _;
         self.0.resume();
+    }
+}
+
+/// Takes the place of the layer and the window server.
+#[cfg(test)]
+struct Recorder {
+    record: Box<dyn FnMut(&Frame) + Send>,
+    shown: Option<CFRetained<IOSurfaceRef>>,
+}
+
+// SAFETY: A surface may be used from any thread, and the recorder is `Send`.
+#[cfg(test)]
+unsafe impl Send for Recorder {}
+
+#[cfg(test)]
+impl Recorder {
+    /// What is shown is in use until something else is.
+    fn show(&mut self, frame: &Frame) {
+        frame.surface.increment_use_count();
+        if let Some(replaced) = self.shown.replace(frame.surface.clone()) {
+            replaced.decrement_use_count();
+        }
+        (self.record)(frame);
     }
 }
