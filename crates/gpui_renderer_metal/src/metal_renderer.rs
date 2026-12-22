@@ -1635,6 +1635,19 @@ impl MetalRenderer {
         Ok(command_encoder)
     }
 
+    /// Keeps what is drawn next out of `gaps`, whose colour stays as it is.
+    /// Leaves the viewport, the scissor and the depth state for the caller.
+    fn seal(
+        &self,
+        command_encoder: &RenderEncoderRef,
+        gaps: &[Bounds<DevicePixels>],
+        viewport_size: Size<DevicePixels>,
+    ) {
+        command_encoder.setDepthStencilState(Some(&self.depth_write_state));
+        set_fragment_value(command_encoder, 0, &[0f32; 4]);
+        draw_rects(command_encoder, &self.seal_undamaged_pipeline, gaps, viewport_size);
+    }
+
     pub fn update_transparency(&mut self, transparent: bool) {
         self.opaque = !transparent;
         self.presented_frame = None;
@@ -2801,15 +2814,25 @@ impl MetalRenderer {
         // Seal the gaps with the previous colour at depth 1. Every scene
         // pipeline tests strictly Greater, even when quad_depth saturates,
         // so all islands can share one traversal and one opaque prepass.
-        // A blur can end this pass, so its depth must survive the restart.
+        // A blur ends this pass: unless depth is stored, it is sealed again
+        // in the next one, whose colour already has what was there.
+        let mut gaps = Vec::new();
         let reaches_blur = |rects: &[Bounds<DevicePixels>], blur: &BackdropBlur| {
             rects.iter().any(|rect| scissor_reaches_blur(&scissor_rect(rect), blur))
         };
         let joined = if let Some(rects) = damage.as_deref()
             && rects.len() > 1
-            && (store_depth || !scene.backdrop_blurs.iter().any(|blur| reaches_blur(rects, blur)))
             && let Some(union) = rects.iter().copied().reduce(|bounds, rect| bounds.union(&rect))
         {
+            if matches!(undamaged, Some(Undamaged::Kept))
+                || !store_depth && scene.backdrop_blurs.iter().any(|blur| reaches_blur(rects, blur))
+            {
+                gaps = undamaged_rects(rects, viewport_size)
+                    .iter()
+                    .map(|rect| rect.intersect(&union))
+                    .filter(|rect| rect.size.width.0 > 0 && rect.size.height.0 > 0)
+                    .collect();
+            }
             match (undamaged, &self.previous_frame_pipeline) {
                 (Some(Undamaged::CopiedFrom(previous)), Some(pipeline)) => {
                     command_encoder.setDepthStencilState(Some(&self.depth_write_state));
@@ -2817,14 +2840,7 @@ impl MetalRenderer {
                     Some(union)
                 }
                 (Some(Undamaged::Kept), _) => {
-                    command_encoder.setDepthStencilState(Some(&self.depth_write_state));
-                    let gaps: Vec<_> = undamaged_rects(rects, viewport_size)
-                        .iter()
-                        .map(|rect| rect.intersect(&union))
-                        .filter(|rect| rect.size.width.0 > 0 && rect.size.height.0 > 0)
-                        .collect();
-                    set_fragment_value(&command_encoder, 0, &[0f32; 4]);
-                    draw_rects(&command_encoder, &self.seal_undamaged_pipeline, &gaps, viewport_size);
+                    self.seal(&command_encoder, &gaps, viewport_size);
                     Some(union)
                 }
                 _ => None,
@@ -2925,6 +2941,10 @@ impl MetalRenderer {
                         viewport_size,
                         quad_depth(quad_cursor) as f64,
                     )?;
+                    if joined.is_some() && !store_depth {
+                        self.seal(&command_encoder, &gaps, viewport_size);
+                        command_encoder.setDepthStencilState(Some(&self.depth_test_state));
+                    }
                     if let Some(scissor) = scissor {
                         command_encoder.setScissorRect(scissor);
                     }
@@ -8160,6 +8180,7 @@ mod partial_present_tests {
         let mut random = Random(7);
         let kept = target(&renderer);
         let reference = target(&renderer);
+        let copied = target(&renderer);
         for round in 0..400 {
             renderer.update_transparency(round % 2 == 0);
             let blurs: Vec<_> = (0..random.below(3)).map(|_| random.rect(24)).collect();
@@ -8169,7 +8190,10 @@ mod partial_present_tests {
             let fresh = draw(&mut renderer, &scene, &reference, None);
             let damage = random_damage(&mut random, &blurs);
             renderer.damage_rects = damage.clone();
+            let from_copy = draw(&mut renderer, &scene, &copied, Some(&kept));
+            renderer.damage_rects = damage.clone();
             let partial = draw_kept(&mut renderer, &scene, &kept);
+            assert!(from_copy == partial, "round {round}, {damage:?}, blurs {blurs:?}");
             for (x, y, pixel) in partial.enumerate_pixels() {
                 let at = gpui::point(DevicePixels(x as i32), DevicePixels(y as i32));
                 let changed = damage.iter().any(|rect| {
