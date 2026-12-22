@@ -1,5 +1,7 @@
 use crate::drawable_acquirer::{Acquired, DrawableAcquirer};
 use crate::metal_atlas::MetalAtlas;
+#[cfg(target_os = "macos")]
+use crate::surface_swapchain::{HeldFrame, SurfaceSwapchain};
 use anyhow::{Context as _, Result};
 use block2::RcBlock;
 use gpui::{
@@ -18,7 +20,7 @@ use objc2_core_video::{
     CVPixelBufferGetWidthOfPlane, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange, kCVReturnSuccess,
 };
 use objc2_foundation::{NSRange, NSString};
-#[cfg(feature = "bench-support")]
+#[cfg(any(target_os = "macos", feature = "bench-support"))]
 use objc2_metal::MTLCommandBufferStatus;
 #[cfg(target_os = "macos")]
 use objc2_metal::MTLCopyAllDevices;
@@ -34,7 +36,7 @@ use objc2_metal::{
 };
 #[cfg(any(test, feature = "headless-renderer"))]
 use objc2_metal::MTLRegion;
-use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
+use objc2_quartz_core::{CALayer, CAMetalDrawable, CAMetalLayer};
 use parking_lot::Mutex;
 
 use std::{
@@ -311,6 +313,14 @@ impl InstanceBufferPool {
 pub struct MetalRenderer {
     device: MetalDevice,
     layer: Option<Retained<CAMetalLayer>>,
+    /// What a window draws into instead of `layer`'s drawables; exactly one
+    /// of the two is set for a renderer with a window.
+    #[cfg(target_os = "macos")]
+    swapchain: Option<SurfaceSwapchain>,
+    /// Set by a frame the GPU failed to finish: the surfaces do not hold
+    /// what was drawn into them.
+    #[cfg(target_os = "macos")]
+    surfaces_damaged: Arc<std::sync::atomic::AtomicBool>,
     /// Asks `layer` for drawables off the main thread; see
     /// [`Self::acquire_drawable`]. `None` without a layer, and for a layer
     /// from [`Self::from_layer`], which asks on the presenting thread.
@@ -347,6 +357,10 @@ pub struct MetalRenderer {
     quads_glass_pipeline_state: MetalPipelineState,
     opaque_quads_pipeline_state: MetalPipelineState,
     previous_frame_pipeline: Option<MetalPipelineState>,
+    /// Puts the clear color back where a kept frame is drawn again.
+    clear_damage_pipeline: MetalPipelineState,
+    /// Writes only depth, over the parts of a kept frame that stay.
+    seal_undamaged_pipeline: MetalPipelineState,
     underlines_pipeline_state: MetalPipelineState,
     monochrome_sprites_pipeline_state: MetalPipelineState,
     polychrome_sprites_pipeline_state: MetalPipelineState,
@@ -533,7 +547,7 @@ fn gaussian_taps(sigma: f32) -> Vec<[f32; 2]> {
 
 /// A new 2D texture descriptor. The caller keeps both dimensions positive,
 /// which is all Metal asks of them.
-fn texture_descriptor(
+pub(crate) fn texture_descriptor(
     width: usize,
     height: usize,
     pixel_format: MTLPixelFormat,
@@ -570,8 +584,48 @@ impl MetalRenderer {
         use_display_p3: bool,
     ) -> Result<Self> {
         let device = Self::create_device()?;
+        #[cfg(target_os = "macos")]
+        if Self::keeps_surfaces(&device) {
+            let mut renderer = Self::new_internal(device, None, !transparent, instance_buffer_pool)?;
+            renderer.swapchain = Some(SurfaceSwapchain::new(!transparent, use_display_p3));
+            return Ok(renderer);
+        }
+        Self::new_with_drawables(device, instance_buffer_pool, transparent, use_display_p3)
+    }
+
+    /// [`Self::new`] as on a GPU whose windows present drawables.
+    #[cfg(test)]
+    fn new_drawable_backed(
+        instance_buffer_pool: Arc<Mutex<InstanceBufferPool>>,
+        transparent: bool,
+        use_display_p3: bool,
+    ) -> Result<Self> {
+        Self::new_with_drawables(Self::create_device()?, instance_buffer_pool, transparent, use_display_p3)
+    }
+
+    /// Creates a renderer that presents a `CAMetalLayer`'s drawables.
+    fn new_with_drawables(
+        device: MetalDevice,
+        instance_buffer_pool: Arc<Mutex<InstanceBufferPool>>,
+        transparent: bool,
+        use_display_p3: bool,
+    ) -> Result<Self> {
         let layer = Self::new_layer(&device, transparent, use_display_p3);
         Self::new_internal(device, Some(layer), !transparent, instance_buffer_pool)
+    }
+
+    /// Whether a window draws into surfaces of its own, which keep their
+    /// pixels from frame to frame, instead of a `CAMetalLayer`'s drawables.
+    /// Only on Apple GPUs, where a surface is GPU memory like any other; a
+    /// discrete GPU would have to copy it across the bus for the window
+    /// server. `GPUI_METAL_LAYER=1` keeps the drawables.
+    #[cfg(target_os = "macos")]
+    fn keeps_surfaces(device: &ProtocolObject<dyn MTLDevice>) -> bool {
+        static DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        device.supportsFamily(MTLGPUFamily::Apple1)
+            && !*DISABLED.get_or_init(|| {
+                std::env::var("GPUI_METAL_LAYER").is_ok_and(|value| value == "1")
+            })
     }
 
     /// Creates a renderer for a CAMetalLayer owned by a platform view, such as
@@ -806,6 +860,22 @@ impl MetalRenderer {
         } else {
             None
         };
+        let clear_damage_pipeline = build_opaque_quads_pipeline_state(
+            &device,
+            &library,
+            "clear damage",
+            "previous_frame_vertex",
+            "clear_damage_fragment",
+            MTLPixelFormat::BGRA8Unorm,
+        )?;
+        let seal_undamaged_pipeline = build_depth_only_pipeline_state(
+            &device,
+            &library,
+            "seal undamaged",
+            "previous_frame_vertex",
+            "clear_damage_fragment",
+            MTLPixelFormat::BGRA8Unorm,
+        )?;
         let opaque_quads_pipeline_state = build_opaque_quads_pipeline_state(
             &device,
             &library,
@@ -914,6 +984,10 @@ impl MetalRenderer {
                 DRAWABLE_WAIT
             },
             layer,
+            #[cfg(target_os = "macos")]
+            swapchain: None,
+            #[cfg(target_os = "macos")]
+            surfaces_damaged: Arc::default(),
             presents_with_transaction: false,
             drawable_size: Size::default(),
             drawables_released: false,
@@ -929,6 +1003,8 @@ impl MetalRenderer {
             quads_glass_pipeline_state,
             opaque_quads_pipeline_state,
             previous_frame_pipeline,
+            clear_damage_pipeline,
+            seal_undamaged_pipeline,
             underlines_pipeline_state,
             monochrome_sprites_pipeline_state,
             polychrome_sprites_pipeline_state,
@@ -981,11 +1057,65 @@ impl MetalRenderer {
         self.layer.as_deref()
     }
 
+    /// Null for a window that draws into surfaces of its own.
+    #[deprecated(note = "use `backing_layer_ptr`, which every window has")]
     pub fn layer_ptr(&self) -> *mut CAMetalLayer {
         self.layer
             .as_ref()
             .map(|layer| Retained::as_ptr(layer).cast_mut())
             .unwrap_or(ptr::null_mut())
+    }
+
+    /// The layer a window's view is backed by.
+    pub fn backing_layer_ptr(&self) -> *mut CALayer {
+        #[cfg(target_os = "macos")]
+        if let Some(swapchain) = &self.swapchain {
+            return Retained::as_ptr(swapchain.layer()).cast_mut();
+        }
+        self.layer
+            .as_ref()
+            .map(|layer| Retained::as_ptr(layer).cast_mut().cast())
+            .unwrap_or(ptr::null_mut())
+    }
+
+    /// The size frames are drawn at, `None` for a renderer without a window.
+    pub fn target_size(&self) -> Option<Size<DevicePixels>> {
+        #[cfg(target_os = "macos")]
+        if let Some(swapchain) = &self.swapchain {
+            return Some(swapchain.size());
+        }
+        let size = self.layer.as_ref()?.drawableSize();
+        Some(gpui::size(
+            (size.width.ceil() as i32).into(),
+            (size.height.ceil() as i32).into(),
+        ))
+    }
+
+    fn set_layer_opaque(&self, opaque: bool) {
+        if let Some(layer) = &self.layer {
+            layer.setOpaque(opaque);
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(swapchain) = &self.swapchain {
+            swapchain.layer().setOpaque(opaque);
+        }
+    }
+
+    /// How long after a present [`Self::trim_idle_surfaces`] has surfaces to
+    /// give back, or `None` when the window holds only the one it shows.
+    #[cfg(target_os = "macos")]
+    pub fn idle_surface_trim_delay(&self) -> Option<Duration> {
+        self.swapchain.as_ref()?.has_spares().then_some(crate::surface_swapchain::SURFACE_IDLE_AFTER)
+    }
+
+    /// Gives back the surfaces the window has not drawn into for a while. A
+    /// quiet window keeps the one on screen.
+    #[cfg(target_os = "macos")]
+    pub fn trim_idle_surfaces(&mut self) {
+        if let Some(swapchain) = &mut self.swapchain {
+            swapchain.trim(Instant::now());
+        }
+        self.publish_depth_memory();
     }
 
     pub fn sprite_atlas(&self) -> &Rc<MetalAtlas> {
@@ -1007,6 +1137,10 @@ impl MetalRenderer {
         self.drawable_size = size;
         self.presented_frame = None;
         self.glyph_layer = None;
+        #[cfg(target_os = "macos")]
+        if let Some(swapchain) = &mut self.swapchain {
+            swapchain.set_size(size);
+        }
         if let Some(layer) = &self.layer
             && !self.drawables_released
         {
@@ -1033,6 +1167,10 @@ impl MetalRenderer {
         if let Some(acquirer) = &self.drawable_acquirer {
             acquirer.discard();
         }
+        #[cfg(target_os = "macos")]
+        if let Some(swapchain) = &mut self.swapchain {
+            swapchain.release();
+        }
         if let Some(layer) = &self.layer {
             self.drawables_released = true;
             layer.setDrawableSize(CGSize::new(1., 1.));
@@ -1041,6 +1179,10 @@ impl MetalRenderer {
 
     /// Undoes [`Self::release_drawables`] at the size the window has now.
     pub fn restore_drawables(&mut self) {
+        #[cfg(target_os = "macos")]
+        if let Some(swapchain) = &mut self.swapchain {
+            swapchain.restore();
+        }
         if !self.drawables_released {
             return;
         }
@@ -1353,9 +1495,12 @@ impl MetalRenderer {
         self.opaque = !transparent;
         self.presented_frame = None;
         self.glyph_layer = None;
-        if let Some(layer) = &self.layer {
-            layer.setOpaque(self.opaque && !self.shows_native_views);
+        // The clear color under every kept frame changes with it.
+        #[cfg(target_os = "macos")]
+        if let Some(swapchain) = &mut self.swapchain {
+            swapchain.forget_frames();
         }
+        self.set_layer_opaque(self.opaque && !self.shows_native_views);
     }
 
     pub fn destroy(&self) {
@@ -1394,6 +1539,10 @@ impl MetalRenderer {
         // cannot tell what changed since the frame on screen from the
         // scene's latest advance alone (a transition may have landed in
         // between). It goes back only once this present is encoded.
+        #[cfg(target_os = "macos")]
+        if self.swapchain.is_some() {
+            return self.draw_to_surface(scene);
+        }
         let presented_frame = self.presented_frame.take();
         let mut breakdown = PresentBreakdown {
             layers: 1,
@@ -1410,7 +1559,7 @@ impl MetalRenderer {
         let shows_native_views = !scene.native_views.is_empty();
         if shows_native_views != self.shows_native_views {
             self.shows_native_views = shows_native_views;
-            layer.setOpaque(self.opaque && !shows_native_views);
+            self.set_layer_opaque(self.opaque && !shows_native_views);
         }
         // A frame drawn while the drawables are shrunk would present a single
         // pixel over what the window shows when it comes back; it stays owed
@@ -1511,6 +1660,7 @@ impl MetalRenderer {
         let upload_generation = self.compare_rebuilds.then(|| self.sprite_atlas.upload_generation());
         let previous_frame =
             self.previous_frame_to_copy(presented_frame, scene, &texture, viewport_size);
+        let undamaged = previous_frame.as_deref().map(Undamaged::CopiedFrom);
         if let Some(trace) = &scene.present_trace {
             let (mono, images) = self.sprite_atlas.allocated_bytes();
             trace.record(format_args!("atlas_mono_bytes={mono} atlas_image_bytes={images}"));
@@ -1527,7 +1677,7 @@ impl MetalRenderer {
             &texture,
             viewport_size,
             Some(submission),
-            previous_frame.as_deref(),
+            undamaged,
         );
         breakdown.encode = encode_start.elapsed();
         let command_buffer = match command_buffer {
@@ -1564,6 +1714,144 @@ impl MetalRenderer {
         }
     }
 
+    /// [`Self::draw_in_pool`] into a surface that kept an earlier frame. What
+    /// changed since that frame is drawn again in place; a frame that changes
+    /// nothing puts no work on the GPU at all.
+    ///
+    /// `acquire` is finding a surface the window server is done with, and
+    /// `commit` includes the wait for the command buffer to be scheduled.
+    #[cfg(target_os = "macos")]
+    fn draw_to_surface(&mut self, scene: &Scene) -> PresentReport {
+        let mut breakdown = PresentBreakdown {
+            layers: 1,
+            ..PresentBreakdown::default()
+        };
+        let report = |outcome, breakdown| PresentReport { outcome, breakdown };
+        let shows_native_views = !scene.native_views.is_empty();
+        if shows_native_views != self.shows_native_views {
+            self.shows_native_views = shows_native_views;
+            self.set_layer_opaque(self.opaque && !shows_native_views);
+        }
+        let device = self.device.clone();
+        let required = self.presents_with_transaction;
+        let failed = self.surfaces_damaged.swap(false, Ordering::Acquire);
+        let Some(swapchain) = &mut self.swapchain else {
+            return report(PresentOutcome::Dropped, breakdown);
+        };
+        if failed {
+            swapchain.forget_frames();
+        }
+        if swapchain.is_released() {
+            return report(PresentOutcome::Deferred, breakdown);
+        }
+        let viewport_size = swapchain.size();
+        if viewport_size.width.0 <= 0 || viewport_size.height.0 <= 0 {
+            self.consecutive_deferred_presents = 0;
+            return report(PresentOutcome::Dropped, breakdown);
+        }
+        let Some(submission) = InFlightSubmission::try_acquire(&self.unfinished_submissions) else {
+            return report(self.deferred_present_outcome(true), breakdown);
+        };
+        let acquire_start = Instant::now();
+        breakdown.drawables_in_flight = swapchain.waiting().min(u8::MAX as usize) as u8;
+        let acquired = swapchain.acquire(&device, required);
+        breakdown.acquire = acquire_start.elapsed();
+        let surface = match acquired {
+            Ok(Some(surface)) => surface,
+            // The window server still reads every surface. One comes back
+            // with a later refresh, however long that takes for a window it
+            // is not showing, and a retry costs no wait.
+            Ok(None) => return report(PresentOutcome::Deferred, breakdown),
+            Err(error) => {
+                log::error!("no surface to draw a {viewport_size:?} frame into: {error:#}");
+                return report(self.deferred_present_outcome(true), breakdown);
+            }
+        };
+        self.consecutive_deferred_presents = 0;
+
+        let encode_start = Instant::now();
+        let upload_generation = self.compare_rebuilds.then(|| self.sprite_atlas.upload_generation());
+        let undamaged = self
+            .damage_since(surface.held, scene, viewport_size)
+            .then_some(Undamaged::Kept);
+        if let Some(trace) = &scene.present_trace {
+            let area = i64::from(viewport_size.width.0) * i64::from(viewport_size.height.0);
+            let partial = undamaged.is_some();
+            let pixels = if partial {
+                self.damage_rects.iter().map(|rect| i64::from(rect.size.width.0) * i64::from(rect.size.height.0)).sum()
+            } else { area };
+            trace.record(format_args!("metal partial={partial} rects={} damage={pixels} copied=0 surfaces={}",
+                if partial { self.damage_rects.len() } else { 1 }, scene.surfaces.len()));
+        }
+        let command_buffer = if undamaged.is_some() && self.damage_rects.is_empty() {
+            drop(submission);
+            self.partial_presents = self.partial_presents.saturating_add(1);
+            // The frame counts for the atlas and the blur scratch like one that
+            // is drawn.
+            self.sprite_atlas.on_frame_drawn(scene);
+            self.retire_idle_backdrop_scratch();
+            None
+        } else {
+            match self.render_frame(scene, &surface.texture, viewport_size, Some(submission), undamaged) {
+                Ok(command_buffer) => Some(command_buffer),
+                Err(error) => {
+                    log::error!("failed to render: {error:#}");
+                    return report(PresentOutcome::Dropped, breakdown);
+                }
+            }
+        };
+        breakdown.encode = encode_start.elapsed();
+
+        let commit_start = Instant::now();
+        if let Some(command_buffer) = command_buffer {
+            let surfaces_damaged = self.surfaces_damaged.clone();
+            let block = RcBlock::new(move |buffer: NonNull<CommandBufferRef>| {
+                // SAFETY: Metal holds the completed buffer for this callback.
+                if unsafe { buffer.as_ref() }.status() == MTLCommandBufferStatus::Error {
+                    surfaces_damaged.store(true, Ordering::Release);
+                }
+            });
+            // SAFETY: Metal copies the live block, whose capture is an atomic flag shared by `Arc`.
+            unsafe { command_buffer.addCompletedHandler(RcBlock::as_ptr(&block)) };
+            command_buffer.commit();
+            command_buffer.waitUntilScheduled();
+        }
+        if let Some(swapchain) = &mut self.swapchain {
+            let held = HeldFrame {
+                upload_generation,
+                content_id: scene.content_id(),
+                advanced_at: scene.last_advanced_at(),
+            };
+            swapchain.present(surface, held, Instant::now());
+        }
+        breakdown.commit = commit_start.elapsed();
+        self.maybe_log_gpu_stats();
+        self.maybe_attribute_gpu_time(scene, viewport_size);
+        report(PresentOutcome::Presented, breakdown)
+    }
+
+    /// Whether what `scene` changed since `held` was drawn is known;
+    /// `damage_rects` then holds it. A surface can hold a frame several
+    /// presents old, and the scene measures from the time that one showed.
+    #[cfg(target_os = "macos")]
+    fn damage_since(
+        &mut self,
+        held: Option<HeldFrame>,
+        scene: &Scene,
+        viewport_size: Size<DevicePixels>,
+    ) -> bool {
+        let Some(held) = held else { return false };
+        // A surface's pixel buffer can change without the scene changing.
+        !partial_presents_disabled()
+            && scene.surfaces.is_empty()
+            && if held.content_id == scene.content_id() {
+                scene.time_animation_damage(viewport_size, held.advanced_at, &mut self.damage_rects)
+            } else {
+                held.upload_generation.is_some_and(|version| version == self.sprite_atlas.upload_generation())
+                    && scene.rebuilt_damage(held.content_id, held.advanced_at, viewport_size, &mut self.damage_rects)
+            }
+    }
+
     /// `presented`'s drawable, when `scene` is what it shows with only its
     /// time animations advanced once since; `damage_rects` then holds what
     /// changed, and the present copies the rest from it instead of drawing
@@ -1572,7 +1860,7 @@ impl MetalRenderer {
     /// Only the drawable last presented is taken: it is the one on screen or
     /// queued for it, so the compositor holds it and nothing writes to it.
     /// Earlier ones are back in the layer's pool for `nextDrawable` to hand
-    /// out. `GPUI_DISABLE_PARTIAL_PRESENTS=1` draws every present in full.
+    /// out.
     fn previous_frame_to_copy(
         &mut self,
         presented: Option<PresentedFrame>,
@@ -1580,11 +1868,8 @@ impl MetalRenderer {
         texture: &TextureRef,
         viewport_size: Size<DevicePixels>,
     ) -> Option<MetalTexture> {
-        static DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let presented = presented?;
-        let disabled = *DISABLED.get_or_init(|| {
-            std::env::var("GPUI_DISABLE_PARTIAL_PRESENTS").is_ok_and(|value| value == "1")
-        });
+        let disabled = partial_presents_disabled();
         // A drawable handed back again was released by the compositor, and a
         // copy onto itself is undefined.
         let usable = !disabled
@@ -1949,7 +2234,7 @@ impl MetalRenderer {
         log::info!(
             "[gpu-stats] device_allocated={}MB atlas_monochrome={}MB atlas_polychrome={}MB \
              instance_pool={}x{}KB depth={}MB backdrop_scratch={}KB \
-             presents_full={} presents_partial={}",
+             presents_full={} presents_partial={} surfaces={}MB",
             self.device.currentAllocatedSize() as u64 / MB,
             monochrome_bytes / MB,
             polychrome_bytes / MB,
@@ -1959,7 +2244,16 @@ impl MetalRenderer {
             backdrop_bytes / 1024,
             mem::take(&mut self.full_presents),
             mem::take(&mut self.partial_presents),
+            self.surface_bytes() / MB,
         );
+    }
+
+    fn surface_bytes(&self) -> u64 {
+        #[cfg(target_os = "macos")]
+        if let Some(swapchain) = &self.swapchain {
+            return swapchain.allocated_bytes();
+        }
+        0
     }
 
     fn render_frame(
@@ -1968,7 +2262,7 @@ impl MetalRenderer {
         texture: &TextureRef,
         viewport_size: Size<DevicePixels>,
         submission: Option<InFlightSubmission>,
-        previous_frame: Option<&TextureRef>,
+        undamaged: Option<Undamaged<'_>>,
     ) -> Result<MetalCommandBuffer> {
         // A window that lives through display, backing-scale, or backing-view
         // changes can be left with renderer textures sized for a stale
@@ -2016,7 +2310,9 @@ impl MetalRenderer {
         }
 
         let mut surface_textures = Vec::new();
-        let (command_buffer, writer) = if let Some(previous) = previous_frame.filter(|_| self.damage_rects.is_empty()) {
+        let (command_buffer, writer) = if let Some(Undamaged::CopiedFrom(previous)) =
+            undamaged.filter(|_| self.damage_rects.is_empty())
+        {
             // A required presentation of unchanged content still needs a
             // drawable. The copy fills every pixel, including alpha.
             let buffer = self.command_queue.commandBuffer().context("creating copy command buffer")?;
@@ -2037,12 +2333,12 @@ impl MetalRenderer {
             }
             (buffer, None)
         } else {
-            let repeated = if previous_frame.is_some() && self.sparse_glyphs
+            let repeated = if undamaged.is_some() && self.sparse_glyphs
                 && !self.cull_damage && !self.compact_glyphs && !self.attributing
             {
                 self.glyph_coverage.repeated(scene, &self.damage_rects)
             } else {
-                if previous_frame.is_none() && !self.attributing {
+                if undamaged.is_none() && !self.attributing {
                     self.glyph_coverage = GlyphCoverage::default();
                 }
                 false
@@ -2055,7 +2351,7 @@ impl MetalRenderer {
                 + mem::size_of_val(scene.shadows.as_slice())
                 + mem::size_of_val(scene.underlines.as_slice())
                 + mem::size_of_val(scene.rounded_clips.as_slice());
-            if previous_frame.is_none() || !self.cull_damage {
+            if undamaged.is_none() || !self.cull_damage {
                 minimum += mem::size_of_val(scene.polychrome_sprites.as_slice())
                     + mem::size_of_val(scene.blended_quad_indices.as_slice())
                     + mem::size_of_val(scene.opaque_quad_indices.as_slice());
@@ -2071,12 +2367,12 @@ impl MetalRenderer {
                 self.is_unified_memory,
                 minimum,
             )?;
-            let layer = if self.reuse_glyph_layers && previous_frame.is_none() && !self.attributing {
+            let layer = if self.reuse_glyph_layers && undamaged.is_none() && !self.attributing {
                 GlyphLayer::resolve(&mut self.glyph_layer, &self.device, scene)
             } else { None };
             let instances = upload_frame_instances(
                 scene, &mut writer,
-                previous_frame.filter(|_| self.cull_damage).map(|_| self.damage_rects.as_slice()),
+                undamaged.filter(|_| self.cull_damage).map(|_| self.damage_rects.as_slice()),
                 layer, self.compact_glyphs, coverage,
             ).with_context(|| {
                 format!(
@@ -2096,7 +2392,7 @@ impl MetalRenderer {
                 &mut writer,
                 texture,
                 viewport_size,
-                previous_frame,
+                undamaged,
                 &mut surface_textures,
             )?;
             if repeated {
@@ -2169,15 +2465,9 @@ impl MetalRenderer {
     /// use `render_scene_to_image()` instead.
     #[cfg(any(test, feature = "test-support"))]
     pub fn render_to_image(&mut self, scene: &Scene) -> Result<RgbaImage> {
-        let layer = self
-            .layer
-            .clone()
+        let viewport_size = self
+            .target_size()
             .ok_or_else(|| anyhow::anyhow!("render_to_image requires a layer-backed renderer"))?;
-        let viewport_size = layer.drawableSize();
-        let viewport_size: Size<DevicePixels> = size(
-            (viewport_size.width.ceil() as i32).into(),
-            (viewport_size.height.ceil() as i32).into(),
-        );
         // Taking a drawable would cost the window one of its few drawables,
         // so render into a texture we own.
         objc2::rc::autoreleasepool(|_| self.render_offscreen(scene, viewport_size))
@@ -2306,7 +2596,7 @@ impl MetalRenderer {
         writer: &mut InstanceBufferWriter,
         texture: &TextureRef,
         viewport_size: Size<DevicePixels>,
-        previous_frame: Option<&TextureRef>,
+        undamaged: Option<Undamaged<'_>>,
         surface_textures: &mut Vec<CFRetained<CVMetalTexture>>,
     ) -> Result<MetalCommandBuffer> {
         let depth_texture = self
@@ -2320,7 +2610,7 @@ impl MetalRenderer {
             .command_queue
             .commandBuffer()
             .context("creating command buffer")?;
-        let damage = previous_frame.map(|_| mem::take(&mut self.damage_rects));
+        let damage = undamaged.map(|_| mem::take(&mut self.damage_rects));
         if !self.attributing {
             if damage.is_some() {
                 self.partial_presents = self.partial_presents.saturating_add(1);
@@ -2331,19 +2621,30 @@ impl MetalRenderer {
         let alpha = if self.opaque { 1. } else { 0. };
 
         // Render damaged pixels from the same clear colour as a full frame.
-        let mut command_encoder = new_command_encoder_for_texture(
+        let mut command_encoder = new_command_encoder(
             &command_buffer,
             texture,
             &depth_texture,
             store_depth,
             viewport_size,
-            Some(MTLClearColor {
-                red: 0.,
-                green: 0.,
-                blue: 0.,
-                alpha,
-            }),
+            // What a kept frame already shows is loaded, and only for the
+            // GPU tiles that something is drawn in.
+            if matches!(undamaged, Some(Undamaged::Kept)) {
+                PassStart::ClearDepth
+            } else {
+                PassStart::Clear(MTLClearColor {
+                    red: 0.,
+                    green: 0.,
+                    blue: 0.,
+                    alpha,
+                })
+            },
         )?;
+        if let (Some(Undamaged::Kept), Some(damage)) = (undamaged, damage.as_deref()) {
+            command_encoder.setDepthStencilState(Some(&self.depth_ignore_state));
+            set_fragment_value(&command_encoder, 0, &[0f32, 0., 0., alpha as f32]);
+            draw_rects(&command_encoder, &self.clear_damage_pipeline, damage, viewport_size);
+        }
         bind_rounded_clips(&command_encoder, &instances.rounded_clips);
 
         // Seal the gaps with the previous colour at depth 1. Every scene
@@ -2353,14 +2654,30 @@ impl MetalRenderer {
         let reaches_blur = |rects: &[Bounds<DevicePixels>], blur: &BackdropBlur| {
             rects.iter().any(|rect| scissor_reaches_blur(&scissor_rect(rect), blur))
         };
-        let joined = if let (Some(rects), Some(pipeline), Some(previous)) =
-            (damage.as_deref(), &self.previous_frame_pipeline, previous_frame)
+        let joined = if let Some(rects) = damage.as_deref()
             && rects.len() > 1
             && (store_depth || !scene.backdrop_blurs.iter().any(|blur| reaches_blur(rects, blur)))
+            && let Some(union) = rects.iter().copied().reduce(|bounds, rect| bounds.union(&rect))
         {
-            command_encoder.setDepthStencilState(Some(&self.depth_write_state));
-            draw_undamaged(&command_encoder, pipeline, previous, rects, viewport_size);
-            rects.iter().copied().reduce(|bounds, rect| bounds.union(&rect))
+            match (undamaged, &self.previous_frame_pipeline) {
+                (Some(Undamaged::CopiedFrom(previous)), Some(pipeline)) => {
+                    command_encoder.setDepthStencilState(Some(&self.depth_write_state));
+                    draw_undamaged(&command_encoder, pipeline, previous, rects, viewport_size);
+                    Some(union)
+                }
+                (Some(Undamaged::Kept), _) => {
+                    command_encoder.setDepthStencilState(Some(&self.depth_write_state));
+                    let gaps: Vec<_> = undamaged_rects(rects, viewport_size)
+                        .iter()
+                        .map(|rect| rect.intersect(&union))
+                        .filter(|rect| rect.size.width.0 > 0 && rect.size.height.0 > 0)
+                        .collect();
+                    set_fragment_value(&command_encoder, 0, &[0f32; 4]);
+                    draw_rects(&command_encoder, &self.seal_undamaged_pipeline, &gaps, viewport_size);
+                    Some(union)
+                }
+                _ => None,
+            }
         } else {
             None
         };
@@ -2574,8 +2891,8 @@ impl MetalRenderer {
 
         // A separate blit after the render pass can wake another GPU engine
         // and retain a large graphics allocation for even a tiny fade.
-        if let (Some(previous), Some(rects), Some(pipeline)) =
-            (previous_frame.filter(|_| joined.is_none()), &damage, &self.previous_frame_pipeline)
+        if let (Some(Undamaged::CopiedFrom(previous)), Some(rects), Some(pipeline)) =
+            (undamaged.filter(|_| joined.is_none()), &damage, &self.previous_frame_pipeline)
         {
             // Metal does not allow going back to no state at all.
             command_encoder.setDepthStencilState(Some(&self.depth_ignore_state));
@@ -2583,8 +2900,10 @@ impl MetalRenderer {
         }
         command_encoder.endEncoding();
 
-        if let (Some(previous_frame), Some(damage)) = (previous_frame, damage) {
-            if self.previous_frame_pipeline.is_none() {
+        if let Some(damage) = damage {
+            if let Some(Undamaged::CopiedFrom(previous_frame)) = undamaged
+                && self.previous_frame_pipeline.is_none()
+            {
                 copy_undamaged(&command_buffer, previous_frame, texture, &damage, viewport_size)?;
             }
             self.damage_rects = damage;
@@ -2963,6 +3282,30 @@ fn new_command_encoder_for_texture(
     viewport_size: Size<DevicePixels>,
     clear_color: Option<MTLClearColor>,
 ) -> Result<MetalRenderEncoder> {
+    new_command_encoder(
+        command_buffer, texture, depth_texture, store_depth, viewport_size,
+        clear_color.map_or(PassStart::Resume, PassStart::Clear),
+    )
+}
+
+/// What a render pass finds in its attachments.
+enum PassStart {
+    /// This color everywhere, and no depth.
+    Clear(MTLClearColor),
+    /// The frame the texture already holds, and no depth.
+    ClearDepth,
+    /// Everything an earlier pass of the frame left.
+    Resume,
+}
+
+fn new_command_encoder(
+    command_buffer: &CommandBufferRef,
+    texture: &TextureRef,
+    depth_texture: &TextureRef,
+    store_depth: bool,
+    viewport_size: Size<DevicePixels>,
+    start: PassStart,
+) -> Result<MetalRenderEncoder> {
     let render_pass_descriptor = MTLRenderPassDescriptor::new();
     // SAFETY: Index zero is within the render pass's color attachment array.
     let color_attachment = unsafe {
@@ -2981,15 +3324,18 @@ fn new_command_encoder_for_texture(
         MTLStoreAction::DontCare
     });
 
-    if let Some(clear_color) = clear_color {
+    if let PassStart::Clear(clear_color) = start {
         color_attachment.setLoadAction(MTLLoadAction::Clear);
         color_attachment.setClearColor(clear_color);
+    } else {
+        color_attachment.setLoadAction(MTLLoadAction::Load);
+    }
+    if !matches!(start, PassStart::Resume) {
         depth_attachment.setLoadAction(MTLLoadAction::Clear);
         // Zero is reserved by `quad_depth` for the cleared buffer, so nothing
         // is occluded until an opaque quad writes over it.
         depth_attachment.setClearDepth(0.0);
     } else {
-        color_attachment.setLoadAction(MTLLoadAction::Load);
         if store_depth {
             depth_attachment.setLoadAction(MTLLoadAction::Load);
         } else {
@@ -3007,6 +3353,23 @@ fn new_command_encoder_for_texture(
         .context("creating render command encoder")?;
     set_viewport(&command_encoder, viewport_size, 0.0, 1.0);
     Ok(command_encoder)
+}
+
+/// Where a partial frame gets the pixels it does not draw.
+#[derive(Clone, Copy)]
+enum Undamaged<'a> {
+    /// Copied from the frame on screen, into a drawable of unknown contents.
+    CopiedFrom(&'a TextureRef),
+    /// The texture drawn into holds them already.
+    Kept,
+}
+
+/// `GPUI_DISABLE_PARTIAL_PRESENTS=1` draws every present in full.
+fn partial_presents_disabled() -> bool {
+    static DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *DISABLED.get_or_init(|| {
+        std::env::var("GPUI_DISABLE_PARTIAL_PRESENTS").is_ok_and(|value| value == "1")
+    })
 }
 
 /// The drawable a renderer presented last, for [`MetalRenderer::previous_frame_to_copy`].
@@ -3318,9 +3681,19 @@ fn draw_undamaged(
     damage: &[Bounds<DevicePixels>],
     viewport: Size<DevicePixels>,
 ) {
+    set_fragment_texture(encoder, 0, previous);
+    draw_rects(encoder, pipeline, &undamaged_rects(damage, viewport), viewport);
+}
+
+/// Covers `rects` with a `previous_frame_vertex` pipeline, at depth 1.
+fn draw_rects(
+    encoder: &RenderEncoderRef,
+    pipeline: &MetalPipelineState,
+    rects: &[Bounds<DevicePixels>],
+    viewport: Size<DevicePixels>,
+) {
     encoder.setRenderPipelineState(pipeline);
     set_viewport(encoder, viewport, 1., 1.);
-    set_fragment_texture(encoder, 0, previous);
     encoder.setScissorRect(MTLScissorRect {
         x: 0, y: 0, width: viewport.width.0 as usize, height: viewport.height.0 as usize,
     });
@@ -3329,7 +3702,7 @@ fn draw_undamaged(
     // Keep the inline argument below Metal's 4 KiB limit even if the
     // scene's cap on disjoint regions changes.
     let mut edges = [[0.0f32; 4]; 128];
-    for chunk in undamaged_rects(damage, viewport).chunks(edges.len()) {
+    for chunk in rects.chunks(edges.len()) {
         for (dest, rect) in edges.iter_mut().zip(chunk) {
             *dest = [
                 rect.left().0 as f32 * scale_x - 1.,
@@ -3726,6 +4099,25 @@ fn build_opaque_quads_pipeline_state(
 /// replaces what was there, alpha included, so a frosted region over a
 /// translucent window keeps the window's translucency instead of adding to it.
 /// `None`, logged, on a device whose driver refuses the dual-source blend.
+/// Like [`build_opaque_quads_pipeline_state`], leaving the color as it is.
+fn build_depth_only_pipeline_state(
+    device: &ProtocolObject<dyn MTLDevice>,
+    library: &ProtocolObject<dyn MTLLibrary>,
+    label: &str,
+    vertex_fn_name: &str,
+    fragment_fn_name: &str,
+    pixel_format: MTLPixelFormat,
+) -> Result<MetalPipelineState> {
+    let descriptor = pipeline_descriptor(library, label, vertex_fn_name, fragment_fn_name)?;
+    // SAFETY: Index zero is within the pipeline's color attachment array.
+    let color_attachment = unsafe { descriptor.colorAttachments().objectAtIndexedSubscript(0) };
+    color_attachment.setPixelFormat(pixel_format);
+    color_attachment.setBlendingEnabled(false);
+    color_attachment.setWriteMask(objc2_metal::MTLColorWriteMask::empty());
+    descriptor.setDepthAttachmentPixelFormat(DEPTH_FORMAT);
+    new_pipeline_state(device, &descriptor, label)
+}
+
 fn build_backdrop_blur_pipeline_state(
     device: &ProtocolObject<dyn MTLDevice>,
     library: &ProtocolObject<dyn MTLLibrary>,
@@ -4755,7 +5147,7 @@ mod submission_retention_tests {
             return;
         }
         let pool = Arc::new(Mutex::new(InstanceBufferPool::default()));
-        let mut renderer = MetalRenderer::new(Arc::clone(&pool), false, false).expect("creating a Metal renderer");
+        let mut renderer = MetalRenderer::new_drawable_backed(Arc::clone(&pool), false, false).expect("creating a Metal renderer");
         renderer.update_drawable_size(gpui::size(gpui::DevicePixels(64), gpui::DevicePixels(64)));
         let submissions: Vec<_> = (0..MAX_UNFINISHED_SUBMISSIONS)
             .map(|_| InFlightSubmission::try_acquire(&renderer.unfinished_submissions))
@@ -5372,6 +5764,8 @@ mod present_report_tests {
     };
     use crate::drawable_acquirer::AcquireGate;
     use gpui::{DevicePixels, PresentOutcome};
+    #[cfg(target_os = "macos")]
+    use objc2_metal::{MTLCommandBuffer as _, MTLCommandQueue as _};
     use parking_lot::Mutex;
     use std::{
         sync::{Arc, atomic::{AtomicU32, Ordering}},
@@ -5381,7 +5775,7 @@ mod present_report_tests {
     #[test]
     fn a_layer_backed_draw_reports_acquire_encode_and_commit_separately() {
         let mut renderer =
-            MetalRenderer::new(Arc::new(Mutex::new(InstanceBufferPool::default())), false, false).expect("creating a Metal renderer");
+            MetalRenderer::new_drawable_backed(Arc::new(Mutex::new(InstanceBufferPool::default())), false, false).expect("creating a Metal renderer");
         renderer.update_drawable_size(gpui::size(DevicePixels(64), DevicePixels(64)));
 
         let report = renderer.draw(&solid_quad_scene(32.));
@@ -5407,13 +5801,58 @@ mod present_report_tests {
         );
     }
 
+    /// A window's own surfaces: the first two frames draw everything, and
+    /// presenting the same content after that puts nothing on the GPU.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_window_draws_into_surfaces_that_keep_their_frames() -> anyhow::Result<()> {
+        let mut renderer = MetalRenderer::new(Default::default(), false, false)?;
+        if renderer.swapchain.is_none() {
+            return Ok(());
+        }
+        assert!(!renderer.backing_layer_ptr().is_null());
+        if let Some(swapchain) = &mut renderer.swapchain {
+            swapchain.detached = true;
+        }
+        let mut scene = solid_quad_scene(32.);
+        assert_eq!(renderer.draw(&scene).outcome, PresentOutcome::Dropped, "no size yet");
+        renderer.update_drawable_size(gpui::size(DevicePixels(64), DevicePixels(64)));
+        for frame in 0..6u32 {
+            scene.advance_time_animations();
+            assert_eq!(renderer.draw(&scene).outcome, PresentOutcome::Presented);
+            // The GPU keeps a surface in use until it has drawn the frame.
+            let fence = renderer.command_queue.commandBuffer().expect("a command buffer");
+            fence.commit();
+            fence.waitUntilCompleted();
+            assert_eq!(renderer.full_presents, 2.min(frame + 1));
+            assert_eq!(renderer.full_presents + renderer.partial_presents, frame + 1);
+        }
+        let full_presents = renderer.full_presents;
+        renderer.backdrop_scratch(8, 8)?;
+        for _ in 0..=super::BACKDROP_SCRATCH_IDLE_FRAMES {
+            assert_eq!(renderer.draw(&scene).outcome, PresentOutcome::Presented);
+        }
+        assert_eq!(renderer.full_presents, full_presents);
+        assert!(renderer.backdrop_scratch.is_none(), "unchanged frames count against the blur scratch");
+        renderer.release_drawables();
+        assert_eq!(renderer.draw(&scene).outcome, PresentOutcome::Deferred);
+        renderer.restore_drawables();
+        renderer.update_transparency(true);
+        assert_eq!(renderer.draw(&scene).outcome, PresentOutcome::Presented);
+        assert_eq!(renderer.full_presents, full_presents + 1, "a changed clear color is drawn everywhere");
+        renderer.surfaces_damaged.store(true, Ordering::Release);
+        assert_eq!(renderer.draw(&scene).outcome, PresentOutcome::Presented);
+        assert_eq!(renderer.full_presents, full_presents + 2, "after a frame the GPU did not finish");
+        Ok(())
+    }
+
     /// Noting a drawable counts it before it is presented, so before its
     /// presented handler can run: the count rises by one then, whatever the
     /// handler later does.
     #[test]
     fn noting_a_drawable_counts_it_in_flight_before_its_handler_can_run() {
         let mut renderer =
-            MetalRenderer::new(Arc::new(Mutex::new(InstanceBufferPool::default())), false, false).expect("creating a Metal renderer");
+            MetalRenderer::new_drawable_backed(Arc::new(Mutex::new(InstanceBufferPool::default())), false, false).expect("creating a Metal renderer");
         renderer.update_drawable_size(gpui::size(DevicePixels(64), DevicePixels(64)));
         let layer = renderer.layer.clone().expect("a window renderer has a layer");
 
@@ -5437,7 +5876,7 @@ mod present_report_tests {
     #[test]
     fn a_zero_size_layer_drops_the_present_without_asking_for_a_drawable() {
         let mut renderer =
-            MetalRenderer::new(Arc::new(Mutex::new(InstanceBufferPool::default())), false, false).expect("creating a Metal renderer");
+            MetalRenderer::new_drawable_backed(Arc::new(Mutex::new(InstanceBufferPool::default())), false, false).expect("creating a Metal renderer");
         let drawable_size = renderer
             .layer()
             .expect("a window renderer has a layer")
@@ -5488,7 +5927,7 @@ mod present_report_tests {
     #[test]
     fn a_present_whose_drawable_does_not_come_back_defers_instead_of_blocking() {
         let mut renderer =
-            MetalRenderer::new(Arc::new(Mutex::new(InstanceBufferPool::default())), false, false).expect("creating a Metal renderer");
+            MetalRenderer::new_drawable_backed(Arc::new(Mutex::new(InstanceBufferPool::default())), false, false).expect("creating a Metal renderer");
         renderer.update_drawable_size(gpui::size(DevicePixels(64), DevicePixels(64)));
         renderer.drawable_wait = DRAWABLE_WAIT;
         mark_drawable_in_flight(&mut renderer);
@@ -5533,7 +5972,7 @@ mod present_report_tests {
     #[test]
     fn a_present_with_nothing_in_flight_asks_on_the_presenting_thread() {
         let mut renderer =
-            MetalRenderer::new(Arc::new(Mutex::new(InstanceBufferPool::default())), false, false).expect("creating a Metal renderer");
+            MetalRenderer::new_drawable_backed(Arc::new(Mutex::new(InstanceBufferPool::default())), false, false).expect("creating a Metal renderer");
         renderer.update_drawable_size(gpui::size(DevicePixels(64), DevicePixels(64)));
         gate(&renderer).close();
 
@@ -5545,7 +5984,7 @@ mod present_report_tests {
 
     #[test]
     fn prefetch_uses_one_slot_and_returns_it_on_idle() -> anyhow::Result<()> {
-        let mut renderer = MetalRenderer::new(
+        let mut renderer = MetalRenderer::new_drawable_backed(
             Arc::new(Mutex::new(InstanceBufferPool::default())), false, false,
         )?;
         renderer.update_drawable_size(gpui::size(DevicePixels(64), DevicePixels(64)));
@@ -5569,7 +6008,7 @@ mod present_report_tests {
     #[test]
     fn releasing_the_drawables_releases_one_waiting_to_be_presented() {
         let mut renderer =
-            MetalRenderer::new(Arc::new(Mutex::new(InstanceBufferPool::default())), false, false).expect("creating a Metal renderer");
+            MetalRenderer::new_drawable_backed(Arc::new(Mutex::new(InstanceBufferPool::default())), false, false).expect("creating a Metal renderer");
         renderer.update_drawable_size(gpui::size(DevicePixels(64), DevicePixels(64)));
         let deadline = Instant::now() + renderer.drawable_wait;
         assert_eq!(renderer.request_drawable(), Some(true));
@@ -5587,7 +6026,7 @@ mod present_report_tests {
     #[test]
     fn a_present_in_a_transaction_asks_again_for_a_drawable_discarded_on_its_way() {
         let mut renderer =
-            MetalRenderer::new(Arc::new(Mutex::new(InstanceBufferPool::default())), false, false).expect("creating a Metal renderer");
+            MetalRenderer::new_drawable_backed(Arc::new(Mutex::new(InstanceBufferPool::default())), false, false).expect("creating a Metal renderer");
         renderer.update_drawable_size(gpui::size(DevicePixels(64), DevicePixels(64)));
         renderer.drawable_wait = DRAWABLE_WAIT;
         renderer.set_presents_with_transaction(true);
@@ -5628,7 +6067,7 @@ mod present_report_tests {
     #[test]
     fn a_missing_drawable_defers_only_a_bounded_run_on_a_layer_that_can_time_out() {
         let mut renderer =
-            MetalRenderer::new(Arc::new(Mutex::new(InstanceBufferPool::default())), false, false).expect("creating a Metal renderer");
+            MetalRenderer::new_drawable_backed(Arc::new(Mutex::new(InstanceBufferPool::default())), false, false).expect("creating a Metal renderer");
 
         assert_eq!(
             renderer.missing_drawable_outcome(false),
@@ -5663,7 +6102,7 @@ mod present_report_tests {
     #[test]
     fn an_in_flight_count_above_the_layer_maximum_is_clamped_flagged_and_forgotten() {
         let mut renderer =
-            MetalRenderer::new(Arc::new(Mutex::new(InstanceBufferPool::default())), false, false).expect("creating a Metal renderer");
+            MetalRenderer::new_drawable_backed(Arc::new(Mutex::new(InstanceBufferPool::default())), false, false).expect("creating a Metal renderer");
         let layer = renderer.layer.clone().expect("a window renderer has a layer");
         let maximum = layer.maximumDrawableCount() as u8;
         assert_eq!(renderer.read_drawables_in_flight(&layer), (0, false));
@@ -5817,7 +6256,7 @@ mod tests {
 
     #[test]
     fn render_to_image_rejects_zero_sized_layer() -> Result<()> {
-        let mut renderer = MetalRenderer::new(Default::default(), false, false)?;
+        let mut renderer = MetalRenderer::new_drawable_backed(Default::default(), false, false)?;
         for (width, height) in [(0, 0), (0, 64), (64, 0)] {
             renderer.update_drawable_size(size(DevicePixels(width), DevicePixels(height)));
             assert!(renderer.render_to_image(&Scene::default()).is_err());
@@ -5829,7 +6268,7 @@ mod tests {
     /// layer's few drawables from the window.
     #[test]
     fn render_to_image_leaves_the_layers_drawables_alone() -> Result<()> {
-        let mut renderer = MetalRenderer::new(Default::default(), false, false)?;
+        let mut renderer = MetalRenderer::new_drawable_backed(Default::default(), false, false)?;
         renderer.update_drawable_size(size(DevicePixels(64), DevicePixels(64)));
         let image = renderer.render_to_image(&Scene::default())?;
         assert_eq!(image.dimensions(), (64, 64));
@@ -6686,7 +7125,7 @@ mod hidden_drawable_tests {
     /// be shader-readable in every build, not only in test builds.
     #[test]
     fn window_drawables_can_be_sampled() {
-        let renderer = MetalRenderer::new(Arc::new(Mutex::new(InstanceBufferPool::default())), false, false).expect("creating a Metal renderer");
+        let renderer = MetalRenderer::new_drawable_backed(Arc::new(Mutex::new(InstanceBufferPool::default())), false, false).expect("creating a Metal renderer");
         let layer = renderer.layer().expect("a window renderer has a layer");
         assert!(!layer.framebufferOnly());
     }
@@ -6696,7 +7135,7 @@ mod hidden_drawable_tests {
     /// gets that size back when shown.
     #[test]
     fn a_hidden_window_shrinks_its_drawables_and_restores_the_latest_size() {
-        let mut renderer = MetalRenderer::new(Arc::new(Mutex::new(InstanceBufferPool::default())), false, false).expect("creating a Metal renderer");
+        let mut renderer = MetalRenderer::new_drawable_backed(Arc::new(Mutex::new(InstanceBufferPool::default())), false, false).expect("creating a Metal renderer");
         renderer.update_drawable_size(size(DevicePixels(3456), DevicePixels(2168)));
         assert_eq!(layer_size(&renderer), (3456., 2168.));
 
@@ -6788,7 +7227,7 @@ mod partial_present_tests {
         previous_frame: Option<&super::TextureRef>,
     ) -> image::RgbaImage {
         let command_buffer = renderer
-            .render_frame(scene, texture, SIZE, None, previous_frame)
+            .render_frame(scene, texture, SIZE, None, previous_frame.map(super::Undamaged::CopiedFrom))
             .expect("headless render succeeds");
         if !renderer.is_apple_gpu {
             let blit = command_buffer
@@ -6879,7 +7318,7 @@ mod partial_present_tests {
                 // In this prototype the ordinary partial pass paints the
                 // exposed strip and preserves the static border. Overwrite
                 // its same-coordinate interior copy with the moved pixels.
-                let buffer = renderer.render_frame(&scene, &next, SIZE, None, Some(&previous))?;
+                let buffer = renderer.render_frame(&scene, &next, SIZE, None, Some(super::Undamaged::CopiedFrom(&previous)))?;
                 let blit = buffer.blitCommandEncoder().ok_or_else(|| anyhow::anyhow!("missing scroll blit"))?;
                 // SAFETY: Each 64 by (48 - height) region lies within the
                 // 96 by 64 target, and the textures are distinct.
@@ -7079,7 +7518,7 @@ mod partial_present_tests {
                 }
                 let started = Instant::now();
                 let buffer = renderer.render_frame(&scene, &targets[step % 2], viewport, None,
-                    (mode != "full").then_some(&targets[(step + 1) % 2]))?;
+                    (mode != "full").then_some(super::Undamaged::CopiedFrom(&targets[(step + 1) % 2])))?;
                 let encode = started.elapsed().as_secs_f64() * 1000.;
                 buffer.commit();
                 buffer.waitUntilCompleted();
@@ -7323,6 +7762,239 @@ mod partial_present_tests {
         );
     }
 
+    fn draw_kept(renderer: &mut MetalRenderer, scene: &Scene, texture: &super::TextureRef) -> image::RgbaImage {
+        let command_buffer = renderer
+            .render_frame(scene, texture, SIZE, None, Some(super::Undamaged::Kept))
+            .expect("headless render succeeds");
+        command_buffer.commit();
+        command_buffer.waitUntilCompleted();
+        read_texture_to_image(texture).expect("readback succeeds")
+    }
+
+    struct Random(u64);
+
+    impl Random {
+        fn below(&mut self, limit: u32) -> u32 {
+            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((self.0 >> 33) % u64::from(limit)) as u32
+        }
+
+        fn rect(&mut self, largest: u32) -> Bounds<ScaledPixels> {
+            let quarter = |value: u32| value as f32 / 4.;
+            rect(
+                quarter(self.below(4 * 90)), quarter(self.below(4 * 58)),
+                quarter(4 + self.below(4 * largest)), quarter(4 + self.below(4 * largest)),
+            )
+        }
+
+        fn color(&mut self) -> Hsla {
+            let alpha = if self.below(2) == 0 { 1. } else { self.below(100) as f32 / 100. };
+            gpui::hsla(self.below(360) as f32 / 360., 0.8, self.below(100) as f32 / 100., alpha)
+        }
+    }
+
+    /// Every kind of primitive the damage of a frame can cut through, the
+    /// blurs at the places given.
+    fn random_scene(random: &mut Random, tile: gpui::AtlasTile, blurs: &[Bounds<ScaledPixels>]) -> Scene {
+        let mut scene = Scene::default();
+        let viewport = rect(0., 0., 96., 64.);
+        scene.rounded_clips.push(gpui::RoundedClipNode {
+            bounds: rect(7.5, 5.25, 70., 50.), corner_radii: Corners::all(ScaledPixels(14.)), ..Default::default()
+        });
+        if random.below(3) > 0 {
+            scene.insert_primitive(Quad { corner_radii: Corners::default(), ..quad(viewport, random.color()) });
+        }
+        let mut blurs = blurs.iter();
+        for index in 0..60 {
+            let bounds = random.rect(40);
+            let content_mask = ContentMask { bounds: if random.below(2) == 0 { viewport } else { random.rect(60) } };
+            let rounded_clip = random.below(2);
+            match random.below(7) {
+                0 => scene.insert_primitive(gpui::Shadow {
+                    order: 0, blur_radius: ScaledPixels(random.below(8) as f32), bounds,
+                    corner_radii: Corners::all(ScaledPixels(4.)), content_mask, color: random.color(),
+                    element_bounds: bounds, element_corner_radii: Corners::all(ScaledPixels(4.)),
+                    inset: 0, pad: 0, rounded_clip, clip_padding: 0,
+                }),
+                1 => scene.insert_primitive(Underline {
+                    order: 0, wave_thickness: ScaledPixels(2.), content_mask,
+                    bounds: Bounds { size: gpui::size(bounds.size.width, ScaledPixels(6.)), ..bounds },
+                    color: random.color(), thickness: ScaledPixels(2.), wavy: (random.below(2) == 0).into(),
+                    rounded_clip, clip_padding: 0,
+                }),
+                2 | 3 => {
+                    let mut sprite = gpui::MonochromeSprite {
+                        tile, bounds: Bounds { size: gpui::size(ScaledPixels(8.), ScaledPixels(8.)), ..bounds },
+                        content_mask, color: random.color(), effect: Default::default(),
+                        transformation: gpui::TransformationMatrix::unit(),
+                        rounded_clip, clip_padding: 0, order: 0, pad: 0,
+                    };
+                    if random.below(2) == 0 {
+                        sprite.effect.kind = 1;
+                        sprite.effect.origin = bounds.origin;
+                        sprite.effect.highlight_color = random.color();
+                        sprite.effect.band_width = 9.;
+                    }
+                    scene.insert_primitive(sprite)
+                }
+                _ => scene.insert_primitive(Quad {
+                    rounded_clip, content_mask,
+                    border_color: random.color(),
+                    border_widths: Edges::all(ScaledPixels(random.below(3) as f32)),
+                    corner_radii: Corners::all(ScaledPixels(random.below(9) as f32)),
+                    ..quad(bounds, random.color())
+                }),
+            }
+            if index % 20 == 19 && let Some(&bounds) = blurs.next() {
+                scene.insert_backdrop_blur(BackdropBlur {
+                    order: 0, blur_radius: ScaledPixels(3.), saturation: 1.4, opacity: 1., bounds,
+                    content_mask: ContentMask { bounds: viewport }, corner_radii: Corners::all(ScaledPixels(6.)),
+                });
+            }
+        }
+        scene.finish();
+        scene
+    }
+
+    /// Disjoint device rectangles that hold the whole of any blur they reach,
+    /// as the scene's damage does.
+    fn random_damage(random: &mut Random, blurs: &[Bounds<ScaledPixels>]) -> Vec<Bounds<DevicePixels>> {
+        let device = |left: i32, top: i32, right: i32, bottom: i32| {
+            let (left, top) = (left.clamp(0, 95), top.clamp(0, 63));
+            Bounds::new(
+                gpui::point(DevicePixels(left), DevicePixels(top)),
+                gpui::size(DevicePixels(right.clamp(left + 1, 96) - left), DevicePixels(bottom.clamp(top + 1, 64) - top)),
+            )
+        };
+        let blurs: Vec<_> = blurs.iter().map(|blur| device(
+            blur.left().0.floor() as i32 - 1, blur.top().0.floor() as i32 - 1,
+            blur.right().0.ceil() as i32 + 1, blur.bottom().0.ceil() as i32 + 1,
+        )).collect();
+        let mut damage: Vec<Bounds<DevicePixels>> = Vec::new();
+        for _ in 0..1 + random.below(4) {
+            let (left, top) = (random.below(96) as i32, random.below(64) as i32);
+            let mut rect = device(left, top, left + 1 + random.below(30) as i32, top + 1 + random.below(24) as i32);
+            loop {
+                let before = rect;
+                for blur in &blurs {
+                    if rect.intersects(blur) {
+                        rect = rect.union(blur);
+                    }
+                }
+                damage.retain(|other| {
+                    let apart = !other.intersects(&rect);
+                    if !apart {
+                        rect = rect.union(other);
+                    }
+                    apart
+                });
+                if rect == before {
+                    break;
+                }
+            }
+            damage.push(rect);
+        }
+        damage
+    }
+
+    /// Damage drawn into a kept frame gives the bytes of the new frame
+    /// inside it and leaves the bytes of the old one everywhere else.
+    #[test]
+    fn a_kept_frame_changes_exactly_inside_random_damage() -> anyhow::Result<()> {
+        let mut renderer = MetalRenderer::new_headless(Arc::new(Mutex::new(InstanceBufferPool::default())))?;
+        renderer.update_intermediate_textures(SIZE)?;
+        let tile = glyph_tile(&renderer)?;
+        let mut random = Random(7);
+        let kept = target(&renderer);
+        let reference = target(&renderer);
+        for round in 0..400 {
+            renderer.update_transparency(round % 2 == 0);
+            let blurs: Vec<_> = (0..random.below(3)).map(|_| random.rect(24)).collect();
+            let old_scene = random_scene(&mut random, tile, &blurs);
+            let old = draw(&mut renderer, &old_scene, &kept, None);
+            let scene = random_scene(&mut random, tile, &blurs);
+            let fresh = draw(&mut renderer, &scene, &reference, None);
+            let damage = random_damage(&mut random, &blurs);
+            renderer.damage_rects = damage.clone();
+            let partial = draw_kept(&mut renderer, &scene, &kept);
+            for (x, y, pixel) in partial.enumerate_pixels() {
+                let at = gpui::point(DevicePixels(x as i32), DevicePixels(y as i32));
+                let changed = damage.iter().any(|rect| {
+                    (rect.left()..rect.right()).contains(&at.x) && (rect.top()..rect.bottom()).contains(&at.y)
+                });
+                let expected = if changed { &fresh } else { &old };
+                assert_eq!(pixel, expected.get_pixel(x, y),
+                    "round {round} at ({x}, {y}), damaged {changed}, {damage:?}, blurs {blurs:?}");
+            }
+        }
+        Ok(())
+    }
+
+    /// Several surfaces taken in any order, each brought up to date from the
+    /// frame it was last drawn with, show what a whole frame would.
+    #[test]
+    fn surfaces_of_any_age_catch_up_to_the_latest_frame() -> anyhow::Result<()> {
+        let mut renderer = MetalRenderer::new_headless(Arc::new(Mutex::new(InstanceBufferPool::default())))?;
+        renderer.update_transparency(true);
+        renderer.update_intermediate_textures(SIZE)?;
+        let mut random = Random(11);
+        let reference = target(&renderer);
+        let mut surfaces = [(); 3].map(|()| (target(&renderer), None));
+        let mut kept = 0;
+        for generation in 0..3 {
+            let mut scene = Scene::default();
+            for index in 0..8 {
+                scene.insert_primitive(quad(
+                    rect(index as f32 * 12., 0., 12., 64.),
+                    gpui::hsla((index + generation) as f32 / 8., 0.7, 0.5, if index % 2 == 0 { 1. } else { 0.6 }),
+                ));
+            }
+            let started_at = std::time::Instant::now();
+            for (top, milliseconds) in [(4., 60), (20., 160), (40., 320)] {
+                scene.insert_transitioned_quad(
+                    Quad {
+                        content_mask: ContentMask { bounds: rect(0., 0., 96., 64.) },
+                        ..quad(rect(20., top, 24., 8.), gpui::hsla(0., 0., 0.95, 0.8))
+                    },
+                    gpui::TimeTransition::new(started_at, std::time::Duration::from_millis(milliseconds))
+                        .offset(Point { x: gpui::px(16.), y: gpui::px(9.) }, Point::default())
+                        .opacity(0.1, 1.0),
+                    1.0,
+                );
+            }
+            let cycle = OpacityCycle::new(std::time::Duration::from_millis(210), [(0.0, 0.2), (0.5, 1.0), (0.75, 0.6), (1.0, 0.2)]);
+            scene.insert_opacity_cycled_quad(quad(rect(78., 48., 6., 6.), gpui::hsla(0.3, 0.9, 0.5, 1.)), cycle);
+            let frosted = rect(64., 30., 28., 28.);
+            scene.insert_backdrop_blur(BackdropBlur {
+                order: 0, blur_radius: ScaledPixels(3.), saturation: 1.4, opacity: 1., bounds: frosted,
+                content_mask: ContentMask { bounds: frosted }, corner_radii: Corners::all(ScaledPixels(6.)),
+            });
+            scene.finish();
+            let mut now = started_at;
+            for frame in 0..70 {
+                now += std::time::Duration::from_millis(u64::from(random.below(12)));
+                scene.advance_time_animations_to(now);
+                let index = random.below(3) as usize;
+                let held = surfaces[index].1.replace(super::HeldFrame {
+                    upload_generation: None,
+                    content_id: scene.content_id(),
+                    advanced_at: scene.last_advanced_at(),
+                });
+                let texture = surfaces[index].0.clone();
+                let actual = if renderer.damage_since(held, &scene, SIZE) {
+                    kept += 1;
+                    draw_kept(&mut renderer, &scene, &texture)
+                } else {
+                    draw(&mut renderer, &scene, &texture, None)
+                };
+                let full = draw(&mut renderer, &scene, &reference, None);
+                assert!(actual == full, "generation {generation} frame {frame}, damage {:?}", renderer.damage_rects);
+            }
+        }
+        assert!(kept > 100, "only {kept} frames were drawn in part");
+        Ok(())
+    }
+
     #[test]
     fn undamaged_rects_tile_the_rest_of_the_viewport() {
         let device_rect = |left: i32, top: i32, right: i32, bottom: i32| Bounds {
@@ -7462,7 +8134,7 @@ mod partial_present_timing_tests {
     ) -> f64 {
         objc2::rc::autoreleasepool(|_| {
             let command_buffer = renderer
-                .render_frame(scene, target, TARGET, None, previous_frame)
+                .render_frame(scene, target, TARGET, None, previous_frame.map(super::Undamaged::CopiedFrom))
                 .expect("frame encodes");
             command_buffer.commit();
             command_buffer.waitUntilCompleted();
@@ -7986,7 +8658,7 @@ mod present_wait_timing_tests {
 
     fn renderer() -> MetalRenderer {
         let mut renderer =
-            MetalRenderer::new(Arc::new(Mutex::new(InstanceBufferPool::default())), false, false).expect("creating a Metal renderer");
+            MetalRenderer::new_drawable_backed(Arc::new(Mutex::new(InstanceBufferPool::default())), false, false).expect("creating a Metal renderer");
         renderer.update_drawable_size(gpui::size(DevicePixels(64), DevicePixels(64)));
         renderer
     }

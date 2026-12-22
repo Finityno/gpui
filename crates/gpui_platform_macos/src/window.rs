@@ -787,6 +787,9 @@ struct MacWindowState {
     /// ([`PlatformWindow::request_frame_at`]). The next such request replaces
     /// it, which drops this one's timer.
     deferred_frame: Option<Task<()>>,
+    /// Gives back the renderer's spare surfaces once the window has been
+    /// quiet for a while; `Some` until it has found nothing left to give.
+    surface_trim: Option<Task<()>>,
     /// Until when frames answer the user; only those are reported to the
     /// performance controller (see `frame_work_interval`).
     interactive_until: Option<Instant>,
@@ -1470,6 +1473,7 @@ impl MacWindow {
                 view_link: view_link.clone(),
                 frame_demand: Arc::new(AtomicBool::new(true)),
                 deferred_frame: None,
+                surface_trim: None,
                 interactive_until: None,
                 render_while_hidden,
                 // `LatencyCritical` is the part that matters: user-initiated
@@ -2938,6 +2942,9 @@ impl PlatformWindow for MacWindow {
         // keeps the intermediates a stray draw rebuilt while it was hidden.
         let report = this.renderer.draw(scene);
         this.release_intermediates_if_occluded();
+        if this.surface_trim.is_none() {
+            this.surface_trim = trim_idle_surfaces(&self.0, &this);
+        }
         drop(this);
         // After the present, with the window state unlocked: AppKit calls
         // back into the window as a view's frame or first responder changes.
@@ -2959,11 +2966,10 @@ impl PlatformWindow for MacWindow {
         let window = state.native_window();
         let screen: *mut AnyObject = unsafe { msg_send![state.native_window, screen] };
         let frame = window.frame();
-        let layer = state.renderer.layer().map(|layer| {
-            let drawable_size = layer.drawableSize();
+        let layer = state.renderer.target_size().map(|drawable_size| {
             serde_json::json!({
-                "drawable_size": [drawable_size.width, drawable_size.height],
-                "contents_scale": layer.contentsScale(),
+                "drawable_size": [drawable_size.width.0, drawable_size.height.0],
+                "contents_scale": window.backingScaleFactor(),
             })
         });
         serde_json::json!({
@@ -4187,7 +4193,7 @@ fn update_window_scale_factor(window_state: &Arc<Mutex<MacWindowState>>) {
     let scale_factor = lock.scale_factor();
     let size = lock.content_size();
     let drawable_size = size.to_device_pixels(scale_factor);
-    let layer = lock.renderer.layer_ptr().cast::<AnyObject>();
+    let layer = lock.renderer.backing_layer_ptr().cast::<AnyObject>();
     if !layer.is_null() {
         unsafe {
             let _: () = msg_send![
@@ -4424,7 +4430,7 @@ extern "C" fn close_window(this: &AnyObject, _: Sel) {
 extern "C" fn make_backing_layer(this: &AnyObject, _: Sel) -> *mut AnyObject {
     let window_state = unsafe { get_window_state(this) };
     let window_state = window_state.as_ref().lock();
-    window_state.renderer.layer_ptr() as *mut AnyObject
+    window_state.renderer.backing_layer_ptr() as *mut AnyObject
 }
 
 extern "C" fn view_did_change_backing_properties(this: &AnyObject, _: Sel) {
@@ -4498,6 +4504,37 @@ extern "C" fn display_layer(this: &AnyObject, _: Sel, _: *mut AnyObject) {
         drop(lock);
         native_views::check_pointer_after_frame(&window_state);
     }
+}
+
+/// Checks on the renderer's surfaces every so often from now until it holds
+/// only the one the window shows, giving back those that went unused. `None`
+/// when that is already so.
+fn trim_idle_surfaces(
+    window_state: &Arc<Mutex<MacWindowState>>,
+    state: &MacWindowState,
+) -> Option<Task<()>> {
+    let mut delay = state.renderer.idle_surface_trim_delay()?;
+    let executor = state.foreground_executor.background_executor();
+    let window_state = Arc::downgrade(window_state);
+    Some(state.foreground_executor.spawn(async move {
+        loop {
+            executor.timer(delay).await;
+            let Some(window_state) = window_state.upgrade() else {
+                return;
+            };
+            let mut lock = window_state.lock();
+            lock.renderer.trim_idle_surfaces();
+            match lock.renderer.idle_surface_trim_delay() {
+                Some(next) => delay = next,
+                None => {
+                    // Dropping the task from inside it cancels nothing: it
+                    // returns without awaiting again.
+                    lock.surface_trim = None;
+                    return;
+                }
+            }
+        }
+    }))
 }
 
 /// The shortest wait for which a window stops its frame source until a frame

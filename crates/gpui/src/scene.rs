@@ -1469,7 +1469,17 @@ impl Scene {
     }
 
     pub(crate) fn advance_time_animations_at(&mut self, elapsed: std::time::Duration) {
-        let now = gpui_scheduler::Instant::now();
+        self.advance_time_animations_from(gpui_scheduler::Instant::now(), elapsed);
+    }
+
+    /// [`Self::advance_time_animations`] with transitions and shimmers where
+    /// they are at `now`, for tests that step through them.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn advance_time_animations_to(&mut self, now: gpui_scheduler::Instant) {
+        self.advance_time_animations_from(now, TIME_ANIMATION_EPOCH.elapsed());
+    }
+
+    fn advance_time_animations_from(&mut self, now: gpui_scheduler::Instant, elapsed: std::time::Duration) {
         self.last_advanced_at = Some(now);
         if !self.has_time_animations() && self.transitioned.is_empty() {
             return;
