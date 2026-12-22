@@ -1,9 +1,9 @@
 use crate::{
     FontId, GlyphId, Pixels, PlatformTextSystem, Point, SharedString, Size, TextAlign, point, px,
 };
+use gpui_scheduler::Instant;
 use gpui_util::collections::{FxHashMap, FxHashSet};
 use itertools::Itertools;
-use gpui_scheduler::Instant;
 use parking_lot::Mutex;
 use smallvec::SmallVec;
 use std::{
