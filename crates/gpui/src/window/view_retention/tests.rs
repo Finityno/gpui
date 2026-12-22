@@ -6208,3 +6208,352 @@ fn a_cached_view_a_nested_view_wrote_is_built() {
     widths(&mut cx);
     assert!(widths(&mut cx).contains(&17.), "{:?}", widths(&mut cx));
 }
+
+/// How a [`Typed`] view's menu is deferred.
+#[derive(Clone, Copy, Debug)]
+enum TypedMenu {
+    /// Its rows, as elements of the view.
+    Rows,
+    /// Its rows, and in them a submenu deferred in turn.
+    Nested,
+    /// A view of its own, and nothing else.
+    View,
+}
+
+/// The rows of a menu, which are drawn by whether they are hovered.
+fn typed_menu_rows(typed: usize) -> crate::Div {
+    div().w(px(60.)).children((0..4usize).map(|row| {
+        div()
+            .id(("menu-row", row))
+            .h(px(10.))
+            .bg(PALETTE[typed % 2])
+            .hover(|style| style.bg(PALETTE[2]))
+            .cursor_pointer()
+            .on_click(|_, _, _| {})
+    }))
+}
+
+struct TypedMenuView(usize);
+
+impl Render for TypedMenuView {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        typed_menu_rows(self.0)
+    }
+}
+
+/// Text being typed into, with a menu open below it.
+struct Typed {
+    typed: usize,
+    menu: TypedMenu,
+    menu_view: Entity<TypedMenuView>,
+    /// Made again each time it renders, and read by the menu, as the state
+    /// of an element made with the menu is.
+    menu_state: Option<Entity<usize>>,
+    focus: crate::FocusHandle,
+}
+
+impl Render for Typed {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let state = cx.new(|_| self.typed);
+        self.menu_state = Some(state.clone());
+        let read_state = crate::canvas(
+            move |_, _, cx| {
+                state.read(cx);
+            },
+            |_, _, _, _| {},
+        )
+        .size(px(1.));
+        let menu = match self.menu {
+            TypedMenu::Rows => deferred(typed_menu_rows(self.typed).child(read_state)),
+            TypedMenu::Nested => deferred(
+                typed_menu_rows(self.typed)
+                    .child(deferred(typed_menu_rows(self.typed).child(read_state))),
+            ),
+            TypedMenu::View => deferred(self.menu_view.clone()),
+        };
+        let (entity, focus) = (cx.entity(), self.focus.clone());
+        div()
+            .id("typed")
+            .key_context("Typed")
+            .track_focus(&self.focus)
+            .tab_index(0)
+            .on_key_down(|_, _, _| {})
+            .window_control_area(crate::WindowControlArea::Drag)
+            .cursor_text()
+            .w(px(120.))
+            .h(px(20.))
+            .group_hover("pane", |style| style.bg(PALETTE[0]))
+            .child(WORDS[self.typed % WORDS.len()])
+            .child(
+                crate::canvas(
+                    |_, _, _| {},
+                    move |bounds, _, window, cx| {
+                        let handler = crate::ElementInputHandler::new(bounds, entity.clone());
+                        window.handle_input(&focus, handler, cx);
+                    },
+                )
+                .size(px(1.)),
+            )
+            .child(menu)
+    }
+}
+
+impl crate::EntityInputHandler for Typed {
+    fn text_for_range(
+        &mut self,
+        _: Range<usize>,
+        _: &mut Option<Range<usize>>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<String> {
+        None
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _: bool,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<crate::UTF16Selection> {
+        None
+    }
+
+    fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
+        None
+    }
+
+    fn unmark_text(&mut self, _: &mut Window, _: &mut Context<Self>) {}
+
+    fn replace_text_in_range(
+        &mut self,
+        _: Option<Range<usize>>,
+        _: &str,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) {
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        _: Option<Range<usize>>,
+        _: &str,
+        _: Option<Range<usize>>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) {
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        _: Range<usize>,
+        _: crate::Bounds<Pixels>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<crate::Bounds<Pixels>> {
+        None
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        _: crate::Point<Pixels>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<usize> {
+        None
+    }
+}
+
+/// A pane drawn again around the text typed in it, with everything a frame
+/// keeps a list of.
+struct TypedPane {
+    typed: Entity<Typed>,
+    scroll: crate::ScrollHandle,
+}
+
+impl Render for TypedPane {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .size_full()
+            .group("pane")
+            .child(
+                div()
+                    .id("title")
+                    .size(px(20.))
+                    .tooltip(|_, cx| cx.new(|_| TypedMenuView(0)).into())
+                    .hover(|style| style.bg(PALETTE[1])),
+            )
+            .child(
+                div()
+                    .id("scrolled")
+                    .track_scroll(&self.scroll)
+                    .overflow_y_scroll()
+                    .h(px(20.))
+                    .child(div().h(px(40.)).group_hover("pane", |style| style.bg(PALETTE[3]))),
+            )
+            .child(self.typed.clone())
+            .child(deferred(typed_menu_rows(0)))
+    }
+}
+
+struct TypedHost(Entity<TypedPane>);
+
+impl Render for TypedHost {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div().size_full().child(
+            crate::AnyView::from(self.0.clone()).cached(StyleRefinement::default().size_full()),
+        )
+    }
+}
+
+/// How much the frame drawn last holds of each thing the next one can copy.
+fn carried_sizes(window: &Window) -> Vec<(&'static str, usize)> {
+    let frame = &window.rendered_frame;
+    let records = &frame.retained_views.records;
+    let sum = |size: fn(&super::ViewRecord) -> usize| records.iter().map(size).sum::<usize>();
+    let read = |reads: &super::RenderDependencies| {
+        reads.entities.len() + reads.globals.len() + reads.states.len()
+    };
+    vec![
+        ("hitboxes", frame.hitboxes.len()),
+        ("deferred draws", frame.deferred_draws.len()),
+        ("tooltips", frame.tooltip_requests.len()),
+        ("dispatch nodes", frame.dispatch_tree.len()),
+        ("input handlers", frame.input_handlers.len()),
+        ("mouse listeners", frame.mouse_listeners.len()),
+        ("cursor styles", frame.cursor_styles.len()),
+        ("window controls", frame.window_control_hitboxes.len()),
+        ("tab stops", frame.tab_stops.paint_index()),
+        ("element states", frame.element_states.len()),
+        ("accessed element states", frame.accessed_element_states.len()),
+        ("positioned states", frame.positioned_states.len()),
+        ("primitives", frame.scene.len()),
+        ("layout nodes", window.layout_engine.as_ref().map_or(0, |engine| engine.node_count())),
+        ("records", records.len()),
+        ("hovers", sum(|record| record.hovers.len())),
+        ("own hovers", sum(|record| record.own_hovers.len())),
+        ("groups", sum(|record| record.groups.len())),
+        ("reads", records.iter().map(|record| read(&record.dependencies)).sum()),
+        ("own reads", records.iter().map(|record| read(&record.own_dependencies)).sum()),
+        (
+            "reads before painting",
+            records.iter().map(|record| read(&record.prepaint_dependencies)).sum(),
+        ),
+        ("layout keys", sum(|record| record.prepaint_layout_keys.len())),
+        (
+            "entities deferred draws read",
+            frame.deferred_draws.iter().map(|draw| draw.accessed_entities.len()).sum(),
+        ),
+        ("painted positions", frame.painted_positions.len()),
+        ("autoscroll requests", frame.autoscroll_requests.len()),
+        ("painted images", frame.painted_images.len()),
+    ]
+}
+
+/// Typing into a view with a menu open draws the pane around it again from
+/// the last frame, keystroke after keystroke, for as long as nothing else
+/// changes: what a frame carries over from the last one must not add up. The
+/// hovers of a menu deferred in the view once did, in the pane's record.
+#[test]
+fn nothing_carried_between_frames_grows_while_typing_with_a_menu_open() {
+    for menu in [TypedMenu::Rows, TypedMenu::Nested, TypedMenu::View] {
+        let mut cx = super::super::layout_retention_tests::text_system_context(0);
+        cx.update(|cx| cx.set_view_retention(true));
+        let windows = [(); 2].map(|()| {
+            cx.add_window(|_, cx| {
+                TypedHost(cx.new(|cx| TypedPane {
+                    typed: cx.new(|cx| Typed {
+                        typed: 0,
+                        menu,
+                        menu_view: cx.new(|_| TypedMenuView(0)),
+                        menu_state: None,
+                        focus: cx.focus_handle(),
+                    }),
+                    scroll: crate::ScrollHandle::new(),
+                }))
+            })
+        });
+        let [_, from_scratch] = windows;
+        let typed = windows.map(|window| {
+            window
+                .read_with(&cx, |host, cx| host.0.read(cx).typed.clone())
+                .unwrap()
+        });
+        let draw = |cx: &mut TestAppContext| {
+            let [(frame, spliced, sizes), (expected, _, _)] = windows.map(|window| {
+                cx.update_window(window.into(), |_, window, cx| {
+                    // A change draws the windows it reaches as it is made.
+                    if window.handle.window_id() == from_scratch.window_id() {
+                        window.refresh();
+                        window.draw(cx).clear(cx);
+                    } else if window.frame_work_stats().frames == 0 {
+                        window.draw(cx).clear(cx);
+                    }
+                    let spliced = window.frame_work_stats().views_spliced;
+                    window.reset_frame_work_stats(false);
+                    (describe_frame(window), spliced, carried_sizes(window))
+                })
+                .unwrap()
+            });
+            assert_eq!(first_difference(&frame, &expected), None, "{menu:?}");
+            (spliced, sizes)
+        };
+        draw(&mut cx);
+        // Over the title, for its tooltip and the hovers of the pane.
+        for (window, typed) in windows.iter().zip(&typed) {
+            cx.update_window((*window).into(), |_, window, cx| {
+                let focus = typed.read(cx).focus.clone();
+                window.focus(&focus, cx);
+                window.dispatch_event(
+                    crate::PlatformInput::MouseMove(crate::MouseMoveEvent {
+                        position: point(px(5.), px(5.)),
+                        pressed_button: None,
+                        modifiers: Modifiers::default(),
+                    }),
+                    cx,
+                );
+            })
+            .unwrap();
+        }
+        cx.executor().advance_clock(Duration::from_millis(600));
+        cx.run_until_parked();
+        draw(&mut cx);
+
+        let mut settled = Vec::new();
+        for keystroke in 0..120 {
+            cx.update(|cx| {
+                for typed in &typed {
+                    typed.update(cx, |typed, cx| {
+                        typed.typed += 1;
+                        let count = typed.typed;
+                        typed.menu_view.update(cx, |menu, cx| {
+                            menu.0 = count;
+                            cx.notify();
+                        });
+                        cx.notify();
+                    });
+                }
+            });
+            let (spliced, sizes) = draw(&mut cx);
+            if keystroke < 2 * WORDS.len() {
+                // The texts are shaped, and the menu's nodes laid out, once.
+                settled.push(sizes);
+                continue;
+            }
+            assert!(spliced > 0, "{menu:?}: the pane was built, not drawn again");
+            // The texts differ in how much they draw, so each keystroke is
+            // held against the one that typed the same text before.
+            let before = &settled[WORDS.len() + keystroke % WORDS.len()];
+            assert_eq!(&sizes, before, "{menu:?}, keystroke {keystroke}");
+        }
+        // What none of it makes, so that the rest is known to be covered.
+        for (name, size) in &settled[WORDS.len()] {
+            let absent = match *name {
+                "painted positions" | "autoscroll requests" | "painted images" => true,
+                // The view renders before the draw it is deferred to.
+                "entities deferred draws read" => matches!(menu, TypedMenu::View),
+                _ => false,
+            };
+            assert_eq!(*size == 0, absent, "{menu:?}: {name} is {size}");
+        }
+    }
+}
