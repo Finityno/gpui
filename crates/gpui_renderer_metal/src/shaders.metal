@@ -31,6 +31,11 @@ fragment float4 previous_frame_fragment(float4 position [[position]],
   return previous.read(uint2(position.xy));
 }
 
+// Written without blending, so it is exactly what a render pass clears to.
+fragment float4 clear_damage_fragment(constant float4 &color [[buffer(0)]]) {
+  return color;
+}
+
 // `SpriteEffect::kind`: `0` is plain text, these two are the other cases.
 // Metal applies no contrast or gamma ramp to a monochrome sprite, so here a
 // mask tile differs from plain text only in having no shimmer band.

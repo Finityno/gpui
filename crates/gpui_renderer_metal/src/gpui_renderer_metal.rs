@@ -4,5 +4,7 @@
 mod drawable_acquirer;
 mod metal_atlas;
 mod metal_renderer;
+#[cfg(target_os = "macos")]
+mod surface_swapchain;
 
 pub use metal_renderer::*;
