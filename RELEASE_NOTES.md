@@ -63,3 +63,4 @@ Pending upstream entries are in [release_notes/](./release_notes/).
 - gpui_platform_linux, gpui_platform_windows: Suspend frame requests for minimized windows and resume drawing when restored.
 - gpui_renderer_d3d11: Flush references to a closed window's resources even when no other window draws.
 - gpui: A view mounted twice in a window under separate cached parents refreshes every copy when it notifies.
+- gpui_platform_macos: A text caret inside a bordered box is blinked by the system too. The box's border, painted after the caret, no longer keeps the window presenting twice a second.
