@@ -13,6 +13,7 @@ editing this file or the guide.
 Pending upstream entries are in [release_notes/](./release_notes/).
 
 - gpui_platform_macos: An app that runs from a bundle has its launch callback run in `applicationWillFinishLaunching:`, and the windows it shows are drawn and on screen before AppKit finishes launching. An unbundled app launches as before.
+- gpui_platform_apple: The first emoji an app lays out no longer reads the emoji font's 80 MB of largest images. Whether a glyph has a color image is looked up for the glyphs that are used, when they are. `FontFaceInfo` can keep a table for this (`from_kept_tables`) and takes the table's type as a parameter that defaults to `Vec<u8>`.
 - `gpui`: `aria_position_in_set` takes the 1-based position ARIA uses and converts it to AccessKit's 0-based index. Pass 1 for the first item; 0 is ignored.
 - gpui: Platform windows and headless renderers now return `Rc<dyn PlatformAtlas>` from `sprite_atlas`. Keep atlas access on the renderer thread.
 - gpui: The fork extends scene records and platform traits. Build core, platform and renderer crates from the same revision.
