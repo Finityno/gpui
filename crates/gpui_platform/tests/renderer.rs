@@ -18,6 +18,11 @@ use gpui::{
 /// drivers and gradient dithering without pinning exact rasterizer output.
 const TOLERANCE: u8 = 3;
 
+/// Metal and Direct3D 11 add noise of up to 2 to each color channel of a gradient, on purpose:
+/// dark gradients have so few 8-bit steps that they show bands without it. In Oklab their
+/// gamma 2.2 curve is up to 1.5 off the exact sRGB one as well, so together they can be 4 off.
+const GRADIENT_TOLERANCE: u8 = 4;
+
 const RED: [u8; 4] = [255, 0, 0, 255];
 const GREEN: [u8; 4] = [0, 255, 0, 255];
 const BLUE: [u8; 4] = [0, 0, 255, 255];
@@ -58,18 +63,18 @@ fn gradient_midpoint(
 }
 
 #[track_caller]
-fn assert_color(actual: [u8; 4], expected: [u8; 4]) {
+fn assert_gradient_color(actual: [u8; 4], expected: [u8; 4]) {
     assert!(
-        colors_match(actual, expected),
+        colors_match(actual, expected, GRADIENT_TOLERANCE),
         "pixel was {actual:?}, expected {expected:?}"
     );
 }
 
-fn colors_match(actual: [u8; 4], expected: [u8; 4]) -> bool {
+fn colors_match(actual: [u8; 4], expected: [u8; 4], tolerance: u8) -> bool {
     actual
         .iter()
         .zip(expected)
-        .all(|(actual, expected)| actual.abs_diff(expected) <= TOLERANCE)
+        .all(|(actual, expected)| actual.abs_diff(expected) <= tolerance)
 }
 
 #[test]
@@ -80,9 +85,9 @@ fn gradients_interpolate_in_their_color_space() -> Result<()> {
     // Halfway between red and blue, as CSS `color-mix()` gives it in each space.
     let (red, blue) = (gpui::red(), gpui::blue());
     let midpoint = gradient_midpoint(renderer, red, blue, ColorSpace::Srgb)?;
-    assert_color(midpoint, [128, 0, 128, 255]);
+    assert_gradient_color(midpoint, [128, 0, 128, 255]);
     let midpoint = gradient_midpoint(renderer, red, blue, ColorSpace::Oklab)?;
-    assert_color(midpoint, [140, 83, 162, 255]);
+    assert_gradient_color(midpoint, [140, 83, 162, 255]);
 
     // Red and blue have only 0 and 1 channels, which every transfer function leaves alone.
     // Mid-tone stops check that the stops are read in the right space: mixing them as linear
@@ -90,9 +95,9 @@ fn gradients_interpolate_in_their_color_space() -> Result<()> {
     let dark: Hsla = gpui::rgb(0x404040).into();
     let light: Hsla = gpui::rgb(0xc0c0c0).into();
     let midpoint = gradient_midpoint(renderer, dark, light, ColorSpace::Srgb)?;
-    assert_color(midpoint, [128, 128, 128, 255]);
+    assert_gradient_color(midpoint, [128, 128, 128, 255]);
     let midpoint = gradient_midpoint(renderer, dark, light, ColorSpace::Oklab)?;
-    assert_color(midpoint, [125, 125, 125, 255]);
+    assert_gradient_color(midpoint, [125, 125, 125, 255]);
     Ok(())
 }
 
@@ -542,7 +547,7 @@ fn rgba_pixel(image: &gpui::BgraImage, x: usize, y: usize) -> [u8; 4] {
 fn assert_pixel(image: &gpui::BgraImage, x: usize, y: usize, expected: [u8; 4]) {
     let actual = rgba_pixel(image, x, y);
     assert!(
-        colors_match(actual, expected),
+        colors_match(actual, expected, TOLERANCE),
         "pixel ({x}, {y}) was {actual:?}, expected {expected:?}"
     );
 }
