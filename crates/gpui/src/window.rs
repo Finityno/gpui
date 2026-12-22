@@ -5978,7 +5978,12 @@ impl Window {
                 let previous_rounded_clip = self.rounded_clip.clone();
                 let previous_gpu_clip = self.next_frame.scene.current_rounded_clip;
                 self.install_rounded_clip(rounded_clip);
-                let prepaint_start = self.prepaint_index();
+                if element.is_none() {
+                    let records =
+                        self.next_frame.deferred_draws[deferred_draw_ix].retained_records.clone();
+                    self.keep_deferred_layout_states(records);
+                }
+                let mut prepaint_start = self.prepaint_index();
                 let records_start = self.retained_records_len();
                 let retained_records = if let Some(mut element) = element {
                     let recording = self.begin_deferred_view(&enclosing_views, cx);
@@ -6021,7 +6026,8 @@ impl Window {
                     } else {
                         None
                     };
-                    if let Some((rebuilt, accessed_entities)) = rebuilt {
+                    if let Some(((rebuilt, start), accessed_entities)) = rebuilt {
+                        prepaint_start = start;
                         let deferred_draw = &mut self.next_frame.deferred_draws[deferred_draw_ix];
                         deferred_draw.rebuilt = Some(rebuilt);
                         deferred_draw.accessed_entities = accessed_entities;

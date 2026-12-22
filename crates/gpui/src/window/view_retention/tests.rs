@@ -5871,6 +5871,236 @@ fn a_change_inside_a_deferred_view_builds_only_what_it_holds() {
     }
 }
 
+/// Something that keeps a state it only reaches as it is laid out, counting
+/// how often it had to make it.
+struct LaidOutState(Rc<Cell<usize>>);
+
+struct LaidOutMark;
+
+impl Element for LaidOutState {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<crate::ElementId> {
+        Some("laid out".into())
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        id: Option<&crate::GlobalElementId>,
+        _: Option<&crate::InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (crate::LayoutId, ()) {
+        window.with_element_state(id.expect("an id"), |state: Option<LaidOutMark>, _| {
+            if state.is_none() {
+                self.0.set(self.0.get() + 1);
+            }
+            ((), LaidOutMark)
+        });
+        (window.request_layout(crate::Style::default(), None, cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&crate::GlobalElementId>,
+        _: Option<&crate::InspectorElementId>,
+        _: crate::Bounds<Pixels>,
+        _: &mut (),
+        _: &mut Window,
+        _: &mut App,
+    ) {
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&crate::GlobalElementId>,
+        _: Option<&crate::InspectorElementId>,
+        _: crate::Bounds<Pixels>,
+        _: &mut (),
+        _: &mut (),
+        _: &mut Window,
+        _: &mut App,
+    ) {
+    }
+}
+
+/// How what a host defers holds the field that changes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum DeferredField {
+    /// The deferred view is the field.
+    View,
+    /// It is a view around it, as a composer is.
+    Nested,
+    /// It is drawn in a view in the deferred view, cached.
+    Cached,
+    /// It is in a panel drawn deferred, as a popover is.
+    Popover,
+    /// It is a view deferred in a menu deferred.
+    Menu,
+}
+
+/// A field with a text, a control that keeps a state and one that only
+/// reaches its state as it is laid out, painted by what it `reads`.
+struct Field {
+    reads: Entity<usize>,
+    states_made: Rc<Cell<usize>>,
+}
+
+impl Render for Field {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let reads = self.reads.clone();
+        div()
+            .id("field")
+            .w(px(60.))
+            .h(px(24.))
+            .hover(|style| style.bg(PALETTE[2]))
+            .child("written")
+            .child(LaidOutState(self.states_made.clone()))
+            .child(
+                crate::canvas(
+                    |_, _, _| {},
+                    move |bounds, _, window, cx| {
+                        let colour = PALETTE[*reads.read(cx) % PALETTE.len()];
+                        window.paint_quad(crate::fill(bounds, colour));
+                    },
+                )
+                .w(px(2.))
+                .h(px(10.)),
+            )
+    }
+}
+
+struct AroundField {
+    field: Entity<Field>,
+    cached: bool,
+}
+
+impl Render for AroundField {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let field = crate::AnyView::from(self.field.clone());
+        div().id("around").p(px(4.)).child("around").child(if self.cached {
+            field.cached(StyleRefinement::default().w(px(60.)).h(px(24.))).into_any_element()
+        } else {
+            field.into_any_element()
+        })
+    }
+}
+
+struct FieldHost {
+    field: Entity<Field>,
+    around: Entity<AroundField>,
+    held: DeferredField,
+    ticks: usize,
+}
+
+impl Render for FieldHost {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let field = self.field.clone();
+        div()
+            .size_full()
+            .child(SharedString::from(format!("ticked {}", self.ticks)))
+            .child(match self.held {
+                DeferredField::View => crate::deferred(field),
+                DeferredField::Nested | DeferredField::Cached => crate::deferred(self.around.clone()),
+                DeferredField::Popover => crate::deferred(div().id("popover").child("rows").child(field)),
+                DeferredField::Menu => {
+                    crate::deferred(div().id("menu").child("rows").child(crate::deferred(field)))
+                }
+            })
+    }
+}
+
+/// A view in something deferred is drawn as it is now after every change to
+/// what it reads, one after the other as well as after frames that change
+/// nothing: what building it left behind lets it be built again. What it
+/// keeps between frames stays, also what it only reaches as it is laid out.
+#[test]
+fn a_view_in_a_deferred_draw_is_built_change_after_change() {
+    use rand::{Rng, SeedableRng};
+    for held in [
+        DeferredField::View,
+        DeferredField::Nested,
+        DeferredField::Cached,
+        DeferredField::Popover,
+        DeferredField::Menu,
+    ] {
+        let mut cx = super::super::layout_retention_tests::text_system_context(0);
+        cx.update(|cx| cx.set_view_retention(true));
+        let states_made: [Rc<Cell<usize>>; 2] = Default::default();
+        let mut read = Vec::new();
+        let windows = states_made.clone().map(|states_made| {
+            let reads = cx.new(|_| 0);
+            read.push(reads.clone());
+            cx.add_window(move |_, cx| {
+                let field = cx.new(|_| Field { reads, states_made });
+                let cached = held == DeferredField::Cached;
+                let around = cx.new(|_| AroundField { field: field.clone(), cached });
+                FieldHost { field, around, held, ticks: 0 }
+            })
+        });
+        let draw = |cx: &mut TestAppContext| {
+            let [(frame, work), (expected, _)] = windows.map(|window| {
+                cx.update_window(window.into(), |_, window, cx| {
+                    if window.handle.window_id() == windows[1].window_id() {
+                        window.refresh();
+                        window.draw(cx).clear(cx);
+                    } else if window.frame_work_stats().frames == 0 {
+                        window.draw(cx).clear(cx);
+                    }
+                    let frame = (describe_frame(window), window.frame_work_stats());
+                    window.reset_frame_work_stats(false);
+                    frame
+                })
+                .unwrap()
+            });
+            (first_difference(&frame, &expected), work)
+        };
+        draw(&mut cx);
+        draw(&mut cx);
+        let made = states_made.each_ref().map(|made| made.get());
+        let mut rng = rand::rngs::StdRng::seed_from_u64(held as u64);
+        for step in 0..60 {
+            // A change to what the field reads three times in a row, then
+            // anything.
+            let change = if step < 3 { 0 } else { rng.random_range(0..6) };
+            for (window, read) in windows.iter().zip(&read) {
+                match change {
+                    0..=2 => read.update(&mut cx, |read, cx| {
+                        *read += 1;
+                        cx.notify();
+                    }),
+                    3 => window
+                        .update(&mut cx, |host, _, cx| host.field.update(cx, |_, cx| cx.notify()))
+                        .unwrap(),
+                    4 => window
+                        .update(&mut cx, |host, _, cx| {
+                            host.ticks += 1;
+                            cx.notify();
+                        })
+                        .unwrap(),
+                    _ => {}
+                }
+            }
+            let (difference, work) = draw(&mut cx);
+            assert_eq!(difference, None, "{held:?}, step {step}, change {change}: {work:?}");
+            assert_eq!(work.redrawn_from_scratch, 0, "{held:?}, step {step}, change {change}");
+            if change <= 2 {
+                assert!(work.views_rendered > 0, "{held:?}, step {step}: {work:?}");
+            }
+            assert_eq!(
+                states_made.each_ref().map(|made| made.get()),
+                made,
+                "{held:?}, step {step}, change {change}: a state was dropped"
+            );
+        }
+    }
+}
+
 /// A change inside a deferred view that cannot be built where it was (it
 /// cannot be built on its own, or asks for another layout than it had)
 /// never shows the frame before: the frame is drawn again from scratch
