@@ -205,6 +205,13 @@ pub struct Scene {
     pub native_views: Vec<PaintNativeView>,
     /// Rounded masks referenced by primitives, one-based so zero needs no mask.
     pub rounded_clips: Vec<RoundedClipNode>,
+    /// Which of `rounded_clips` this scene paints under; the others only keep
+    /// the numbers of those after them as they were in the scene before.
+    painted_clips: Vec<bool>,
+    /// The clips of the scene painted before this one, and which it had.
+    clips_before: (Vec<RoundedClipNode>, Vec<bool>),
+    /// The clip after the last one added, where the next one mostly is.
+    next_clip: usize,
     pub(crate) current_rounded_clip: u32,
     pub blended_quad_indices: Vec<u32>,
     pub opaque_quad_indices: Vec<u32>,
@@ -298,6 +305,8 @@ impl Scene {
         painted_primitives.clear_vec(&mut self.painted_primitives);
         self.primitive_bounds.clear();
         rounded_clips.clear_vec(&mut self.rounded_clips);
+        self.painted_clips.clear();
+        self.next_clip = 0;
         self.current_rounded_clip = 0;
         layer_stack.clear_vec(&mut self.layer_stack);
         paths.clear_vec(&mut self.paths);
@@ -1003,6 +1012,57 @@ impl Scene {
         std::mem::replace(&mut self.current_transition, transition)
     }
 
+    /// Adds `clip` for primitives to be painted under, and returns its number.
+    ///
+    /// A clip that the scene before had, just as it is, keeps the number it
+    /// had there: then what is painted under it is the same, bit for bit,
+    /// whichever clips come and go before it, as those of a list that scrolls.
+    pub(crate) fn add_rounded_clip(&mut self, clip: RoundedClipNode) -> u32 {
+        let (before, had) = &self.clips_before;
+        if self.rounded_clips.is_empty() && !before.is_empty() {
+            self.rounded_clips.extend_from_slice(before);
+            self.painted_clips.resize(before.len(), false);
+        }
+        self.painted_clips.resize(self.rounded_clips.len(), true);
+        let known = (clip.transition == 0)
+            .then(|| {
+                let (first, last) = self.rounded_clips.split_at(self.next_clip.min(self.rounded_clips.len()));
+                last.iter().position(|other| *other == clip).map(|index| first.len() + index)
+                    .or_else(|| first.iter().position(|other| *other == clip))
+            })
+            .flatten();
+        let free = || (0..had.len().min(self.rounded_clips.len())).find(|&index| !had[index] && !self.painted_clips[index]);
+        let index = match known.or_else(free) {
+            Some(index) => {
+                self.rounded_clips[index] = clip;
+                self.painted_clips[index] = true;
+                index
+            }
+            None => {
+                self.rounded_clips.push(clip);
+                self.painted_clips.push(true);
+                self.rounded_clips.len() - 1
+            }
+        };
+        self.next_clip = index + 1;
+        index as u32 + 1
+    }
+
+    /// Notes the clips of `rendered` for the scene painted after it, this one.
+    fn number_clips_as(&mut self, rendered: &Self) {
+        let (clips, had) = &mut self.clips_before;
+        clips.clone_from(&rendered.rounded_clips);
+        had.clone_from(&rendered.painted_clips);
+        had.resize(clips.len(), true);
+        // A transition is numbered anew in every scene.
+        for (clip, had) in clips.iter_mut().zip(had.iter_mut()).filter(|(clip, had)| !**had || clip.transition != 0) {
+            (*clip, *had) = (RoundedClipNode::default(), false);
+        }
+        let last = had.iter().rposition(|had| *had).map_or(0, |last| last + 1);
+        clips.truncate(last);
+        had.truncate(last);
+    }
+
     fn remap_rounded_clip(
         &mut self,
         previous: &Scene,
@@ -1036,8 +1096,7 @@ impl Scene {
         }
         if let Some(moved) = moved { mask.base_origin = mask.base_origin + moved.delta; }
         mask.bounds.origin = mask.base_origin;
-        self.rounded_clips.push(mask);
-        let current = self.rounded_clips.len() as u32;
+        let current = self.add_rounded_clip(mask);
         remapped.push((index, current));
         current
     }
@@ -1312,6 +1371,9 @@ impl Scene {
             self.compare_static_quads(previous, viewport);
         } else if compare && self.is_comparable_with(previous) {
             self.fruitless_comparisons = fruitless.wrapping_add(1);
+        }
+        if compare {
+            previous.number_clips_as(self);
         }
     }
 
@@ -2130,28 +2192,34 @@ impl Scene {
                 && scene.native_views.is_empty()
                 && scene.over_time.is_some()
         };
-        bounded(self) && bounded(old) && self.backdrop_blurs == old.backdrop_blurs
+        bounded(self) && bounded(old)
     }
 
     /// For each rounded clip a primitive can name, one-based, whether it cuts
     /// out something else than in `old`: then so do the primitives that name
     /// it, equal or not. Empty if none does.
     fn clips_changed_since(&self, old: &Self) -> smallvec::SmallVec<[bool; 32]> {
-        let mut changed = smallvec::smallvec![false];
-        for index in 0..self.rounded_clips.len().max(old.rounded_clips.len()) {
-            changed.push(match (old.rounded_clips.get(index), self.rounded_clips.get(index)) {
+        let mut changed: smallvec::SmallVec<[bool; 32]> = smallvec::smallvec![false];
+        changed.extend((0..self.rounded_clips.len().max(old.rounded_clips.len())).map(|index| {
+            match (old.rounded_clips.get(index), self.rounded_clips.get(index)) {
                 // Transitions are numbered anew in every scene, and none
                 // that is compared moves a clip.
                 (Some(old), Some(new)) => {
-                    debug_assert!(new.parent as usize <= index, "a clip comes after the one it is in");
                     RoundedClipNode { transition: 0, ..*old } != RoundedClipNode { transition: 0, ..*new }
-                        || changed[new.parent as usize]
                 }
                 _ => true,
-            });
-        }
+            }
+        }));
         if !changed.contains(&true) {
             changed.clear();
+            return changed;
+        }
+        for index in 1..=self.rounded_clips.len() {
+            let mut outer = index;
+            while outer != 0 && !changed[outer] {
+                outer = self.rounded_clips[outer - 1].parent as usize;
+            }
+            changed[index] |= outer != 0;
         }
         changed
     }
@@ -2171,6 +2239,13 @@ impl Scene {
         }
         for (bounds, mask) in loops {
             changed.add(bounds, mask);
+        }
+        // A blur that changed, if only in what it is painted over, frosts
+        // differently within its bounds and nowhere else.
+        for (blurs, others) in [(&self.backdrop_blurs, &old.backdrop_blurs), (&old.backdrop_blurs, &self.backdrop_blurs)] {
+            for blur in blurs.iter().filter(|blur| !others.contains(blur)) {
+                changed.add(&blur.bounds, &blur.content_mask);
+            }
         }
         // First, as text that scrolls gives all that masks it, and what draws
         // inside that needs no comparing.
@@ -3041,6 +3116,9 @@ const MAX_REBUILDS: usize = 12;
 /// Past this many primitives that changed, the rest counts together: all of
 /// it that one content mask holds, such as the text that scrolls in a view.
 const MAX_LISTED_CHANGES: usize = if cfg!(test) { 16 } else { 256 };
+/// How many pairs of one draw order are compared to find those that stayed
+/// among ones that came, went or moved.
+const MAX_TRIES_TO_MATCH: usize = 2048;
 /// Past this many glyphs that have to be looked at one by one, in either
 /// scene, telling which changed costs more than it saves: most of them moved,
 /// and all of them are redrawn. An edit moves the rest of its line at most.
@@ -3196,10 +3274,10 @@ impl ChangedBounds {
     /// known, which ends the comparison with `None`.
     ///
     /// A primitive that only one of them has shifts all after it, so they are
-    /// matched by key rather than by position. Of those with one key, what
-    /// lies between a common start and a common end counts as changed: that
-    /// covers any that changed places. Two that did not change are drawn in
-    /// the order they were, since their keys say which comes first.
+    /// matched by key rather than by position. Of those with one key, only
+    /// ones that come in the same order in both are the same: any that
+    /// changed places counts as changed. So two that did not change are drawn
+    /// in the order they were, as their keys or their places say.
     ///
     /// What is `clipped` differently is never the same, equal or not. What
     /// `loops` has all it can reach counted as changed already, so any
@@ -3238,7 +3316,25 @@ impl ChangedBounds {
             let (new_run, new_rest) = new.split_at(run(new));
             (old, new) = (old_rest, new_rest);
             let (gone, added) = without_common_ends(old_run, new_run, &same);
-            for primitive in gone.iter().chain(added).filter(|primitive| !loops(primitive)) {
+            let mut stay: smallvec::SmallVec<[bool; 64]> = smallvec::smallvec![false; added.len()];
+            let mut next = 0;
+            let mut tries = MAX_TRIES_TO_MATCH;
+            for primitive in gone.iter().filter(|primitive| !loops(primitive)) {
+                let (bounds, mask) = extent(primitive)?;
+                if self.covers(&bounds) {
+                    continue;
+                }
+                let ahead = added[next..].iter().take(tries).position(|other| same(primitive, other));
+                tries -= ahead.map_or(tries.min(added.len() - next), |ahead| ahead + 1);
+                if let Some(ahead) = ahead {
+                    next += ahead + 1;
+                    stay[next - 1] = true;
+                } else {
+                    self.add(&bounds, mask);
+                }
+            }
+            let come = added.iter().zip(&stay).filter(|(primitive, stays)| !**stays && !loops(primitive));
+            for (primitive, _) in come {
                 let (bounds, mask) = extent(primitive)?;
                 self.add(&bounds, mask);
             }
@@ -3553,6 +3649,9 @@ const MAX_DAMAGE_RECTS: usize = 8;
 /// Rectangles nearer than this, in device pixels, are drawn as one, so a line
 /// of shimmering glyphs is one rectangle rather than one per glyph.
 const DAMAGE_MERGE_GAP: i32 = 16;
+/// How many pixels that did not change two rectangles may take in to be drawn
+/// as one. A line across the window stays apart from a column it touches.
+const MAX_FILLED_BY_UNION: i64 = if cfg!(test) { 2000 } else { 256 * 512 };
 /// Damage over more than one part in this many of the viewport draws the
 /// whole frame: the copy of the rest is no longer the cheaper half.
 const MAX_DAMAGE_SHARE_DENOMINATOR: i64 = 2;
@@ -3620,6 +3719,26 @@ impl DamageRect {
         }
     }
 
+    fn overlap(&self, other: &Self) -> Option<Self> {
+        self.intersects(other).then(|| Self {
+            left: self.left.max(other.left),
+            top: self.top.max(other.top),
+            right: self.right.min(other.right),
+            bottom: self.bottom.min(other.bottom),
+        })
+    }
+
+    /// This rectangle in three: what of it is beside `shared`, a part of it,
+    /// to either side, and the band between those, of its full thickness.
+    fn split_beside(&self, shared: &Self) -> [([Self; 2], Self); 2] {
+        let columns = Self { left: shared.left, right: shared.right, ..*self };
+        let rows = Self { top: shared.top, bottom: shared.bottom, ..*self };
+        [
+            ([Self { right: shared.left, ..*self }, Self { left: shared.right, ..*self }], columns),
+            ([Self { bottom: shared.top, ..*self }, Self { top: shared.bottom, ..*self }], rows),
+        ]
+    }
+
     fn area(&self) -> i64 {
         (self.right - self.left) as i64 * (self.bottom - self.top) as i64
     }
@@ -3672,17 +3791,25 @@ impl DamageRect {
         }
     }
 
-    /// Folds `rects` into rectangles no two of which are near each other,
-    /// and so never overlap, at most [`MAX_DAMAGE_RECTS`] of them.
+    /// Folds `rects` into at most [`MAX_DAMAGE_RECTS`] that do not overlap.
+    /// Those near each other become one, unless that would take in more than
+    /// [`MAX_FILLED_BY_UNION`]: then what of the smaller is beside the larger
+    /// stays apart, as the ends of a line across a column do.
     fn merge(rects: Vec<Self>) -> Vec<Self> {
         let mut merged: Vec<Self> = Vec::with_capacity(rects.len().min(MAX_DAMAGE_RECTS + 1));
-        for mut rect in rects {
-            // A union can reach rectangles neither half was near, so keep
-            // folding until it stands alone.
-            while let Some(index) = merged.iter().position(|other| other.near(&rect)) {
-                rect = rect.union(&merged.swap_remove(index));
-            }
-            merged.push(rect);
+        let mut cuts = 0;
+        for rect in rects {
+            Self::fold(rect, &mut merged, &mut cuts);
+        }
+        while merged.len() > MAX_DAMAGE_RECTS && merged.len() <= 3 * MAX_DAMAGE_RECTS {
+            let pairs = (0..merged.len()).flat_map(|index| (index + 1..merged.len()).map(move |other| (index, other)));
+            let filled = |&(index, other): &(usize, usize)| {
+                merged[index].union(&merged[other]).area() - merged[index].area() - merged[other].area()
+            };
+            let Some((index, other)) = pairs.min_by_key(filled) else { break };
+            let second = merged.swap_remove(other);
+            let first = merged.swap_remove(index);
+            Self::fold(first.union(&second), &mut merged, &mut cuts);
         }
         if merged.len() > MAX_DAMAGE_RECTS
             && let Some(bounding) = merged.iter().copied().reduce(|bounding, rect| bounding.union(&rect))
@@ -3691,6 +3818,42 @@ impl DamageRect {
             merged.push(bounding);
         }
         merged
+    }
+
+    /// Adds `rect` to `merged`, for [`Self::merge`].
+    fn fold(rect: Self, merged: &mut Vec<Self>, cuts: &mut usize) {
+        // A union can undo a cut, so there is an end to them.
+        const MAX_CUTS: usize = 64;
+        let mut left: smallvec::SmallVec<[Self; 8]> = smallvec::smallvec![rect];
+        while let Some(mut rect) = left.pop() {
+            // A union can reach rectangles neither half was near, so keep
+            // folding until it stands alone.
+            let mut from = 0;
+            while let Some(index) = (from..merged.len()).find(|&index| merged[index].near(&rect)) {
+                let other = merged[index];
+                let overlap = rect.overlap(&other);
+                let filled = |one: &Self, other: &Self| {
+                    let shared = one.overlap(other).map_or(0, |shared| shared.area());
+                    one.union(other).area() - one.area() - other.area() + shared
+                };
+                if filled(&rect, &other) <= MAX_FILLED_BY_UNION || overlap.is_some() && *cuts == MAX_CUTS {
+                    rect = rect.union(&other);
+                } else if let Some(overlap) = overlap {
+                    *cuts += 1;
+                    let (small, large) = if rect.area() <= other.area() { (rect, other) } else { (other, rect) };
+                    let [columns, rows] = small.split_beside(&overlap);
+                    let split = if filled(&columns.1, &large) <= filled(&rows.1, &large) { columns } else { rows };
+                    left.extend(split.0.into_iter().filter(|end| end.left < end.right && end.top < end.bottom));
+                    rect = large.union(&split.1);
+                } else {
+                    from = index + 1;
+                    continue;
+                }
+                merged.swap_remove(index);
+                from = 0;
+            }
+            merged.push(rect);
+        }
     }
 }
 
@@ -4897,7 +5060,8 @@ mod tests {
                 },
                 Shown::Spinner { bounds, .. } => bounds.origin.x.0 += rng.random_range(-6..6) as f32 / 2.,
                 Shown::Image { tile, .. } => *tile = (*tile + 1) % 3,
-                Shown::Shape(_) | Shown::Frost(_) => {}
+                Shown::Frost(bounds) => bounds.origin.y.0 += rng.random_range(-6..6) as f32 / 2.,
+                Shown::Shape(_) => {}
                 Shown::Unbounded => {
                     shown.remove(index);
                 }
@@ -4944,6 +5108,9 @@ mod tests {
         let to_copy = to_copy.get_or_insert_default();
         let mut painted = PaintedLines::new();
         let mut scene = Scene::default();
+        if let Some(before) = before {
+            scene.number_clips_as(before);
+        }
         // What is clipped draws nothing past here.
         let mask = ContentMask { bounds: rebuilt_rect(4., 4., 150., 88.) };
         let color = |hue| crate::hsla(hue, 1., 0.5, 0.8);
@@ -5053,10 +5220,9 @@ mod tests {
                             transition: 0,
                             base_origin: bounds.origin,
                         };
-                        scene.rounded_clips.push(node);
-                        let parent = scene.rounded_clips.len() as u32;
-                        scene.rounded_clips.push(RoundedClipNode { corner_radii: Corners::default(), parent, ..node });
-                        scene.current_rounded_clip = parent + 1;
+                        let parent = scene.add_rounded_clip(node);
+                        scene.current_rounded_clip =
+                            scene.add_rounded_clip(RoundedClipNode { corner_radii: Corners::default(), parent, ..node });
                     }
                     if let Some(entry) = enters {
                         let transition = match entry {
@@ -5389,6 +5555,112 @@ mod tests {
         assert!(!scene.rebuilt_damage(old.content_id(), None, viewport, &mut damage));
     }
 
+    /// A window that scrolls code blocks between a sidebar and a panel, with a
+    /// line over all three.
+    fn scrolled_window(offset: f32, before: Option<&Scene>) -> Scene {
+        let mut scene = Scene::default();
+        if let Some(before) = before {
+            scene.number_clips_as(before);
+        }
+        let column = rebuilt_rect(300., 0., 400., 800.);
+        let clip = |bounds: Bounds<ScaledPixels>| RoundedClipNode {
+            bounds,
+            corner_radii: Corners::all(ScaledPixels(8.)),
+            base_origin: bounds.origin,
+            ..RoundedClipNode::default()
+        };
+        let card = |bounds, rounded_clip, mask| Quad {
+            bounds,
+            rounded_clip,
+            content_mask: ContentMask { bounds: mask },
+            background: crate::blue().into(),
+            ..Quad::default()
+        };
+        let window = rebuilt_rect(0., 0., 1000., 800.);
+        scene.insert_primitive(card(window, 0, window));
+        for block in -1..12 {
+            let bounds = rebuilt_rect(320., block as f32 * 300. - offset, 360., 200.);
+            if bounds.intersect(&column).is_empty() {
+                continue;
+            }
+            let rounded_clip = scene.add_rounded_clip(clip(bounds));
+            for line in 0..4 {
+                let text = rebuilt_rect(330., bounds.origin.y.0 + 20. + line as f32 * 40., 300., 20.);
+                scene.insert_primitive(card(text, rounded_clip, column));
+            }
+        }
+        let panel = rebuilt_rect(740., 40., 220., 700.);
+        let rounded_clip = scene.add_rounded_clip(clip(panel));
+        for row in 0..20 {
+            scene.insert_primitive(card(rebuilt_rect(750., 50. + row as f32 * 30., 200., 20.), rounded_clip, window));
+        }
+        // Above whatever is scrolled under it, so its order changes with that.
+        scene.insert_primitive(card(rebuilt_rect(0., 0., 1000., 2.), 0, window));
+        scene.finish();
+        scene.advance_time_animations();
+        scene
+    }
+
+    #[test]
+    fn a_code_block_scrolled_in_or_out_damages_only_its_column() {
+        let viewport = device_viewport(1000, 800);
+        let mut damage = Vec::new();
+        let mut before = scrolled_window(0., None);
+        let clips = |scene: &Scene| scene.painted_clips.iter().filter(|painted| **painted).count();
+        let (mut fewest, mut most, mut numbered) = (usize::MAX, 0, 0);
+        for step in 1..200 {
+            let mut scene = scrolled_window(step as f32 * 14., Some(&before));
+            scene.compare_static_quads(&before, viewport);
+            assert!(scene.rebuilt_damage(before.content_id(), before.last_advanced_at(), viewport, &mut damage), "step {step}");
+            // Beside the line, no more than is filled to have fewer rectangles.
+            let beside: i32 = damage
+                .iter()
+                .map(|rect| ((300 - rect.left().0).max(0) + (rect.right().0 - 700).max(0)) * rect.size.height.0)
+                .sum();
+            assert!(beside <= 1000 * 800 / 10, "step {step}: {beside} pixels beside the column in {damage:?}");
+            (fewest, most) = (fewest.min(clips(&scene)), most.max(clips(&scene)));
+            numbered = numbered.max(scene.rounded_clips.len());
+            before = scene;
+        }
+        assert!(fewest < most, "blocks came and went");
+        assert!(numbered <= 2 * most, "{numbered} numbers for {most} clips");
+    }
+
+    #[test]
+    fn merged_damage_covers_all_of_it_without_overlaps() {
+        use super::DamageRect;
+        use rand::{Rng, SeedableRng};
+        let area = |rects: &[DamageRect]| rects.iter().map(DamageRect::area).sum::<i64>();
+        let column = DamageRect { left: 300, top: 0, right: 700, bottom: 800 };
+        let line = DamageRect { left: 0, top: 0, right: 1000, bottom: 4 };
+        for rects in [vec![column, line], vec![line, column]] {
+            assert_eq!(area(&DamageRect::merge(rects)), column.area() + line.area() - 4 * 400);
+        }
+        for seed in 0..2000 {
+            let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
+            let rects: Vec<_> = (0..rng.random_range(1..30))
+                .map(|_| {
+                    let (left, top) = (rng.random_range(0..900), rng.random_range(0..700));
+                    let (width, height) = match rng.random_range(0..3) {
+                        0 => (rng.random_range(1..900), rng.random_range(1..6)),
+                        1 => (rng.random_range(1..6), rng.random_range(1..700)),
+                        _ => (rng.random_range(1..300), rng.random_range(1..300)),
+                    };
+                    DamageRect { left, top, right: left + width, bottom: top + height }
+                })
+                .collect();
+            let merged = DamageRect::merge(rects.clone());
+            assert!(merged.len() <= super::MAX_DAMAGE_RECTS, "seed {seed}");
+            for (index, one) in merged.iter().enumerate() {
+                assert!(merged[index + 1..].iter().all(|other| !one.intersects(other)), "seed {seed}: {merged:?}");
+            }
+            for rect in rects {
+                let covered: i64 = merged.iter().filter_map(|one| one.overlap(&rect)).map(|shared| shared.area()).sum();
+                assert_eq!(covered, rect.area(), "seed {seed}: {rect:?} in {merged:?}");
+            }
+        }
+    }
+
     /// What is left of two lists of glyphs without the bits they share at
     /// both ends is what comparing them one by one leaves.
     #[test]
@@ -5704,7 +5976,7 @@ mod tests {
         assert_eq!(source.rounded_clips[1].bounds.origin.y, ScaledPixels(10.));
 
         let mut replayed = Scene::default();
-        replayed.rounded_clips.push(outer);
+        replayed.rounded_clips.push(RoundedClipNode { corner_radii: Corners::all(ScaledPixels(4.)), ..outer });
         replayed.push_transition(sliding(started_at, 0));
         replayed.replay(0..source.len(), &source);
         replayed.finish();

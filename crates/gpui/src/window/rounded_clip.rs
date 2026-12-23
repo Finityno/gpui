@@ -53,14 +53,13 @@ impl Window {
             let parent = clip.parent.as_ref().map_or(0, |parent| insert(window, parent));
             let scale_factor = window.scale_factor();
             let bounds = clip.bounds.scale(scale_factor);
-            window.next_frame.scene.rounded_clips.push(RoundedClipNode {
+            window.next_frame.scene.add_rounded_clip(RoundedClipNode {
                 bounds,
                 corner_radii: clip.corners.map(|radius| radius.scale(scale_factor)),
                 parent,
                 transition: 0,
                 base_origin: bounds.origin,
-            });
-            window.next_frame.scene.rounded_clips.len() as u32
+            })
         }
         if self.invalidator.is_painting() {
             self.next_frame.scene.current_rounded_clip = clip.as_ref().map_or(0, |clip| insert(self, clip));
@@ -92,14 +91,14 @@ impl Window {
         if self.invalidator.is_painting() {
             let scale_factor = self.scale_factor();
             let device_bounds = bounds.scale(scale_factor);
-            self.next_frame.scene.rounded_clips.push(RoundedClipNode {
+            let scene = &mut self.next_frame.scene;
+            scene.current_rounded_clip = scene.add_rounded_clip(RoundedClipNode {
                 bounds: device_bounds,
                 corner_radii: corners.map(|radius| radius.scale(scale_factor)),
                 parent,
-                transition: self.next_frame.scene.current_transition(),
+                transition: scene.current_transition(),
                 base_origin: device_bounds.origin,
             });
-            self.next_frame.scene.current_rounded_clip = self.next_frame.scene.rounded_clips.len() as u32;
         }
         let result = self.with_content_mask(Some(crate::ContentMask { bounds }), draw);
         self.next_frame.scene.current_rounded_clip = parent;

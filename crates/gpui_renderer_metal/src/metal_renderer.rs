@@ -7551,8 +7551,6 @@ mod partial_present_tests {
             old = scene;
         }
         let mut pulse = pulsing_scene();
-        pulse.compare_static_quads(&old, SIZE);
-        assert!(!pulse.rebuilt_damage(old.content_id(), old.last_advanced_at(), SIZE, &mut renderer.damage_rects), "a blur came");
         pulse.advance_time_animations();
         let previous = target(&renderer);
         draw(&mut renderer, &pulse, &previous, None);
@@ -7565,6 +7563,129 @@ mod partial_present_tests {
         let partial = draw(&mut renderer, &again, &next, Some(&previous));
         let reference = target(&renderer);
         assert_eq!(partial, draw(&mut renderer, &again, &reference, None));
+        Ok(())
+    }
+
+    /// A frame drawn over the last one shows what a whole one does when a blur
+    /// came, went, moved, or changed what it does or what it is painted over.
+    #[test]
+    fn a_kept_frame_shows_every_change_of_a_blur() -> anyhow::Result<()> {
+        #[derive(Clone, Copy, PartialEq)]
+        struct Frost { x: f32, radius: f32, opacity: f32 }
+        let frosted = |x: f32, frost: Option<Frost>, beneath: usize| {
+            let mut scene = Scene::default();
+            scene.insert_primitive(quad(rect(0., 0., 96., 64.), gpui::blue()));
+            // Each one more beneath the blur gives it a later draw order.
+            for layer in 0..beneath {
+                let layer = layer as f32;
+                scene.insert_primitive(quad(rect(30. + layer, 30. + layer, 9., 9.), gpui::hsla(layer / 5., 1., 0.5, 0.5)));
+            }
+            scene.insert_primitive(quad(rect(x, 26., 9., 6.), gpui::white()));
+            if let Some(Frost { x, radius, opacity }) = frost {
+                let bounds = rect(x, 24., 30., 20.);
+                scene.push_layer(bounds);
+                scene.insert_backdrop_blur(BackdropBlur {
+                    order: 0, blur_radius: ScaledPixels(radius), saturation: 1.4, opacity, bounds,
+                    content_mask: ContentMask { bounds: rect(0., 0., 96., 64.) }, corner_radii: Corners::all(ScaledPixels(6.)),
+                });
+                scene.insert_primitive(quad(rect(x + 4., 28., 6., 6.), gpui::red()));
+                scene.pop_layer();
+            }
+            scene.finish();
+            scene.advance_time_animations();
+            scene
+        };
+        let mut renderer = MetalRenderer::new_headless(Arc::new(Mutex::new(InstanceBufferPool::default())))?;
+        renderer.update_intermediate_textures(SIZE)?;
+        let frost = Frost { x: 25.5, radius: 3., opacity: 1. };
+        let kept = target(&renderer);
+        let mut old = frosted(20., None, 1);
+        draw(&mut renderer, &old, &kept, None);
+        for (step, scene) in [
+            frosted(20., Some(frost), 1),
+            frosted(20., Some(frost), 3),
+            frosted(21., Some(frost), 2),
+            frosted(60., Some(Frost { radius: 6., ..frost }), 2),
+            frosted(60., Some(Frost { opacity: 0.5, ..frost }), 2),
+            frosted(30., Some(Frost { x: 40., ..frost }), 4),
+            frosted(30., None, 4),
+        ].into_iter().enumerate() {
+            let mut scene = scene;
+            scene.compare_static_quads(&old, SIZE);
+            assert!(scene.rebuilt_damage(old.content_id(), old.last_advanced_at(), SIZE, &mut renderer.damage_rects), "step {step}");
+            assert!(!renderer.damage_rects.is_empty(), "step {step}");
+            let partial = draw_kept(&mut renderer, &scene, &kept);
+            let reference = target(&renderer);
+            assert!(partial == draw(&mut renderer, &scene, &reference, None), "step {step}");
+            old = scene;
+        }
+        Ok(())
+    }
+
+    /// Code blocks scroll between two other columns, under a line across all
+    /// three and a frosted bar, and each frame drawn over the last one shows
+    /// what a whole one does.
+    #[test]
+    fn a_kept_frame_shows_what_scrolled_in_and_out() -> anyhow::Result<()> {
+        let window = ContentMask { bounds: rect(0., 0., 96., 64.) };
+        let scrolled = |offset: f32| {
+            let mut scene = Scene::default();
+            let mut block = |scene: &mut Scene, bounds: Bounds<ScaledPixels>, mask: Bounds<ScaledPixels>, hue: f32| {
+                scene.rounded_clips.push(gpui::RoundedClipNode {
+                    bounds, corner_radii: Corners::all(ScaledPixels(4.)), base_origin: bounds.origin, ..Default::default()
+                });
+                let rounded_clip = scene.rounded_clips.len() as u32;
+                for line in 0..2 {
+                    let (x, y) = (bounds.left().0, bounds.top().0 + line as f32 * 5.);
+                    scene.insert_primitive(Quad {
+                        rounded_clip, content_mask: ContentMask { bounds: mask },
+                        ..quad(rect(x, y, bounds.size.width.0 - 3. * line as f32, 4.), gpui::hsla(hue, 1., 0.5, 0.7))
+                    });
+                }
+            };
+            scene.insert_primitive(quad(window.bounds, gpui::blue()));
+            block(&mut scene, rect(2., 6., 20., 10.), window.bounds, 0.1);
+            for index in 0..12 {
+                let bounds = rect(32., index as f32 * 14. - offset, 24., 10.);
+                let column = rect(30., 0., 28., 64.);
+                if bounds.intersects(&column) {
+                    block(&mut scene, bounds, column, index as f32 / 12.);
+                }
+            }
+            block(&mut scene, rect(70., 20., 20., 10.), window.bounds, 0.6);
+            scene.insert_primitive(quad(rect(0., 0., 96., 1.), gpui::white()));
+            let bar = rect(34., 50., 20., 10.);
+            scene.push_layer(bar);
+            scene.insert_backdrop_blur(BackdropBlur {
+                order: 0, blur_radius: ScaledPixels(3.), saturation: 1.4, opacity: 1., bounds: bar,
+                content_mask: window, corner_radii: Corners::all(ScaledPixels(4.)),
+            });
+            scene.insert_primitive(quad(rect(36., 52., 6., 4.), gpui::red()));
+            scene.pop_layer();
+            scene.finish();
+            scene.advance_time_animations();
+            scene
+        };
+        let mut renderer = MetalRenderer::new_headless(Arc::new(Mutex::new(InstanceBufferPool::default())))?;
+        renderer.update_intermediate_textures(SIZE)?;
+        let kept = target(&renderer);
+        let mut old = scrolled(0.);
+        draw(&mut renderer, &old, &kept, None);
+        let mut kept_frames = 0;
+        for step in 1..80 {
+            let mut scene = scrolled(step as f32 * 1.25);
+            scene.compare_static_quads(&old, SIZE);
+            let partial = if scene.rebuilt_damage(old.content_id(), old.last_advanced_at(), SIZE, &mut renderer.damage_rects) {
+                kept_frames += 1;
+                draw_kept(&mut renderer, &scene, &kept)
+            } else {
+                draw(&mut renderer, &scene, &kept, None)
+            };
+            let reference = target(&renderer);
+            assert!(partial == draw(&mut renderer, &scene, &reference, None), "step {step}");
+            old = scene;
+        }
+        assert!(kept_frames > 40, "only {kept_frames} frames kept what did not change");
         Ok(())
     }
 
