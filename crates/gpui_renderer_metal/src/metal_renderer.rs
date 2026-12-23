@@ -106,6 +106,10 @@ const BACKDROP_SCRATCH_SHRINK_AFTER_USES: u32 = 120;
 /// surface animating its size reuses one pair instead of allocating a pair
 /// for every frame's size.
 const BACKDROP_SCRATCH_GRANULE: usize = 32;
+/// A blur over more than one part in this many of the window interrupts the
+/// frame's pass: drawing what lies beneath it twice takes up what that saves,
+/// measured as a tenth of the frame up to here and nothing at three quarters.
+const MAX_BLUR_FIRST_SHARE_DENOMINATOR: i64 = 4;
 /// Half floats, so the three passes a blur makes through the scratch do not
 /// each round to eight bits; measured, eight-bit scratch doubled the share
 /// of channels a step or more off an exact gaussian.
@@ -120,6 +124,9 @@ const BACKDROP_BLUR_MAX_RADIUS: u32 = 255;
 /// The buffer slot the rounded clip node table is bound at, in every
 /// pipeline that reads it; see `shaders.metal`.
 const ROUNDED_CLIPS_BUFFER_INDEX: usize = 15;
+/// Where in the window the texture being drawn into starts, for the fragment
+/// shaders; see `shaders.metal`.
+const TARGET_ORIGIN_BUFFER_INDEX: usize = 16;
 
 const MAX_INSTANCE_BUFFER_SIZE: usize = 256 * 1024 * 1024;
 // A drawable may be reused while Metal's completion callbacks are delayed.
@@ -377,6 +384,11 @@ pub struct MetalRenderer {
     /// The downsampled textures every backdrop blur of a frame passes
     /// through in turn, sized to the largest; see [`BackdropScratch`].
     backdrop_scratch: Option<BackdropScratch>,
+    /// What lies beneath a frame's only blur; see [`Self::draw_beneath`].
+    beneath_blur: Option<BeneathBlur>,
+    /// Has an only blur go first or not whatever its size.
+    #[cfg(test)]
+    blurs_first_override: Option<bool>,
     /// Frames drawn since the scratch was last used; once it reaches
     /// [`BACKDROP_SCRATCH_IDLE_FRAMES`] the scratch goes.
     backdrop_idle_frames: u32,
@@ -484,6 +496,19 @@ impl BackdropScratch {
     fn allocated_bytes(&self) -> u64 {
         (self.primary.allocatedSize() + self.secondary.allocatedSize()) as u64
     }
+}
+
+/// What a frame draws beneath its only blur, at the window's scale, for the
+/// blur to read; see [`MetalRenderer::draw_beneath`].
+struct BeneathBlur {
+    color: MetalTexture,
+    depth: MetalTexture,
+}
+
+/// A blurred backdrop, and how to find a pixel's place in it.
+struct BlurredBackdrop {
+    pass: BackdropBlurPass,
+    texture: MetalTexture,
 }
 
 /// Per-pass parameters shared by the blur passes and the composite.
@@ -1001,7 +1026,8 @@ impl MetalRenderer {
         let backdrop = self
             .backdrop_scratch
             .as_ref()
-            .map_or(0, BackdropScratch::allocated_bytes);
+            .map_or(0, BackdropScratch::allocated_bytes)
+            + self.beneath_blur.as_ref().map_or(0, |beneath| beneath.color.allocatedSize() as u64);
         self.render_memory
             .publish(RenderMemoryGauge::BackdropTextures, backdrop);
         gpui::record_device_allocated_bytes(self.device.currentAllocatedSize() as u64);
@@ -1146,6 +1172,9 @@ impl MetalRenderer {
             backdrop_blur_horizontal_pipeline_state,
             backdrop_blur_vertical_pipeline_state,
             backdrop_scratch: None,
+            beneath_blur: None,
+            #[cfg(test)]
+            blurs_first_override: None,
             backdrop_idle_frames: 0,
             backdrop_oversized_uses: 0,
             #[cfg(test)]
@@ -1367,6 +1396,7 @@ impl MetalRenderer {
         self.intermediate_textures_released = true;
         self.depth_texture = None;
         self.backdrop_scratch = None;
+        self.beneath_blur = None;
         self.publish_depth_memory();
     }
 
@@ -1423,6 +1453,7 @@ impl MetalRenderer {
         self.backdrop_idle_frames = self.backdrop_idle_frames.saturating_add(1);
         if self.backdrop_idle_frames > BACKDROP_SCRATCH_IDLE_FRAMES {
             self.backdrop_scratch = None;
+            self.beneath_blur = None;
             self.backdrop_oversized_uses = 0;
         }
     }
@@ -1480,46 +1511,34 @@ impl MetalRenderer {
         Ok((scratch.primary.clone(), scratch.secondary.clone()))
     }
 
-    /// Runs `blur` between two batches: ends `command_encoder`, blurs the
-    /// region beneath the blur's rect out of `texture` into the scratch (a
-    /// downsample, a horizontal and a vertical pass), and returns a resumed encoder that has
-    /// composited the result inside the blur's rounded rect. A blur that is
-    /// entirely clipped keeps the encoder it was given.
-    #[allow(clippy::too_many_arguments)]
-    fn draw_backdrop_blur(
-        &mut self,
-        blur: &BackdropBlur,
-        command_buffer: &CommandBufferRef,
-        command_encoder: MetalRenderEncoder,
-        texture: &TextureRef,
-        depth_texture: &TextureRef,
-        store_depth: bool,
-        rounded_clips: &BufferRegion,
-        writer: &mut InstanceBufferWriter,
-        viewport_size: Size<DevicePixels>,
-        depth: f64,
-    ) -> Result<MetalRenderEncoder> {
-        let sigma = blur.blur_radius.0.max(0.5);
+    /// Where on `texture` `blur` shows, if anywhere.
+    fn backdrop_region(&self, blur: &BackdropBlur, texture: &TextureRef) -> Option<Bounds<DevicePixels>> {
         // Only what lies under the surface is sampled, and the gaussian clamps
         // at the region's edges. Sampling the surroundings too would carry
         // whatever borders the surface (a line of text, a lighter panel) in
         // across its edge as a pale band just inside the outline.
         let visible = blur.bounds.intersect(&blur.content_mask.bounds);
-        let texture_width = texture.width() as i64;
-        let texture_height = texture.height() as i64;
-        let left = (visible.origin.x.0.floor() as i64).max(0);
-        let top = (visible.origin.y.0.floor() as i64).max(0);
-        let right = ((visible.origin.x.0 + visible.size.width.0).ceil() as i64).min(texture_width);
-        let bottom =
-            ((visible.origin.y.0 + visible.size.height.0).ceil() as i64).min(texture_height);
-        if right <= left || bottom <= top {
-            return Ok(command_encoder);
-        }
-        let Some(composite) = self.backdrop_blurs_pipeline_state.clone() else {
-            return Ok(command_encoder);
-        };
-        let width = (right - left) as usize;
-        let height = (bottom - top) as usize;
+        let left = (visible.origin.x.0.floor() as i32).max(0);
+        let top = (visible.origin.y.0.floor() as i32).max(0);
+        let right = ((visible.origin.x.0 + visible.size.width.0).ceil() as i32).min(texture.width() as i32);
+        let bottom = ((visible.origin.y.0 + visible.size.height.0).ceil() as i32).min(texture.height() as i32);
+        (right > left && bottom > top && self.backdrop_blurs_pipeline_state.is_some()).then(|| Bounds {
+            origin: point(DevicePixels(left), DevicePixels(top)),
+            size: size(DevicePixels(right - left), DevicePixels(bottom - top)),
+        })
+    }
+
+    /// Blurs what `texture` holds in `region` into the scratch, in a downsample,
+    /// a horizontal and a vertical pass, for [`Self::composite_backdrop_blur`].
+    fn blur_backdrop(
+        &mut self,
+        blur: &BackdropBlur,
+        region: Bounds<DevicePixels>,
+        command_buffer: &CommandBufferRef,
+        texture: &TextureRef,
+    ) -> Result<BlurredBackdrop> {
+        let sigma = blur.blur_radius.0.max(0.5);
+        let (width, height) = (region.size.width.0 as usize, region.size.height.0 as usize);
         #[cfg(test)]
         let downsample = self
             .backdrop_downsample_override
@@ -1529,24 +1548,16 @@ impl MetalRenderer {
         // A block per `downsample` pixels, plus a pad of edge pixels each side.
         let scratch_width = width.div_ceil(downsample as usize) + 2;
         let scratch_height = height.div_ceil(downsample as usize) + 2;
-        let (primary, secondary) = match self.backdrop_scratch(scratch_width, scratch_height) {
-            Ok(scratch) => scratch,
-            Err(error) => {
-                command_encoder.endEncoding();
-                return Err(error);
-            }
-        };
-
+        let (primary, secondary) = self.backdrop_scratch(scratch_width, scratch_height)?;
         let taps = gaussian_taps(sigma / downsample as f32);
         let pass = BackdropBlurPass {
-            source_origin: point(left as f32, top as f32),
+            source_origin: window_origin(&region),
             source_size: point(width as f32, height as f32),
             scratch_size: point(scratch_width as f32, scratch_height as f32),
             downsample: downsample as f32,
             taps: taps.len() as u32 - 1,
         };
 
-        command_encoder.endEncoding();
         for (pipeline_state, source, target) in [
             (
                 &self.backdrop_blur_downsample_pipeline_state,
@@ -1592,56 +1603,54 @@ impl MetalRenderer {
             draw_unit_instances(&encoder, 0..1);
             encoder.endEncoding();
         }
+        Ok(BlurredBackdrop { pass, texture: primary })
+    }
 
-        let command_encoder = new_command_encoder_for_texture(
-            command_buffer,
-            texture,
-            depth_texture,
-            store_depth,
-            viewport_size,
-            None,
-        )?;
-        bind_rounded_clips(&command_encoder, rounded_clips);
+    /// Draws `backdrop` inside the rounded rect of `blur`, at `depth`.
+    fn composite_backdrop_blur(
+        &self,
+        blur: &BackdropBlur,
+        backdrop: &BlurredBackdrop,
+        command_encoder: &RenderEncoderRef,
+        writer: &mut InstanceBufferWriter,
+        viewport_size: Size<DevicePixels>,
+        depth: f64,
+    ) -> Result<()> {
+        let composite = self.backdrop_blurs_pipeline_state.as_ref().context("missing backdrop blur pipeline")?;
+        let BlurredBackdrop { pass, texture: primary } = backdrop;
         command_encoder.setDepthStencilState(Some(&self.depth_test_state));
-        set_viewport(&command_encoder, viewport_size, depth, depth);
-
-        let blurs = match writer.write(slice::from_ref(blur)) {
-            Ok(blurs) => blurs,
-            Err(error) => {
-                command_encoder.endEncoding();
-                return Err(error);
-            }
-        };
-        command_encoder.setRenderPipelineState(&composite);
+        set_viewport(command_encoder, viewport_size, depth, depth);
+        let blurs = writer.write(slice::from_ref(blur))?;
+        command_encoder.setRenderPipelineState(composite);
         set_vertex_buffer(
-            &command_encoder,
+            command_encoder,
             BackdropBlurInputIndex::Blurs as usize,
             &blurs.buffer,
             blurs.offset,
         );
         set_vertex_value(
-            &command_encoder,
+            command_encoder,
             BackdropBlurInputIndex::ViewportSize as usize,
             &viewport_size,
         );
         set_fragment_buffer(
-            &command_encoder,
+            command_encoder,
             BackdropBlurInputIndex::Blurs as usize,
             &blurs.buffer,
             blurs.offset,
         );
         set_fragment_value(
-            &command_encoder,
+            command_encoder,
             BackdropBlurInputIndex::Pass as usize,
-            &pass,
+            pass,
         );
         set_fragment_texture(
-            &command_encoder,
+            command_encoder,
             BackdropBlurInputIndex::Blurred as usize,
-            &primary,
+            primary,
         );
-        draw_unit_instances(&command_encoder, 0..1);
-        Ok(command_encoder)
+        draw_unit_instances(command_encoder, 0..1);
+        Ok(())
     }
 
     /// Keeps what is drawn next out of `gaps`, whose colour stays as it is.
@@ -2407,7 +2416,8 @@ impl MetalRenderer {
         let backdrop_bytes = self
             .backdrop_scratch
             .as_ref()
-            .map_or(0, BackdropScratch::allocated_bytes);
+            .map_or(0, BackdropScratch::allocated_bytes)
+            + self.beneath_blur.as_ref().map_or(0, |beneath| beneath.color.allocatedSize() as u64);
         const MB: u64 = 1024 * 1024;
         log::info!(
             "[gpu-stats] device_allocated={}MB atlas_monochrome={}MB atlas_polychrome={}MB \
@@ -2798,6 +2808,22 @@ impl MetalRenderer {
         }
         let alpha = if self.opaque { 1. } else { 0. };
 
+        // Blurred before the frame's pass, which it would interrupt: that has
+        // every tile of the window written out and read back, and what a kept
+        // frame keeps sealed again.
+        let blurred_first = match self.blurred_first(scene, damage.as_deref(), texture, viewport_size) {
+            Some((blur, region)) => {
+                let beneath = self.draw_beneath(
+                    blur.order, region, scene, instances, &command_buffer, viewport_size, alpha, surface_textures,
+                )?;
+                let within = Bounds { origin: Point::default(), size: region.size };
+                let mut backdrop = self.blur_backdrop(blur, within, &command_buffer, &beneath)?;
+                backdrop.pass.source_origin = window_origin(&region);
+                Some(backdrop)
+            }
+            None => None,
+        };
+
         // Render damaged pixels from the same clear colour as a full frame.
         let mut command_encoder = new_command_encoder(
             &command_buffer,
@@ -2823,7 +2849,7 @@ impl MetalRenderer {
             set_fragment_value(&command_encoder, 0, &[0f32, 0., 0., alpha as f32]);
             draw_rects(&command_encoder, &self.clear_damage_pipeline, damage, viewport_size);
         }
-        bind_rounded_clips(&command_encoder, &instances.rounded_clips);
+        bind_rounded_clips(&command_encoder, &instances.rounded_clips, Point::default());
 
         // Seal the gaps with the previous colour at depth 1. Every scene
         // pipeline tests strictly Greater, even when quad_depth saturates,
@@ -2943,18 +2969,30 @@ impl MetalRenderer {
                     if self.attribution_skips & ATTRIBUTED_BACKDROP_BLURS != 0 {
                         continue;
                     }
-                    command_encoder = self.draw_backdrop_blur(
-                        blur,
+                    let depth = quad_depth(quad_cursor) as f64;
+                    if let Some(backdrop) = &blurred_first {
+                        if let Err(error) = self.composite_backdrop_blur(blur, backdrop, &command_encoder, writer, viewport_size, depth) {
+                            command_encoder.endEncoding();
+                            return Err(error);
+                        }
+                        continue;
+                    }
+                    let Some(region) = self.backdrop_region(blur, texture) else { continue };
+                    command_encoder.endEncoding();
+                    let backdrop = self.blur_backdrop(blur, region, &command_buffer, texture)?;
+                    command_encoder = new_command_encoder_for_texture(
                         &command_buffer,
-                        command_encoder,
                         texture,
                         &depth_texture,
                         store_depth,
-                        &instances.rounded_clips,
-                        writer,
                         viewport_size,
-                        quad_depth(quad_cursor) as f64,
+                        None,
                     )?;
+                    bind_rounded_clips(&command_encoder, &instances.rounded_clips, Point::default());
+                    if let Err(error) = self.composite_backdrop_blur(blur, &backdrop, &command_encoder, writer, viewport_size, depth) {
+                        command_encoder.endEncoding();
+                        return Err(error);
+                    }
                     if joined.is_some() && !store_depth {
                         self.seal(&command_encoder, &gaps, viewport_size);
                         command_encoder.setDepthStencilState(Some(&self.depth_test_state));
@@ -2966,110 +3004,19 @@ impl MetalRenderer {
                 let Some(batch) = batch else {
                     break;
                 };
-                // Quads carry their own depth. Every other batch is flattened onto
-                // the depth of the quad cursor by collapsing the viewport's depth
-                // range onto a single value.
-                let batch_depth = quad_depth(quad_cursor) as f64;
-                if matches!(batch, PrimitiveBatch::Quads { .. }) {
-                    set_viewport(&command_encoder, viewport_size, 0., 1.);
-                } else {
-                    set_viewport(&command_encoder, viewport_size, batch_depth, batch_depth);
-                }
-                if self.attribution_skips & attributed_kind(&batch) != 0 {
-                    match &batch {
-                        PrimitiveBatch::Quads { range, .. } => quad_cursor += range.len() as u32,
-                        PrimitiveBatch::Paths(range) => {
-                            path_tile_cursor += path_tile_count(scene, range);
-                        }
-                        _ => {}
-                    }
-                    continue;
-                }
-
-                match batch {
-                    PrimitiveBatch::Shadows(range) => {
-                        self.draw_shadows(range, instances, viewport_size, &command_encoder)
-                    }
-                    PrimitiveBatch::Quads {
-                        range,
-                        blended_range,
-                    } => {
-                        quad_cursor += range.len() as u32;
-                        // Paint runs of consecutive quads that share the same glass
-                        // flag, so glass-content quads use the alpha-preserving
-                        // pipeline while ordinary quads use the standard one.
-                        // Splitting by run keeps draw order intact.
-                        let mut start = blended_range.start;
-                        while start < blended_range.end {
-                            let is_glass = blended_quad_is_glass(scene, start);
-                            let mut end = start + 1;
-                            while end < blended_range.end
-                                && blended_quad_is_glass(scene, end) == is_glass
-                            {
-                                end += 1;
-                            }
-
-                            let pipeline = if is_glass {
-                                &self.quads_glass_pipeline_state
-                            } else {
-                                &self.quads_pipeline_state
-                            };
-                            self.draw_quads(
-                                pipeline,
-                                start..end,
-                                instances,
-                                viewport_size,
-                                &command_encoder,
-                            );
-                            start = end;
-                        }
-                    }
-                    PrimitiveBatch::Paths(range) => {
-                        let tiles_start = path_tile_cursor;
-                        path_tile_cursor += path_tile_count(scene, &range);
-                        self.draw_path_tiles(
-                            tiles_start..path_tile_cursor,
-                            instances,
-                            viewport_size,
-                            &command_encoder,
-                        )
-                    }
-                    PrimitiveBatch::Underlines(range) => {
-                        self.draw_underlines(range, instances, viewport_size, &command_encoder)
-                    }
-                    PrimitiveBatch::MonochromeSprites { texture_id, range } => self
-                        .draw_monochrome_sprites(
-                            texture_id,
-                            range,
-                            instances,
-                            viewport_size,
-                            &command_encoder,
-                        ),
-                    PrimitiveBatch::PolychromeSprites { texture_id, range } => self
-                        .draw_polychrome_sprites(
-                            texture_id,
-                            range,
-                            instances,
-                            viewport_size,
-                            &command_encoder,
-                        ),
-                    PrimitiveBatch::Surfaces(range) => {
-                        if let Err(error) = self.draw_surfaces(
-                            &scene.surfaces[range.clone()],
-                            range.start,
-                            instances,
-                            viewport_size,
-                            &command_encoder,
-                            surface_textures,
-                        ) {
-                            command_encoder.endEncoding();
-                            return Err(error);
-                        }
-                    }
-                    PrimitiveBatch::SubpixelSprites { .. } => {
-                        command_encoder.endEncoding();
-                        anyhow::bail!("subpixel sprites are not rendered by Metal");
-                    }
+                if let Err(error) = self.draw_batch(
+                    batch,
+                    scene,
+                    instances,
+                    viewport_size,
+                    Point::default(),
+                    &mut quad_cursor,
+                    &mut path_tile_cursor,
+                    &command_encoder,
+                    surface_textures,
+                ) {
+                    command_encoder.endEncoding();
+                    return Err(error);
                 }
             }
         }
@@ -3095,6 +3042,262 @@ impl MetalRenderer {
         }
 
         Ok(command_buffer)
+    }
+
+    /// The blur to blur before the frame's pass begins, and where: the only
+    /// one, if it is drawn, so that nothing it reads is itself frosted.
+    fn blurred_first<'a>(
+        &self,
+        scene: &'a Scene,
+        damage: Option<&[Bounds<DevicePixels>]>,
+        texture: &TextureRef,
+        viewport_size: Size<DevicePixels>,
+    ) -> Option<(&'a BackdropBlur, Bounds<DevicePixels>)> {
+        let [blur] = scene.backdrop_blurs.as_slice() else { return None };
+        // Going on with a pass costs little where the window is not drawn in
+        // tiles. Video and what a native view shows through are drawn once.
+        if !self.is_apple_gpu || self.attributing || !scene.native_views.is_empty() || !scene.surfaces.is_empty() {
+            return None;
+        }
+        if damage.is_some_and(|rects| !rects.iter().any(|rect| scissor_reaches_blur(&scissor_rect(rect), blur))) {
+            return None;
+        }
+        let region = self.backdrop_region(blur, texture)?;
+        let area = |size: Size<DevicePixels>| i64::from(size.width.0) * i64::from(size.height.0);
+        let pays = area(region.size) * MAX_BLUR_FIRST_SHARE_DENOMINATOR <= area(viewport_size);
+        #[cfg(test)]
+        let pays = self.blurs_first_override.unwrap_or(pays);
+        pays.then_some((blur, region))
+    }
+
+    /// Draws what the frame has in `region` beneath draw order `order` into a
+    /// texture that starts at the region's corner.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_beneath(
+        &mut self,
+        order: u32,
+        region: Bounds<DevicePixels>,
+        scene: &Scene,
+        instances: &FrameInstances,
+        command_buffer: &CommandBufferRef,
+        viewport_size: Size<DevicePixels>,
+        alpha: f64,
+        surface_textures: &mut Vec<CFRetained<CVMetalTexture>>,
+    ) -> Result<MetalTexture> {
+        let (width, height) = (region.size.width.0 as usize, region.size.height.0 as usize);
+        let (color, depth) = self.beneath_blur(width, height)?;
+        let descriptor = MTLRenderPassDescriptor::new();
+        descriptor.setRenderTargetWidth(width);
+        descriptor.setRenderTargetHeight(height);
+        // SAFETY: Index zero is within the render pass's color attachment array.
+        let color_attachment = unsafe { descriptor.colorAttachments().objectAtIndexedSubscript(0) };
+        color_attachment.setTexture(Some(&color));
+        color_attachment.setLoadAction(MTLLoadAction::Clear);
+        color_attachment.setClearColor(MTLClearColor { red: 0., green: 0., blue: 0., alpha });
+        color_attachment.setStoreAction(MTLStoreAction::Store);
+        let depth_attachment = descriptor.depthAttachment();
+        depth_attachment.setTexture(Some(&depth));
+        depth_attachment.setLoadAction(MTLLoadAction::Clear);
+        depth_attachment.setClearDepth(0.0);
+        depth_attachment.setStoreAction(MTLStoreAction::DontCare);
+        let command_encoder = command_buffer
+            .renderCommandEncoderWithDescriptor(&descriptor)
+            .context("creating render command encoder beneath a blur")?;
+
+        let target_origin = window_origin(&region);
+        bind_rounded_clips(&command_encoder, &instances.rounded_clips, target_origin);
+        set_viewport_at(&command_encoder, target_origin, viewport_size, 0., 1.);
+        command_encoder.setDepthStencilState(Some(&self.depth_write_state));
+        // All beneath the blur: no other quad takes the prepass.
+        let opaque_quad_indices = scene.blended_quad_indices.len()
+            ..scene.blended_quad_indices.len() + scene.opaque_quad_indices.len();
+        self.draw_quads(
+            &self.opaque_quads_pipeline_state,
+            opaque_quad_indices,
+            instances,
+            viewport_size,
+            &command_encoder,
+        );
+        command_encoder.setDepthStencilState(Some(&self.depth_test_state));
+        let (mut quad_cursor, mut path_tile_cursor) = (0, 0);
+        let mut drawn = Ok(());
+        for batch in scene.batches().take_while(|batch| scene.batch_order(batch) < order) {
+            if !batch_may_reach(&batch, scene, &region) {
+                if let PrimitiveBatch::Quads { range, .. } = &batch {
+                    quad_cursor += range.len() as u32;
+                }
+                continue;
+            }
+            drawn = self.draw_batch(
+                batch,
+                scene,
+                instances,
+                viewport_size,
+                target_origin,
+                &mut quad_cursor,
+                &mut path_tile_cursor,
+                &command_encoder,
+                surface_textures,
+            );
+            if drawn.is_err() {
+                break;
+            }
+        }
+        command_encoder.endEncoding();
+        drawn.map(|()| color)
+    }
+
+    /// The color and depth textures to draw at least `width` x `height` pixels
+    /// beneath a blur in: the ones held, unless they are too small or by far
+    /// too large. They go when the blur's scratch does.
+    fn beneath_blur(&mut self, width: usize, height: usize) -> Result<(MetalTexture, MetalTexture)> {
+        let fits = |held: &BeneathBlur| {
+            held.color.width() >= width
+                && held.color.height() >= height
+                && held.color.width() * held.color.height() <= width * height * BACKDROP_SCRATCH_OVERSIZE_FACTOR
+                    + BACKDROP_SCRATCH_GRANULE * BACKDROP_SCRATCH_GRANULE
+        };
+        if !self.beneath_blur.as_ref().is_some_and(fits) {
+            let granule = |extent: usize| extent.next_multiple_of(2 * BACKDROP_SCRATCH_GRANULE);
+            let (width, height) = (granule(width), granule(height));
+            let color = texture_descriptor(
+                width,
+                height,
+                MTLPixelFormat::BGRA8Unorm,
+                MTLStorageMode::Private,
+                MTLTextureUsage::ShaderRead | MTLTextureUsage::RenderTarget,
+            );
+            let depth =
+                texture_descriptor(width, height, DEPTH_FORMAT, MTLStorageMode::Memoryless, MTLTextureUsage::RenderTarget);
+            self.beneath_blur = Some(BeneathBlur {
+                color: new_texture(&self.device, &color, "beneath blur")?,
+                depth: new_texture(&self.device, &depth, "depth beneath blur")?,
+            });
+            self.publish_depth_memory();
+        }
+        let held = self.beneath_blur.as_ref().context("missing texture beneath a blur")?;
+        Ok((held.color.clone(), held.depth.clone()))
+    }
+
+    /// Draws one batch of `scene`; `quad_cursor` and `path_tile_cursor` are how
+    /// many quads and path tiles the batches before it had.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_batch(
+        &mut self,
+        batch: PrimitiveBatch,
+        scene: &Scene,
+        instances: &FrameInstances,
+        viewport_size: Size<DevicePixels>,
+        target_origin: Point<f32>,
+        quad_cursor: &mut u32,
+        path_tile_cursor: &mut usize,
+        command_encoder: &RenderEncoderRef,
+        surface_textures: &mut Vec<CFRetained<CVMetalTexture>>,
+    ) -> Result<()> {
+        // Quads carry their own depth. Every other batch is flattened onto
+        // the depth of the quad cursor by collapsing the viewport's depth
+        // range onto a single value.
+        let batch_depth = quad_depth(*quad_cursor) as f64;
+        if matches!(batch, PrimitiveBatch::Quads { .. }) {
+            set_viewport_at(command_encoder, target_origin, viewport_size, 0., 1.);
+        } else {
+            set_viewport_at(command_encoder, target_origin, viewport_size, batch_depth, batch_depth);
+        }
+        if self.attribution_skips & attributed_kind(&batch) != 0 {
+            match &batch {
+                PrimitiveBatch::Quads { range, .. } => *quad_cursor += range.len() as u32,
+                PrimitiveBatch::Paths(range) => {
+                    *path_tile_cursor += path_tile_count(scene, range);
+                }
+                _ => {}
+            }
+            return Ok(());
+        }
+
+        match batch {
+            PrimitiveBatch::Shadows(range) => {
+                self.draw_shadows(range, instances, viewport_size, command_encoder)
+            }
+            PrimitiveBatch::Quads {
+                range,
+                blended_range,
+            } => {
+                *quad_cursor += range.len() as u32;
+                // Paint runs of consecutive quads that share the same glass
+                // flag, so glass-content quads use the alpha-preserving
+                // pipeline while ordinary quads use the standard one.
+                // Splitting by run keeps draw order intact.
+                let mut start = blended_range.start;
+                while start < blended_range.end {
+                    let is_glass = blended_quad_is_glass(scene, start);
+                    let mut end = start + 1;
+                    while end < blended_range.end
+                        && blended_quad_is_glass(scene, end) == is_glass
+                    {
+                        end += 1;
+                    }
+
+                    let pipeline = if is_glass {
+                        &self.quads_glass_pipeline_state
+                    } else {
+                        &self.quads_pipeline_state
+                    };
+                    self.draw_quads(
+                        pipeline,
+                        start..end,
+                        instances,
+                        viewport_size,
+                        command_encoder,
+                    );
+                    start = end;
+                }
+            }
+            PrimitiveBatch::Paths(range) => {
+                let tiles_start = *path_tile_cursor;
+                *path_tile_cursor += path_tile_count(scene, &range);
+                self.draw_path_tiles(
+                    tiles_start..*path_tile_cursor,
+                    instances,
+                    viewport_size,
+                    command_encoder,
+                )
+            }
+            PrimitiveBatch::Underlines(range) => {
+                self.draw_underlines(range, instances, viewport_size, command_encoder)
+            }
+            PrimitiveBatch::MonochromeSprites { texture_id, range } => self
+                .draw_monochrome_sprites(
+                    texture_id,
+                    range,
+                    instances,
+                    viewport_size,
+                    command_encoder,
+                ),
+            PrimitiveBatch::PolychromeSprites { texture_id, range } => self
+                .draw_polychrome_sprites(
+                    texture_id,
+                    range,
+                    instances,
+                    viewport_size,
+                    command_encoder,
+                ),
+            PrimitiveBatch::Surfaces(range) => {
+                if let Err(error) = self.draw_surfaces(
+                    &scene.surfaces[range.clone()],
+                    range.start,
+                    instances,
+                    viewport_size,
+                    command_encoder,
+                    surface_textures,
+                ) {
+                    return Err(error);
+                }
+            }
+            PrimitiveBatch::SubpixelSprites { .. } => {
+                anyhow::bail!("subpixel sprites are not rendered by Metal");
+            }
+        }
+        Ok(())
     }
 
     /// Erases the rects of `native_views`, so the platform views beneath
@@ -4027,9 +4230,19 @@ fn set_viewport(
     near_depth: f64,
     far_depth: f64,
 ) {
+    set_viewport_at(command_encoder, point(0., 0.), viewport_size, near_depth, far_depth)
+}
+
+fn set_viewport_at(
+    command_encoder: &RenderEncoderRef,
+    target_origin: Point<f32>,
+    viewport_size: Size<DevicePixels>,
+    near_depth: f64,
+    far_depth: f64,
+) {
     command_encoder.setViewport(MTLViewport {
-        originX: 0.0,
-        originY: 0.0,
+        originX: -target_origin.x as f64,
+        originY: -target_origin.y as f64,
         width: i32::from(viewport_size.width) as f64,
         height: i32::from(viewport_size.height) as f64,
         znear: near_depth,
@@ -4037,8 +4250,9 @@ fn set_viewport(
     });
 }
 
-/// Binds the frame's rounded clip node table for both shader stages.
-fn bind_rounded_clips(command_encoder: &RenderEncoderRef, rounded_clips: &BufferRegion) {
+/// Binds the frame's rounded clip node table for both shader stages, and for
+/// fragments where in the window the texture they are drawn into starts.
+fn bind_rounded_clips(command_encoder: &RenderEncoderRef, rounded_clips: &BufferRegion, target_origin: Point<f32>) {
     set_fragment_buffer(
         command_encoder,
         ROUNDED_CLIPS_BUFFER_INDEX,
@@ -4051,6 +4265,11 @@ fn bind_rounded_clips(command_encoder: &RenderEncoderRef, rounded_clips: &Buffer
         &rounded_clips.buffer,
         rounded_clips.offset,
     );
+    set_fragment_value(command_encoder, TARGET_ORIGIN_BUFFER_INDEX, &[target_origin.x, target_origin.y]);
+}
+
+fn window_origin(region: &Bounds<DevicePixels>) -> Point<f32> {
+    point(region.origin.x.0 as f32, region.origin.y.0 as f32)
 }
 
 // The encoder helpers below bind what a draw reads. Every index they are
@@ -4578,6 +4797,40 @@ struct FrameInstances {
 }
 
 /// How many tiles the paths in `paths` were uploaded as.
+/// Whether `batch` may draw in `region`. Only kinds a frame has many batches of
+/// are looked through; the last painted first, as a composer lies at the end of
+/// what is painted beneath it.
+fn batch_may_reach(batch: &PrimitiveBatch, scene: &Scene, region: &Bounds<DevicePixels>) -> bool {
+    let reaches = |bounds: &Bounds<ScaledPixels>, mask: &ContentMask<ScaledPixels>| {
+        // A pixel to spare, as `Selection` leaves.
+        let within = |bounds: &Bounds<ScaledPixels>| {
+            bounds.left().0 <= region.right().0 as f32 + 1.
+                && bounds.right().0 >= region.left().0 as f32 - 1.
+                && bounds.top().0 <= region.bottom().0 as f32 + 1.
+                && bounds.bottom().0 >= region.top().0 as f32 - 1.
+        };
+        within(bounds) && within(&mask.bounds)
+    };
+    match batch {
+        PrimitiveBatch::Quads { blended_range, .. } => {
+            scene.blended_quad_indices[blended_range.clone()].iter().rev().any(|&index| {
+                let quad = &scene.quads[index as usize];
+                reaches(&quad.bounds, &quad.content_mask)
+            })
+        }
+        PrimitiveBatch::MonochromeSprites { range, .. } => {
+            scene.monochrome_sprites[range.clone()].iter().rev().any(|sprite| {
+                !sprite.transformation.is_unit() || reaches(&sprite.bounds, &sprite.content_mask)
+            })
+        }
+        PrimitiveBatch::PolychromeSprites { range, .. } => scene.polychrome_sprites[range.clone()]
+            .iter()
+            .rev()
+            .any(|sprite| reaches(&sprite.bounds, &sprite.content_mask)),
+        _ => true,
+    }
+}
+
 fn path_tile_count(scene: &Scene, paths: &Range<usize>) -> usize {
     scene
         .paths
@@ -7320,7 +7573,7 @@ mod backdrop_blur_timing_tests {
     /// A window's surfaces stacked the way an app paints them: a background,
     /// a frame, cards and panels each covering most of the window, rows of
     /// text-sized fills on top, and a frosted composer card near the bottom.
-    fn stacked_scene(layers: usize, frost_composer: bool) -> Scene {
+    fn stacked_scene(layers: usize, composer: Bounds<ScaledPixels>, frost_composer: bool) -> Scene {
         let mut scene = Scene::default();
         let width = TARGET.width.0 as f32;
         let height = TARGET.height.0 as f32;
@@ -7342,7 +7595,6 @@ mod backdrop_blur_timing_tests {
             y += 44.;
         }
         if frost_composer {
-            let composer = rect(1000., 1800., 1400., 260.);
             scene.push_layer(composer);
             scene.insert_backdrop_blur(BackdropBlur {
                 order: 0,
@@ -7356,10 +7608,7 @@ mod backdrop_blur_timing_tests {
             scene.insert_primitive(quad(composer, gpui::hsla(0., 0., 0.1, 0.93)));
             scene.pop_layer();
         } else {
-            scene.insert_primitive(quad(
-                rect(1000., 1800., 1400., 260.),
-                gpui::hsla(0., 0., 0.1, 0.93),
-            ));
+            scene.insert_primitive(quad(composer, gpui::hsla(0., 0., 0.1, 0.93)));
         }
         scene.finish();
         scene
@@ -7374,13 +7623,57 @@ mod backdrop_blur_timing_tests {
             InstanceBufferPool::default(),
         ))).expect("creating a headless Metal renderer");
         for layers in [4, 12] {
-            let plain = stacked_scene(layers, false);
-            let frosted = stacked_scene(layers, true);
+            let composer = rect(1000., 1800., 1400., 260.);
+            let plain = stacked_scene(layers, composer, false);
+            let frosted = stacked_scene(layers, composer, true);
             gpu_milliseconds(&mut renderer, &plain, &frosted, 10);
             let (extra, plain_frame) = gpu_milliseconds(&mut renderer, &plain, &frosted, 200);
             println!(
                 "[backdrop-gpu] {layers} stacked surfaces + frosted composer: {extra:.3} ms over the plain frame ({plain_frame:.3} ms), median of 200 alternating pairs"
             );
+        }
+    }
+
+    /// Run with `--ignored --nocapture`; prints what blurring before the
+    /// frame's pass saves over interrupting it, by how large the blur is.
+    #[test]
+    #[ignore = "measurement, prints GPU time of a blur before the pass and between two"]
+    fn measure_blurring_first_gpu_time() {
+        let mut renderer = MetalRenderer::new_headless(Arc::new(Mutex::new(
+            InstanceBufferPool::default(),
+        ))).expect("creating a headless Metal renderer");
+        let target = {
+            let descriptor = super::texture_descriptor(
+                TARGET.width.0 as usize,
+                TARGET.height.0 as usize,
+                objc2_metal::MTLPixelFormat::BGRA8Unorm,
+                objc2_metal::MTLStorageMode::Private,
+                objc2_metal::MTLTextureUsage::RenderTarget | objc2_metal::MTLTextureUsage::ShaderRead,
+            );
+            super::new_texture(&renderer.device, &descriptor, "test target").expect("allocating a test target")
+        };
+        for (width, height) in [(1400., 260.), (1400., 540.), (1400., 1080.), (1400., 1600.), (2400., 1500.), (3000., 1900.)] {
+            for layers in [4, 12] {
+                let frosted = stacked_scene(layers, rect(200., 100., width, height), true);
+                let mut costs = [Vec::new(), Vec::new()];
+                for round in 0..210 {
+                    for first in [round % 2, 1 - round % 2] {
+                        renderer.blurs_first_override = Some(first == 1);
+                        let cost = frame_gpu_milliseconds(&mut renderer, &frosted, &target);
+                        if round >= 10 {
+                            costs[first].push(cost);
+                        }
+                    }
+                }
+                let [between, first] = costs.map(|mut costs| {
+                    costs.sort_by(f64::total_cmp);
+                    costs[costs.len() / 2]
+                });
+                println!(
+                    "[backdrop-gpu] {layers} stacked surfaces + blur over {:.0}% of the window: {between:.3} ms between two passes, {first:.3} ms first ({:+.0}%)",
+                    100. * width * height / (TARGET.width.0 * TARGET.height.0) as f32, 100. * (first / between - 1.),
+                );
+            }
         }
     }
 }
@@ -7483,9 +7776,13 @@ mod partial_present_tests {
     }
 
     fn target(renderer: &MetalRenderer) -> super::MetalTexture {
+        target_of(renderer, SIZE)
+    }
+
+    fn target_of(renderer: &MetalRenderer, size: gpui::Size<DevicePixels>) -> super::MetalTexture {
         let descriptor = super::texture_descriptor(
-            SIZE.width.0 as usize,
-            SIZE.height.0 as usize,
+            size.width.0 as usize,
+            size.height.0 as usize,
             objc2_metal::MTLPixelFormat::BGRA8Unorm,
             if renderer.is_apple_gpu {
             objc2_metal::MTLStorageMode::Shared
@@ -7503,8 +7800,18 @@ mod partial_present_tests {
         texture: &super::TextureRef,
         previous_frame: Option<&super::TextureRef>,
     ) -> image::RgbaImage {
+        draw_over(renderer, scene, texture, SIZE, previous_frame.map(super::Undamaged::CopiedFrom))
+    }
+
+    fn draw_over(
+        renderer: &mut MetalRenderer,
+        scene: &Scene,
+        texture: &super::TextureRef,
+        size: gpui::Size<DevicePixels>,
+        undamaged: Option<super::Undamaged>,
+    ) -> image::RgbaImage {
         let command_buffer = renderer
-            .render_frame(scene, texture, SIZE, None, previous_frame.map(super::Undamaged::CopiedFrom))
+            .render_frame(scene, texture, size, None, undamaged)
             .expect("headless render succeeds");
         if !renderer.is_apple_gpu {
             let blit = command_buffer
@@ -8126,6 +8433,11 @@ mod partial_present_tests {
                         sprite.effect.highlight_color = random.color();
                         sprite.effect.band_width = 9.;
                     }
+                    if random.below(4) == 0 {
+                        // Drawn elsewhere than its bounds.
+                        let by = [80, 50].map(|extent| ScaledPixels(random.below(extent) as f32 - extent as f32 / 2.));
+                        sprite.transformation = sprite.transformation.translate(gpui::point(by[0], by[1]));
+                    }
                     scene.insert_primitive(sprite)
                 }
                 _ => scene.insert_primitive(Quad {
@@ -8222,6 +8534,91 @@ mod partial_present_tests {
                     "round {round} at ({x}, {y}), damaged {changed}, {damage:?}, blurs {blurs:?}");
             }
         }
+        Ok(())
+    }
+
+    /// A blur that goes before the frame's pass gives the bytes that one
+    /// between two passes does, across the window's edges, whole and partial.
+    #[test]
+    fn blurring_first_draws_what_blurring_between_passes_does() -> anyhow::Result<()> {
+        let mut renderer = MetalRenderer::new_headless(Arc::new(Mutex::new(InstanceBufferPool::default())))?;
+        if !renderer.is_apple_gpu {
+            return Ok(());
+        }
+        renderer.update_intermediate_textures(SIZE)?;
+        let tile = glyph_tile(&renderer)?;
+        let mut random = Random(11);
+        let (first, between) = (target(&renderer), target(&renderer));
+        for round in 0..400 {
+            renderer.update_transparency(round % 2 == 0);
+            let mut blur = random.rect(if round % 8 == 0 { 90 } else { 30 });
+            blur.origin.x.0 -= 10.;
+            blur.origin.y.0 -= 10.;
+            let scene = random_scene(&mut random, tile, &[blur]);
+            let damage = random_damage(&mut random, &[blur]);
+            for undamaged in [None, Some(super::Undamaged::Kept)] {
+                let [ahead, interrupted] = [(true, &first), (false, &between)].map(|(ahead, texture)| {
+                    renderer.blurs_first_override = Some(ahead);
+                    renderer.damage_rects = if undamaged.is_some() { damage.clone() } else { Vec::new() };
+                    draw_over(&mut renderer, &scene, texture, SIZE, undamaged)
+                });
+                assert!(ahead == interrupted, "round {round}, blur {blur:?}, partial {}", undamaged.is_some());
+            }
+        }
+        assert!(renderer.beneath_blur.is_some(), "none went first");
+        Ok(())
+    }
+
+    /// Menus, hover cards and toasts come and go beside a frosted composer or
+    /// over it, the window is resized, and frames between those are partial:
+    /// each shows what it does with every blur between two passes.
+    #[test]
+    fn blurs_that_come_and_go_draw_the_same_on_either_path() -> anyhow::Result<()> {
+        let headless = || MetalRenderer::new_headless(Arc::new(Mutex::new(InstanceBufferPool::default())));
+        let (mut renderer, mut reference) = (headless()?, headless()?);
+        reference.blurs_first_override = Some(false);
+        let tile = glyph_tile(&renderer)?;
+        glyph_tile(&reference)?;
+        let composer = rect(20., 48., 40., 12.);
+        let (menu, card, toast) = (rect(24., 30., 20., 24.), rect(50.5, 40., 24., 16.), rect(76., -4., 28., 14.));
+        let size = |width: i32, height: i32| gpui::size(DevicePixels(width), DevicePixels(height));
+        let mut went_first = 0;
+        for seed in 0..12 {
+            for (step, (blurs, size)) in [
+                (vec![composer], SIZE),
+                (vec![composer, menu], SIZE),
+                (vec![composer], SIZE),
+                (vec![composer, card, toast], SIZE),
+                (vec![composer, menu, card], SIZE),
+                (vec![toast], SIZE),
+                (vec![], SIZE),
+                (vec![composer], SIZE),
+                (vec![composer], size(120, 80)),
+                (vec![composer], size(80, 56)),
+                (vec![composer, menu], size(80, 56)),
+                (vec![composer], size(96, 64)),
+            ].into_iter().enumerate() {
+                renderer.update_intermediate_textures(size)?;
+                reference.update_intermediate_textures(size)?;
+                let (kept, held) = (target_of(&renderer, size), target_of(&reference, size));
+                let mut random = Random(seed * 100 + step as u64);
+                for partial in [false, true, true] {
+                    let scene = random_scene(&mut random, tile, &blurs);
+                    let damage = random_damage(&mut random, &blurs).into_iter()
+                        .map(|rect| rect.intersect(&Bounds { origin: Point::default(), size }))
+                        .filter(|rect| !rect.is_empty())
+                        .collect::<Vec<_>>();
+                    let [now, expected] = [(&mut renderer, &kept), (&mut reference, &held)].map(|(renderer, texture)| {
+                        renderer.damage_rects = if partial { damage.clone() } else { Vec::new() };
+                        draw_over(renderer, &scene, texture, size, partial.then_some(super::Undamaged::Kept))
+                    });
+                    assert!(now == expected, "seed {seed}, step {step}, partial {partial}, {blurs:?}, {size:?}");
+                    went_first += usize::from(renderer.blurred_first(&scene, None, &kept, size).is_some());
+                }
+            }
+        }
+        assert!(!renderer.is_apple_gpu || went_first > 100, "{went_first} frames blurred first");
+        assert!(reference.beneath_blur.is_none());
         Ok(())
     }
 

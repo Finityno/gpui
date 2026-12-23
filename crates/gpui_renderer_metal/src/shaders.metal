@@ -58,6 +58,9 @@ float4 to_device_position_transformed(float2 unit_vertex, Bounds_ScaledPixels bo
                           TransformationMatrix transformation,
                           constant Size_DevicePixels *input_viewport_size);
 float quad_depth(uint quad_id);
+// Fragment shaders measure in the window's pixels. `target_origin` is where in
+// the window the texture they draw into starts: at its top left corner, or for
+// what lies beneath a blur at the blur's.
 float rounded_clip_coverage(uint index, float2 position, constant RoundedClipNode *masks);
 float rounded_clip_interior_inset(RoundedClipNode mask);
 
@@ -219,7 +222,9 @@ float4 quad_solid_interior(Quad quad, constant RoundedClipNode *masks) {
 fragment float4 quad_fragment(QuadFragmentInput input [[stage_in]],
                               constant Quad *quads
                               [[buffer(QuadInputIndex_Quads)]],
-    constant RoundedClipNode *rounded_masks [[buffer(15)]]) {
+    constant RoundedClipNode *rounded_masks [[buffer(15)]],
+    constant float2 &target_origin [[buffer(16)]]) {
+  input.position.xy += target_origin;
   float2 position = input.position.xy;
   if (position.x > input.solid_interior.x && position.y > input.solid_interior.y &&
       position.x < input.solid_interior.z && position.y < input.solid_interior.w) {
@@ -796,7 +801,9 @@ vertex ShadowVertexOutput shadow_vertex(
 fragment float4 shadow_fragment(ShadowFragmentInput input [[stage_in]],
                                 constant Shadow *shadows
                                 [[buffer(ShadowInputIndex_Shadows)]],
-    constant RoundedClipNode *rounded_masks [[buffer(15)]]) {
+    constant RoundedClipNode *rounded_masks [[buffer(15)]],
+    constant float2 &target_origin [[buffer(16)]]) {
+  input.position.xy += target_origin;
   Shadow shadow = shadows[input.shadow_id];
 
   float alpha;
@@ -1018,7 +1025,9 @@ vertex UnderlineVertexOutput underline_vertex(
 fragment float4 underline_fragment(UnderlineFragmentInput input [[stage_in]],
                                    constant Underline *underlines
                                    [[buffer(UnderlineInputIndex_Underlines)]],
-    constant RoundedClipNode *rounded_masks [[buffer(15)]]) {
+    constant RoundedClipNode *rounded_masks [[buffer(15)]],
+    constant float2 &target_origin [[buffer(16)]]) {
+  input.position.xy += target_origin;
   const float WAVE_FREQUENCY = 2.0;
   const float WAVE_HEIGHT_RATIO = 0.8;
 
@@ -1222,7 +1231,9 @@ fragment float4 monochrome_sprite_fragment(
     MonochromeSpriteFragmentInput input [[stage_in]],
     constant MonochromeSprite *sprites [[buffer(SpriteInputIndex_Sprites)]],
     texture2d<float> atlas_texture [[texture(SpriteInputIndex_AtlasTexture)]],
-    constant RoundedClipNode *rounded_masks [[buffer(15)]]) {
+    constant RoundedClipNode *rounded_masks [[buffer(15)]],
+    constant float2 &target_origin [[buffer(16)]]) {
+  input.position.xy += target_origin;
   return shade_glyph(input, sprites, atlas_texture, rounded_masks);
 }
 
@@ -1230,7 +1241,9 @@ fragment float4 packed_glyph_fragment(
     MonochromeSpriteFragmentInput input [[stage_in]],
     constant SpriteEffect *effects [[buffer(SpriteInputIndex_Effects)]],
     texture2d<float> atlas_texture [[texture(SpriteInputIndex_AtlasTexture)]],
-    constant RoundedClipNode *rounded_masks [[buffer(15)]]) {
+    constant RoundedClipNode *rounded_masks [[buffer(15)]],
+    constant float2 &target_origin [[buffer(16)]]) {
+  input.position.xy += target_origin;
   return shade_glyph(input, effects, atlas_texture, rounded_masks);
 }
 
@@ -1286,7 +1299,9 @@ fragment float4 polychrome_sprite_fragment(
     PolychromeSpriteFragmentInput input [[stage_in]],
     constant PolychromeSprite *sprites [[buffer(SpriteInputIndex_Sprites)]],
     texture2d<float> atlas_texture [[texture(SpriteInputIndex_AtlasTexture)]],
-    constant RoundedClipNode *rounded_masks [[buffer(15)]]) {
+    constant RoundedClipNode *rounded_masks [[buffer(15)]],
+    constant float2 &target_origin [[buffer(16)]]) {
+  input.position.xy += target_origin;
   constexpr sampler atlas_texture_sampler(mag_filter::linear,
                                           min_filter::linear);
   float4 color =
@@ -1437,7 +1452,9 @@ fragment float4 path_tile_fragment(
     constant PathTile *tiles [[buffer(PathTileInputIndex_Tiles)]],
     constant PathCurve *curves [[buffer(PathTileInputIndex_Curves)]],
     constant PathPaint *paints [[buffer(PathTileInputIndex_Paints)]],
-    constant RoundedClipNode *rounded_masks [[buffer(15)]]) {
+    constant RoundedClipNode *rounded_masks [[buffer(15)]],
+    constant float2 &target_origin [[buffer(16)]]) {
+  input.position.xy += target_origin;
   float2 center = floor(input.position.xy) + 0.5;
   // A solid fill well inside the path needs neither its curves nor its paint.
   if (input.background_tag == 0u &&
