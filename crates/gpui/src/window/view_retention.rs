@@ -61,6 +61,8 @@ mod scenario_tests;
 mod rounded_clip_tests;
 #[cfg(test)]
 mod list_rows_tests;
+#[cfg(test)]
+mod item_tests;
 
 use super::{ArenaClearNeeded, PaintIndex, PrepaintStateIndex, Window};
 use crate::{
@@ -557,6 +559,12 @@ pub(crate) struct ViewRetention {
     /// one was drawn moved in this frame, and the task asking for a frame
     /// that settles them once they stop moving. See [`moving`].
     pub(crate) moves_enabled: bool,
+    /// Whether each thing being built now is built only for being somewhere
+    /// else than it was, innermost last; see [`list_rows::RecordedItems`].
+    pub(crate) build_scopes: Vec<bool>,
+    /// How many items [`list_rows::RecordedItems`] laid out so far, for a
+    /// list to tell that its rows hold some.
+    pub(crate) items_laid_out: u64,
     /// Whether views dirty only because views nested in them are drawn again
     /// around them (off with `GPUI_RETAINED_VIEW_SPLICES=0`); see [`splice`].
     pub(crate) splices_enabled: bool,
@@ -607,6 +615,8 @@ impl ViewRetention {
             frames_since_verification: 0,
             verification_interval: verification_interval(),
             moves_enabled: moves_from_environment(),
+            build_scopes: Vec::new(),
+            items_laid_out: 0,
             splices_enabled: splices_from_environment(),
             mask_reads: Default::default(),
             shrinking_moves: false,
@@ -1287,6 +1297,15 @@ impl Window {
         self.image_cache_stack.last().map(|cache| cache.entity_id())
     }
 
+    /// Whether what a layout inherits from around it is what last frame's
+    /// record `previous` was laid out with.
+    fn inherits_as_recorded(&self, previous: usize) -> bool {
+        let context = &self.rendered_frame.retained_views.records[previous].context;
+        context.text_style == self.text_style()
+            && context.rem_size == self.rem_size()
+            && context.image_cache == self.inherited_image_cache()
+    }
+
     fn view_context_matches(&self, previous: usize, bounds: Bounds<Pixels>) -> bool {
         let record = &self.rendered_frame.retained_views.records[previous];
         let context = &record.context;
@@ -1317,12 +1336,9 @@ impl Window {
         let records = &self.rendered_frame.retained_views.records;
         let record = &records[previous];
         let layout = record.layout.as_ref()?;
-        let inherited_matches = record.context.text_style == self.text_style()
-            && record.context.rem_size == self.rem_size()
-            && record.context.image_cache == self.inherited_image_cache();
         if layout.view_key.is_none()
             || layout.view_key != self.layout_keys.current()
-            || !inherited_matches
+            || !self.inherits_as_recorded(previous)
         {
             return None;
         }
@@ -2572,8 +2588,10 @@ impl Window {
             let recording = window.begin_view_layout(cx);
             #[cfg(feature = "profiler")]
             window.record_view_render(entity, view_name);
+            window.view_retention.build_scopes.push(false);
             let mut element = render(window, cx);
             let layout_id = element.request_layout(window, cx);
+            window.view_retention.build_scopes.pop();
             let (layout, dependencies) = window.finish_view_layout(recording, layout_id, cx);
             (
                 layout_id,
@@ -2616,12 +2634,15 @@ impl Window {
                 dependencies,
             } => {
                 let recording = window.begin_view_prepaint(global_id, source, cx);
+                window.view_retention.build_scopes.push(false);
                 element.prepaint(window, cx);
+                window.view_retention.build_scopes.pop();
                 let record =
                     window.finish_view_prepaint(recording, bounds, layout, Some(dependencies), cx);
                 ViewPrepaint::Built { element, record }
             }
             ViewLayout::Retained { previous } => {
+                let only_moved;
                 if window.view_context_matches(previous, bounds) {
                     #[cfg(feature = "profiler")]
                     window.draw_clock.count_reuse();
@@ -2637,12 +2658,18 @@ impl Window {
                             cx,
                         ));
                     }
-                    Err(refusal) => culprits::blame_refused_move(entity, refusal),
+                    Err(refusal) => {
+                        only_moved = refusal.is_of_place();
+                        culprits::blame_refused_move(entity, refusal);
+                    }
                 }
                 window.note_rebuild(entity, ViewRebuildReason::ContextChanged);
                 #[cfg(feature = "profiler")]
                 window.record_view_render(entity, view_name);
-                window.build_at_kept_layout(previous, bounds, global_id, source, render, cx)
+                window.view_retention.build_scopes.push(only_moved);
+                let built = window.build_at_kept_layout(previous, bounds, global_id, source, render, cx);
+                window.view_retention.build_scopes.pop();
+                built
             }
             ViewLayout::Spliced(splice) => {
                 let previous = splice.previous;
@@ -2662,9 +2689,13 @@ impl Window {
                 window.note_rebuild(entity, ViewRebuildReason::ContextChanged);
                 #[cfg(feature = "profiler")]
                 window.record_view_render(entity, view_name);
-                window.build_at_kept_layout(previous, bounds, global_id, source, render, cx)
+                window.view_retention.build_scopes.push(false);
+                let built = window.build_at_kept_layout(previous, bounds, global_id, source, render, cx);
+                window.view_retention.build_scopes.pop();
+                built
             }
             ViewLayout::Cached => {
+                let mut only_moved = false;
                 match window.reusable_view(global_id, entity, cx) {
                     Ok(previous) if window.view_context_matches(previous, bounds) => {
                         #[cfg(feature = "profiler")]
@@ -2684,7 +2715,10 @@ impl Window {
                                     cx,
                                 ));
                             }
-                            Err(refusal) => culprits::blame_refused_move(entity, refusal),
+                            Err(refusal) => {
+                                only_moved = refusal.is_of_place();
+                                culprits::blame_refused_move(entity, refusal);
+                            }
                         }
                         window.note_rebuild(entity, ViewRebuildReason::ContextChanged)
                     }
@@ -2699,7 +2733,10 @@ impl Window {
                 }
                 #[cfg(feature = "profiler")]
                 window.record_view_render(entity, view_name);
-                window.build_view_at(bounds, global_id, source, render, cx)
+                window.view_retention.build_scopes.push(only_moved);
+                let built = window.build_view_at(bounds, global_id, source, render, cx);
+                window.view_retention.build_scopes.pop();
+                built
             }
         });
         cx.pop_untracked_reads(untracked);
