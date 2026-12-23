@@ -87,6 +87,61 @@ struct StackView {
     badges: Vec<Entity<Badge>>,
     accent: usize,
     calls: Calls,
+    ink: Ink,
+    /// How far past its own sides the stack paints, if not as far as it
+    /// prepaints.
+    paint_reach: Rc<Cell<Option<f32>>>,
+}
+
+/// What the items draw past their bounds.
+#[derive(Clone, Copy, PartialEq)]
+enum Ink {
+    None,
+    /// Past the left and right edges, as letters, links and shadows do.
+    Sides,
+    /// Past the top and bottom edges too.
+    AllAround,
+}
+
+/// Draws past the sides of an item: a quad with a shadow, a sliver wholly
+/// outside, a link, an image and a clip with something in it.
+fn side_ink(ix: usize, image: std::sync::Arc<crate::RenderImage>) -> impl IntoElement {
+    let at = |top: f32| div().absolute().top(px(top));
+    div()
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+        .child(at(12.).left(px(-5.)).w(px(12.)).h(px(8.)).bg(PALETTE[1]).shadow(vec![crate::BoxShadow {
+            color: PALETTE[0],
+            offset: point(px(-1.), px(0.)),
+            blur_radius: px(2.),
+            spread_radius: px(1.),
+            inset: false,
+        }]))
+        .child(at(20.).left(px(-6.)).w(px(2.)).h(px(4.)).bg(PALETTE[3]))
+        .child(
+            at(0.)
+                .id(("link", ix))
+                .left(px(-3.))
+                .line_height(px(16.))
+                .underline()
+                .hover(|style| style.bg(PALETTE[2]))
+                .child("link"),
+        )
+        .child(at(8.).right(px(-6.)).child(crate::img(crate::ImageSource::Render(image)).size(px(14.))))
+        .child(
+            at(24.).right(px(-8.)).w(px(30.)).h(px(12.)).rounded(px(4.)).overflow_hidden().child(
+                div()
+                    .id(("clipped", ix))
+                    .absolute()
+                    .left(px(10.))
+                    .w(px(40.))
+                    .h(px(12.))
+                    .bg(PALETTE[ix % PALETTE.len()])
+                    .hover(|style| style.bg(PALETTE[3])),
+            ),
+        )
 }
 
 impl Render for StackView {
@@ -95,8 +150,11 @@ impl Render for StackView {
         let badges = self.badges.clone();
         let accent = self.accent;
         let calls = self.calls.clone();
+        let ink = self.ink;
+        let image = std::sync::Arc::new(crate::RenderImage::for_test(1, 4, 4));
         div().w(px(180.)).child(Stack {
             state: self.state.clone(),
+            paint_reach: self.paint_reach.clone(),
             render: Box::new(move |ix, _, cx| {
                 calls.built.borrow_mut().push(ix);
                 let clicked = calls.clicked.clone();
@@ -112,8 +170,10 @@ impl Render for StackView {
                     .flex()
                     .w_full()
                     .h(px(item_height(ix)))
-                    .line_height(px(36.))
-                    .overflow_hidden()
+                    // The test's glyphs reach well below their line: with ink, not
+                    // below the item too.
+                    .line_height(px(if ink == Ink::None { 36. } else { 18. }))
+                    .map(|item| if ink == Ink::None { item.overflow_hidden() } else { item.whitespace_nowrap() })
                     .bg(PALETTE[(ix + accent + tint) % PALETTE.len()])
                     .hover(|style| style.bg(PALETTE[3]))
                     .on_mouse_down(MouseButton::Left, move |_, _, _| clicked.borrow_mut().push(ix))
@@ -144,7 +204,12 @@ impl Render for StackView {
                     .when_some(badges.get(ix).filter(|_| ix % 4 == 0).cloned(), |item, badge| {
                         item.child(badge)
                     })
-                    .when(ix % 7 == 3, |item| item.child(sticky_marker()))
+                    .when(ink == Ink::None && ix % 7 == 3, |item| item.child(sticky_marker()))
+                    .when(ink != Ink::None, |item| item.child(side_ink(ix, image.clone())))
+                    .when(ink == Ink::AllAround, |item| {
+                        item.child(div().absolute().top(px(-5.)).bottom(px(-5.)).left(px(90.)).w(px(3.)).bg(PALETTE[0]))
+                            .child(div().absolute().top(px(-5.)).left(px(95.)).w(px(3.)).h(px(2.)).bg(PALETTE[1]))
+                    })
                     .into_any_element()
             }),
         })
@@ -173,6 +238,7 @@ fn sticky_marker() -> impl IntoElement {
 /// its layout is asked for, the ones that came into reach as it prepaints.
 struct Stack {
     state: Rc<RefCell<StackState>>,
+    paint_reach: Rc<Cell<Option<f32>>>,
     render: Box<dyn Fn(usize, &mut Window, &mut App) -> crate::AnyElement>,
 }
 
@@ -255,15 +321,23 @@ impl Element for Stack {
         &mut self,
         _: Option<&GlobalElementId>,
         _: Option<&InspectorElementId>,
-        _: Bounds<Pixels>,
+        bounds: Bounds<Pixels>,
         _: &mut Self::RequestLayoutState,
         items: &mut Self::PrepaintState,
         window: &mut Window,
         cx: &mut App,
     ) {
-        for item in items {
-            window.paint_item(item, cx);
-        }
+        let mask = self.paint_reach.get().map(|reach| crate::ContentMask {
+            bounds: Bounds {
+                origin: bounds.origin - point(px(reach), px(0.)),
+                size: bounds.size + size(px(2. * reach), px(0.)),
+            },
+        });
+        window.with_content_mask(mask, |window| {
+            for item in items {
+                window.paint_item(item, cx);
+            }
+        });
     }
 }
 
@@ -276,6 +350,12 @@ struct Host {
     /// Draws the stack as a cached view, laid out by the size given for it.
     cached: bool,
     scroll: f32,
+    /// How far the stack is scrolled to the side.
+    aside: f32,
+    clip_left: f32,
+    clip_width: f32,
+    /// The radius of the clip's corners.
+    corners: f32,
 }
 
 impl Render for Host {
@@ -290,11 +370,12 @@ impl Render for Host {
             div()
                 .absolute()
                 .top(px(VIEW_TOP))
-                .left(px(10.))
-                .w(px(180.))
+                .left(px(self.clip_left))
+                .w(px(self.clip_width))
                 .h(px(VIEW_HEIGHT))
+                .rounded(px(self.corners))
                 .overflow_hidden()
-                .child(div().absolute().top(px(-self.scroll)).child(stack)),
+                .child(div().absolute().top(px(-self.scroll)).left(px(-self.aside)).child(stack)),
         )
         .child(div().absolute().top_0().left(px(300.)).child(self.side.clone()))
     }
@@ -312,6 +393,10 @@ fn fixture(cx: &mut TestAppContext) -> Fixture {
 /// `badges`: whether every fourth item has a view in it; `cached`: whether
 /// the stack is a cached view.
 fn fixture_with(badges: bool, cached: bool, cx: &mut TestAppContext) -> Fixture {
+    fixture_drawing(Ink::None, badges, cached, cx)
+}
+
+fn fixture_drawing(ink: Ink, badges: bool, cached: bool, cx: &mut TestAppContext) -> Fixture {
     cx.update(|cx| {
         cx.set_view_retention(true);
         cx.set_item_replay(true);
@@ -326,14 +411,33 @@ fn fixture_with(badges: bool, cached: bool, cx: &mut TestAppContext) -> Fixture 
             let badges = (0..if badges { ITEMS } else { 0 }).map(|ix| cx.new(|_| Badge { ix })).collect();
             let state = Rc::new(RefCell::new(StackState { items: RecordedItems::new(), laid_out: 0..0 }));
             Host {
-                stack: cx.new(|_| StackView { state, paragraphs, badges, accent: 0, calls }),
+                stack: cx.new(|_| StackView { state, paragraphs, badges, accent: 0, calls, ink, paint_reach: Rc::default() }),
                 side: cx.new(|_| Badge { ix: 0 }),
                 cached,
                 scroll: 0.,
+                aside: 0.,
+                clip_left: 10.,
+                clip_width: 180.,
+                corners: 0.,
             }
         })
     });
     Fixture { windows, calls }
+}
+
+/// The hitboxes under each point of a grid that is finer at the clip's edges
+/// and corners, by their place in the frame.
+fn hits(window: &Window) -> Vec<(f32, f32, Vec<usize>)> {
+    let frame = &window.rendered_frame;
+    let mut hits = Vec::new();
+    for x in [2., 6., 10., 11., 14., 18., 60., 150., 180., 187., 189., 191., 196.] {
+        for y in [0., 25., 28., 33., 60., 100., 140., 200., 250., 276., 281., 283., 290.] {
+            let ids = frame.hit_test(point(px(x), px(y))).ids;
+            let places = ids.iter().filter_map(|id| frame.hitboxes.iter().position(|hitbox| hitbox.id == *id));
+            hits.push((x, y, places.collect()));
+        }
+    }
+    hits
 }
 
 impl Fixture {
@@ -341,19 +445,19 @@ impl Fixture {
     /// same, and returns the first's work and the items its closure was
     /// called for since the last call.
     fn draw_matching(&self, cx: &mut TestAppContext, what: &str) -> (FrameWorkStats, Vec<usize>) {
-        let (retained, work) = cx
+        let (retained, retained_hits, work) = cx
             .update_window(self.windows[0].into(), |_, window, cx| {
                 window.draw(cx).clear(cx);
                 let work = window.frame_work_stats();
                 window.reset_frame_work_stats(false);
-                (describe_frame(window), work)
+                (describe_frame(window), hits(window), work)
             })
             .unwrap();
-        let from_scratch = cx
+        let (from_scratch, hits_from_scratch) = cx
             .update_window(self.windows[1].into(), |_, window, cx| {
                 window.refresh();
                 window.draw(cx).clear(cx);
-                describe_frame(window)
+                (describe_frame(window), hits(window))
             })
             .unwrap();
         if let Some(difference) = first_difference(&retained, &from_scratch) {
@@ -366,6 +470,7 @@ impl Fixture {
                 only(&from_scratch, &retained)
             );
         }
+        assert_eq!(retained_hits, hits_from_scratch, "{what}");
         (work, std::mem::take(&mut *self.calls[0].built.borrow_mut()))
     }
 
@@ -380,6 +485,17 @@ impl Fixture {
             window
                 .update(cx, |host, _, cx| {
                     host.scroll = (host.scroll + by).clamp(0., item_top(ITEMS) - VIEW_HEIGHT);
+                    cx.notify();
+                })
+                .unwrap();
+        }
+    }
+
+    fn update_hosts(&self, cx: &mut TestAppContext, update: impl Fn(&mut Host)) {
+        for window in self.windows {
+            window
+                .update(cx, |host, _, cx| {
+                    update(host);
                     cx.notify();
                 })
                 .unwrap();
@@ -571,10 +687,25 @@ fn a_press_lands_on_the_moved_item_under_it() {
 /// them draw what drawing from scratch draws, at scale factors 1, 1.25 and 2.
 #[test]
 fn random_histories_match_frames_drawn_from_scratch() {
-    for seed in 0..24u64 {
+    random_histories(0..24, Ink::None);
+}
+
+/// The same, of items that draw past their sides, in a clip that is square
+/// or rounded, that they also scroll sideways in and that changes its width and
+/// the radius of its corners.
+#[test]
+fn random_histories_of_ink_past_the_clip_match_frames_drawn_from_scratch() {
+    random_histories(0..18, Ink::Sides);
+}
+
+fn random_histories(seeds: Range<u64>, ink: Ink) {
+    for seed in seeds {
         let mut replayed = 0;
         let mut cx = context(seed);
-        let fixture = fixture_with(seed % 2 == 0, seed % 4 < 2, &mut cx);
+        let fixture = fixture_drawing(ink, seed % 2 == 0, seed % 4 < 2, &mut cx);
+        if ink != Ink::None && seed % 6 < 3 {
+            fixture.update_hosts(&mut cx, |host| host.corners = 24.);
+        }
         for window in fixture.windows {
             cx.test_window(window.into()).simulate_scale_factor_change([1.0, 1.25, 2.0][seed as usize % 3]);
         }
@@ -593,6 +724,21 @@ fn random_histories_match_frames_drawn_from_scratch() {
                 };
                 fixture.scroll_by(&mut cx, by);
                 what += &format!("scroll by {by} ");
+            }
+            if ink != Ink::None && rng.random_bool(0.25) {
+                let aside = [0., 0., -2., -5., 4., -100., -150.][rng.random_range(0..7)];
+                fixture.update_hosts(&mut cx, |host| host.aside = aside);
+                what += &format!("aside to {aside} ");
+            }
+            if ink != Ink::None && rng.random_bool(0.25) {
+                let width = [180., 180., 183., 190., 170.][rng.random_range(0..5)];
+                fixture.update_hosts(&mut cx, |host| host.clip_width = width);
+                what += &format!("clip {width} wide ");
+            }
+            if ink != Ink::None && seed % 6 < 3 && rng.random_bool(0.25) {
+                let corners = [24., 16., 8., 0.][rng.random_range(0..4)];
+                fixture.update_hosts(&mut cx, |host| host.corners = corners);
+                what += &format!("corners {corners} ");
             }
             // Often enough in a frame of its own, which leaves the stack be.
             if rng.random_bool(0.3) {
@@ -647,6 +793,150 @@ fn random_histories_match_frames_drawn_from_scratch() {
         }
         assert!(replayed > 0, "seed {seed} drew no item again");
     }
+}
+
+/// Ink past the sides of the clip is no reason to build an item that is
+/// scrolled up or down: as many are drawn again as of items without any.
+#[test]
+fn ink_past_the_sides_is_drawn_again() {
+    let mut cx = context(0);
+    let [with_ink, without] = [Ink::Sides, Ink::None].map(|ink| {
+        let fixture = fixture_drawing(ink, false, false, &mut cx);
+        fixture.settle(&mut cx);
+        [30., 30., 7., -30., 120., 1., -90.].map(|by| {
+            fixture.scroll_by(&mut cx, by);
+            let (work, _) = fixture.draw_matching(&mut cx, &format!("scrolled by {by}"));
+            assert!(work.items_replayed > 0, "{work:?}");
+            work.items_built
+        })
+    });
+    // The items without ink have a marker placed by the clip, which has them
+    // built at the edges they leave by.
+    for (ink, none) in with_ink.into_iter().zip(without) {
+        assert!(ink <= none, "{with_ink:?} built, {without:?} without ink");
+    }
+}
+
+/// Ink that a sideways scroll or a wider clip brings into view is drawn, and
+/// what a narrower clip cuts off is not, also while scrolling up or down.
+#[test]
+fn ink_past_the_sides_shows_once_the_clip_stands_elsewhere() {
+    for (corners, scale) in [(0., 1.), (0., 1.25), (0., 2.), (24., 1.), (24., 2.)] {
+        let mut cx = context(0);
+        let fixture = fixture_drawing(Ink::Sides, false, false, &mut cx);
+        for window in fixture.windows {
+            cx.test_window(window.into()).simulate_scale_factor_change(scale);
+        }
+        fixture.update_hosts(&mut cx, |host| host.corners = corners);
+        fixture.settle(&mut cx);
+        for (step, (aside, width, by)) in [
+            (-4., 180., 0.),
+            (0., 180., 20.),
+            (-8., 180., 20.),
+            (-4., 190., -20.),
+            (-8., 200., 10.),
+            (0., 180., 10.),
+            (0., 186., 0.),
+            (0., 192., 20.),
+            (0., 183., 20.),
+            (0., 176., -10.),
+            (0., 190., -10.),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            fixture.update_hosts(&mut cx, |host| (host.aside, host.clip_width) = (aside, width));
+            fixture.scroll_by(&mut cx, by);
+            fixture.draw_matching(&mut cx, &format!("corners {corners}, scale {scale}, step {step}"));
+        }
+        // Only the clip's left edge moves, the stack staying where it is.
+        for (left, by) in [(10., 0.), (2., 0.), (10., 10.), (2., 10.), (6., -10.)] {
+            fixture.update_hosts(&mut cx, |host| {
+                (host.clip_left, host.clip_width, host.aside) = (left, 190. - left, left - 10.);
+            });
+            fixture.scroll_by(&mut cx, by);
+            fixture.draw_matching(&mut cx, &format!("corners {corners}, scale {scale}, left edge at {left}"));
+        }
+    }
+}
+
+/// Ink past the top of an item in view, out of sight past the edge it scrolls
+/// away from, comes into view.
+#[test]
+fn ink_past_the_top_and_bottom_comes_into_view() {
+    for scale in [1., 1.25, 2.] {
+        let mut cx = context(0);
+        let fixture = fixture_drawing(Ink::AllAround, false, false, &mut cx);
+        for window in fixture.windows {
+            cx.test_window(window.into()).simulate_scale_factor_change(scale);
+        }
+        fixture.settle(&mut cx);
+        // Item 2 stands at the top edge, its ink cut off by it.
+        fixture.scroll_by(&mut cx, item_top(2));
+        fixture.draw_matching(&mut cx, "at the top edge");
+        for (step, by) in [-2., -8., -20.].into_iter().enumerate() {
+            fixture.scroll_by(&mut cx, by);
+            fixture.draw_matching(&mut cx, &format!("scale {scale}, step {step} by {by}"));
+        }
+    }
+}
+
+/// An item beside the clip, only its ink inside it, is built when more of
+/// that ink comes into view past the edge it is scrolled along.
+#[test]
+fn ink_of_an_item_beside_the_clip_comes_into_view() {
+    let mut cx = context(0);
+    let fixture = fixture_drawing(Ink::Sides, false, false, &mut cx);
+    // Item 5 reaches past the bottom edge, some of its ink above it.
+    fixture.update_hosts(&mut cx, |host| (host.aside, host.scroll) = (-181., 10.));
+    fixture.settle(&mut cx);
+    for by in [6., 2.] {
+        fixture.scroll_by(&mut cx, by);
+        fixture.draw_matching(&mut cx, &format!("beside the clip, by {by}"));
+    }
+}
+
+/// Painted in another clip than it is prepainted in, an item is not known to
+/// be clipped at its sides as it was.
+#[test]
+fn ink_past_a_clip_of_the_paint_alone_comes_into_view() {
+    let mut cx = context(0);
+    let fixture = fixture_drawing(Ink::Sides, false, false, &mut cx);
+    // Nothing is told of it: an update of the stack would have it all built.
+    let reaches = fixture.windows.map(|window| {
+        window.read_with(&cx, |host, cx| host.stack.read(cx).paint_reach.clone()).unwrap()
+    });
+    let reach = |reach: Option<f32>| reaches.iter().for_each(|cell| cell.set(reach));
+    fixture.update_hosts(&mut cx, |host| (host.aside, host.clip_width) = (-10., 200.));
+    reach(Some(2.));
+    fixture.settle(&mut cx);
+    for (step, (paint_reach, by)) in
+        [(Some(2.), 10.), (Some(9.), 10.), (None, 10.), (Some(1.), -5.), (None, -5.)].into_iter().enumerate()
+    {
+        reach(paint_reach);
+        fixture.scroll_by(&mut cx, by);
+        fixture.draw_matching(&mut cx, &format!("step {step}, painted {paint_reach:?} past the stack"));
+    }
+}
+
+/// In a clip with rounded corners, an item whose ink is cut off at the side
+/// is built while it passes a corner, and drawn again between them.
+#[test]
+fn ink_past_the_sides_is_built_at_rounded_corners() {
+    let mut cx = context(0);
+    let fixture = fixture_drawing(Ink::Sides, false, false, &mut cx);
+    fixture.settle(&mut cx);
+    // Item 1 wholly in view, just below the top edge.
+    fixture.scroll_by(&mut cx, item_top(1) - 4.);
+    fixture.draw_matching(&mut cx, "square");
+    fixture.scroll_by(&mut cx, 2.);
+    let (_, built) = fixture.draw_matching(&mut cx, "square, scrolled");
+    assert!(!built.contains(&1) && !built.contains(&3), "{built:?}");
+    fixture.update_hosts(&mut cx, |host| host.corners = 24.);
+    fixture.draw_matching(&mut cx, "rounded");
+    fixture.scroll_by(&mut cx, 1.);
+    let (_, built) = fixture.draw_matching(&mut cx, "rounded, scrolled");
+    assert!(built.contains(&1) && !built.contains(&3), "{built:?}");
 }
 
 /// What the items are tinted by: read by each as it is built, and by nothing
