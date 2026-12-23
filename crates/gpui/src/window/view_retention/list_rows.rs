@@ -29,7 +29,7 @@
 //! is built instead, by the row closure, at the size it had.
 
 use super::{
-    LayoutRecording, RetainedLayout, ViewSource, culprits,
+    LayoutRecording, RetainedLayout, ViewRecord, ViewSource, culprits,
     dependencies::{Recorded, StateVersion},
     splice::view_entity,
 };
@@ -302,9 +302,8 @@ impl Window {
             return;
         };
         for record in &records[index..=index + record.nested] {
-            engine.linger(&record.prepaint_layout_keys, ROW_NODES_LINGER_FRAMES);
-            if let Some(layout) = record.layout.as_deref() {
-                engine.linger(&layout.keys, ROW_NODES_LINGER_FRAMES);
+            for keys in record.prepaint_layout_keys().chain(record.layout_keys()) {
+                engine.linger(keys, ROW_NODES_LINGER_FRAMES);
             }
         }
     }
@@ -346,9 +345,7 @@ impl Window {
         let records = &self.rendered_frame.retained_views.records;
         let subtree = &records[previous..=previous + records[previous].nested];
         let states = &mut self.next_frame.accessed_element_states;
-        for layout in subtree.iter().filter_map(|record| record.layout.as_deref()) {
-            states.extend(layout.element_states.iter().cloned());
-        }
+        states.extend(subtree.iter().flat_map(ViewRecord::layout_states).cloned());
         Some(self.reuse_record_prepaint(previous, moved, cx))
     }
 
@@ -542,7 +539,7 @@ impl Window {
         let id = self.item_id(items.serial, index);
         let only_moved = self.view_retention.build_scopes.last() == Some(&true);
         let previous = only_moved
-            .then(|| self.rendered_frame.retained_views.find(&id))
+            .then(|| self.rendered_frame.retained_views.find_item(&id))
             .flatten();
         if let Some(previous) = previous.filter(|_| replay) {
             let size = self.rendered_frame.retained_views.records[previous].context.bounds.size;
@@ -602,6 +599,9 @@ impl Window {
                             Some(layout.dependencies),
                             cx,
                         );
+                        if let Some(index) = *record {
+                            self.next_frame.retained_views.records[index].item = true;
+                        }
                         self.frame_work.stats.items_built += 1;
                     }
                     _ => {

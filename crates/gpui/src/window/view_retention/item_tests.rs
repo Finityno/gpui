@@ -101,6 +101,7 @@ impl Render for StackView {
                 calls.built.borrow_mut().push(ix);
                 let clicked = calls.clicked.clone();
                 let paragraph = paragraphs[ix].read(cx);
+                let tint = cx.try_global::<Tint>().map_or(0, |tint| tint.0);
                 let text = format!("{ix}: {}", WORDS[paragraph.words % WORDS.len()]);
                 let selected = paragraph.selected.start..paragraph.selected.end.min(text.len());
                 let caret = paragraph.caret;
@@ -113,7 +114,7 @@ impl Render for StackView {
                     .h(px(item_height(ix)))
                     .line_height(px(36.))
                     .overflow_hidden()
-                    .bg(PALETTE[(ix + accent) % PALETTE.len()])
+                    .bg(PALETTE[(ix + accent + tint) % PALETTE.len()])
                     .hover(|style| style.bg(PALETTE[3]))
                     .on_mouse_down(MouseButton::Left, move |_, _, _| clicked.borrow_mut().push(ix))
                     .child(
@@ -269,11 +270,22 @@ impl Element for Stack {
 /// Draws the stack scrolled inside a clip.
 struct Host {
     stack: Entity<StackView>,
+    /// Drawn beside the stack, for a frame to have something to build that
+    /// leaves the stack alone.
+    side: Entity<Badge>,
+    /// Draws the stack as a cached view, laid out by the size given for it.
+    cached: bool,
     scroll: f32,
 }
 
 impl Render for Host {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let stack = crate::AnyView::from(self.stack.clone());
+        let stack = if self.cached {
+            stack.cached(crate::StyleRefinement::default().w(px(180.)).h(px(item_top(ITEMS)))).into_any_element()
+        } else {
+            stack.into_any_element()
+        };
         div().size_full().relative().child(
             div()
                 .absolute()
@@ -282,8 +294,9 @@ impl Render for Host {
                 .w(px(180.))
                 .h(px(VIEW_HEIGHT))
                 .overflow_hidden()
-                .child(div().absolute().top(px(-self.scroll)).child(self.stack.clone())),
+                .child(div().absolute().top(px(-self.scroll)).child(stack)),
         )
+        .child(div().absolute().top_0().left(px(300.)).child(self.side.clone()))
     }
 }
 
@@ -293,6 +306,12 @@ struct Fixture {
 }
 
 fn fixture(cx: &mut TestAppContext) -> Fixture {
+    fixture_with(true, false, cx)
+}
+
+/// `badges`: whether every fourth item has a view in it; `cached`: whether
+/// the stack is a cached view.
+fn fixture_with(badges: bool, cached: bool, cx: &mut TestAppContext) -> Fixture {
     cx.update(|cx| {
         cx.set_view_retention(true);
         cx.set_item_replay(true);
@@ -304,10 +323,12 @@ fn fixture(cx: &mut TestAppContext) -> Fixture {
             let paragraphs = (0..ITEMS)
                 .map(|ix| cx.new(|_| Paragraph { words: ix, ..Default::default() }))
                 .collect();
-            let badges = (0..ITEMS).map(|ix| cx.new(|_| Badge { ix })).collect();
+            let badges = (0..if badges { ITEMS } else { 0 }).map(|ix| cx.new(|_| Badge { ix })).collect();
             let state = Rc::new(RefCell::new(StackState { items: RecordedItems::new(), laid_out: 0..0 }));
             Host {
                 stack: cx.new(|_| StackView { state, paragraphs, badges, accent: 0, calls }),
+                side: cx.new(|_| Badge { ix: 0 }),
+                cached,
                 scroll: 0.,
             }
         })
@@ -404,6 +425,24 @@ impl Fixture {
             let stack = window.read_with(cx, |host, _| host.stack.clone()).unwrap();
             stack.update(cx, |stack, cx| update(stack, cx));
         }
+    }
+
+    fn update_side(&self, cx: &mut TestAppContext) {
+        for window in self.windows {
+            let side = window.read_with(cx, |host, _| host.side.clone()).unwrap();
+            side.update(cx, |side, cx| {
+                side.ix += 1;
+                cx.notify();
+            });
+        }
+    }
+
+    /// How many records the first window's last frame holds.
+    fn records(&self, cx: &mut TestAppContext) -> usize {
+        cx.update_window(self.windows[0].into(), |_, window, _| {
+            window.rendered_frame.retained_views.records.len()
+        })
+        .unwrap()
     }
 
     fn update_paragraph(&self, cx: &mut TestAppContext, ix: usize, update: impl Fn(&mut Paragraph)) {
@@ -532,10 +571,10 @@ fn a_press_lands_on_the_moved_item_under_it() {
 /// them draw what drawing from scratch draws, at scale factors 1, 1.25 and 2.
 #[test]
 fn random_histories_match_frames_drawn_from_scratch() {
-    for seed in 0..12u64 {
+    for seed in 0..24u64 {
         let mut replayed = 0;
         let mut cx = context(seed);
-        let fixture = fixture(&mut cx);
+        let fixture = fixture_with(seed % 2 == 0, seed % 4 < 2, &mut cx);
         for window in fixture.windows {
             cx.test_window(window.into()).simulate_scale_factor_change([1.0, 1.25, 2.0][seed as usize % 3]);
         }
@@ -554,6 +593,11 @@ fn random_histories_match_frames_drawn_from_scratch() {
                 };
                 fixture.scroll_by(&mut cx, by);
                 what += &format!("scroll by {by} ");
+            }
+            // Often enough in a frame of its own, which leaves the stack be.
+            if rng.random_bool(0.3) {
+                fixture.update_side(&mut cx);
+                what += "side ";
             }
             match rng.random_range(0..12) {
                 0 | 1 => {
@@ -579,7 +623,7 @@ fn random_histories_match_frames_drawn_from_scratch() {
                     });
                     what += &format!("caret in {ix}");
                 }
-                6 => {
+                6 if seed % 2 == 0 => {
                     fixture.update_stacks(&mut cx, |stack, cx| stack.badges[ix / 4 * 4].update(cx, |_, cx| cx.notify()));
                     what += &format!("badge {} notified", ix / 4 * 4);
                 }
@@ -590,12 +634,77 @@ fn random_histories_match_frames_drawn_from_scratch() {
                     });
                     what += "accent";
                 }
+                // Drawn on a frame that something else asks for.
+                8 => {
+                    cx.update(|cx| cx.set_global(Tint(step)));
+                    fixture.update_side(&mut cx);
+                    what += "tint";
+                }
                 _ => {}
             }
             let (work, _) = fixture.draw_matching(&mut cx, &format!("seed {seed} step {step}: {what}"));
             replayed += work.items_replayed;
         }
         assert!(replayed > 0, "seed {seed} drew no item again");
+    }
+}
+
+/// What the items are tinted by: read by each as it is built, and by nothing
+/// around them. Nothing is notified when it changes.
+struct Tint(usize);
+
+impl crate::Global for Tint {}
+
+/// A change to what only an item read is drawn also on a frame where a view
+/// beside the stack is built, and the views around both are drawn again
+/// around what changed.
+#[test]
+fn a_changed_item_is_built_beside_another_changed_view() {
+    for (badges, cached) in [(true, false), (false, false), (true, true), (false, true)] {
+        let mut cx = context(0);
+        let fixture = fixture_with(badges, cached, &mut cx);
+        fixture.settle(&mut cx);
+        for step in 0..3 {
+            fixture.update_paragraph(&mut cx, 2, |paragraph| paragraph.words += 1);
+            fixture.update_side(&mut cx);
+            fixture.draw_matching(&mut cx, &format!("item and side changed, {step}, badges {badges}, cached {cached}"));
+            fixture.update_side(&mut cx);
+            fixture.draw_matching(&mut cx, &format!("side changed, {step}, badges {badges}, cached {cached}"));
+            cx.update(|cx| cx.set_global(Tint(step + 1)));
+            fixture.update_side(&mut cx);
+            fixture.draw_matching(&mut cx, &format!("tint and side changed, {step}, badges {badges}, cached {cached}"));
+        }
+    }
+}
+
+/// A frame that leaves the stack alone holds no record for each of its items,
+/// and the next that scrolls it still finds them.
+#[test]
+fn items_of_a_view_left_alone_cost_its_frames_nothing() {
+    let mut cx = context(0);
+    let fixture = fixture_with(false, false, &mut cx);
+    fixture.settle(&mut cx);
+    let leave_alone = |cx: &mut TestAppContext| {
+        for _ in 0..3 {
+            fixture.update_side(cx);
+            let (work, built) = fixture.draw_matching(cx, "side changed");
+            assert_eq!((work.items_built, work.items_replayed, built.len()), (0, 0, 0), "{work:?}");
+        }
+        fixture.records(cx)
+    };
+    let alone = leave_alone(&mut cx);
+    fixture.update_paragraph(&mut cx, 3, |paragraph| paragraph.selected = 1..6);
+    let (_, built) = fixture.draw_matching(&mut cx, "an item set aside changed");
+    assert!(built.contains(&3), "{built:?}");
+    assert_eq!(leave_alone(&mut cx), alone);
+    for (step, by) in [30., 2., -30.].into_iter().enumerate() {
+        fixture.scroll_by(&mut cx, by);
+        let (work, _) = fixture.draw_matching(&mut cx, &format!("scroll {step} after a pause"));
+        assert!(work.items_replayed > work.items_built, "scroll {step}: {work:?}");
+        let with_items = fixture.records(&mut cx);
+        assert!(alone + 5 < with_items, "{alone} records with the stack alone, {with_items} with its items");
+        fixture.update_side(&mut cx);
+        fixture.draw_matching(&mut cx, "side changed between scrolls");
     }
 }
 
