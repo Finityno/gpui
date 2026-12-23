@@ -4,9 +4,8 @@
 
 use super::{describe_frame, first_difference};
 use crate::{
-    AppContext as _, Context, Entity, IntoElement, ListAlignment, ListState, ParentElement as _, Pixels,
-    Render, Styled as _, TestAppContext, Window, WindowHandle, bounds, canvas, div, fill, list,
-    px, rgb, size,
+    Context, Entity, ListAlignment, ListState, Pixels, TestAppContext, Window, WindowHandle, bounds,
+    canvas, div, fill, list, prelude::*, px, rgb, size,
 };
 use std::{cell::Cell, rc::Rc};
 
@@ -49,7 +48,11 @@ impl Render for Bar {
         if self.sized {
             return div().w(px(8.)).h(length(&self.list)).bg(rgb(0x00ff00)).into_any_element();
         }
-        thumb(&self.list).into_any_element()
+        div()
+            .id("bar")
+            .hover(|style| style.bg(rgb(0xffff00)))
+            .child(thumb(&self.list))
+            .into_any_element()
     }
 }
 
@@ -66,6 +69,36 @@ fn thumb(list: &ListState) -> impl IntoElement {
     .size(px(8.))
 }
 
+/// A list whose first row is as high as another list is long, and a bar that
+/// reads this one.
+struct Mirror {
+    rows: Entity<MirrorRows>,
+    bar: Entity<Bar>,
+}
+
+struct MirrorRows {
+    of: ListState,
+    list: ListState,
+}
+
+impl Render for MirrorRows {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let of = self.of.clone();
+        list(self.list.clone(), move |ix, _, _| {
+            let height = if ix == 0 { length(&of) } else { px(40.) };
+            div().w(px(50.)).h(height).into_any_element()
+        })
+        .w_full()
+        .h(px(60.))
+    }
+}
+
+impl Render for Mirror {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div().child(self.rows.clone()).child(self.bar.clone())
+    }
+}
+
 /// A view around a bar that reads nothing itself.
 struct Frame(Entity<Bar>);
 
@@ -79,6 +112,7 @@ struct Root {
     rows: Entity<Rows>,
     bars: Vec<Entity<Bar>>,
     framed: Entity<Frame>,
+    mirror: Option<Entity<Mirror>>,
     /// Drawn by this view itself.
     own_thumb: Option<ListState>,
 }
@@ -90,6 +124,7 @@ impl Render for Root {
             .child(self.rows.clone())
             .children(self.bars.iter().cloned())
             .child(self.framed.clone())
+            .children(self.mirror.clone())
             .children(self.own_thumb.as_ref().map(thumb))
             .child(div().size(px(4.)).bg(rgb(0x0000ff)))
     }
@@ -121,6 +156,7 @@ impl Fixture {
                 let bars = (0..bars).map(|_| bar()).collect();
                 let framed = bar();
                 Root {
+                    mirror: None,
                     own_thumb: own_thumb.then(|| list.clone()),
                     rows: cx.new(|_| Rows { list, row }),
                     bars,
@@ -261,6 +297,75 @@ fn a_view_reading_a_list_nested_in_it_follows_in_the_next_frame() {
         assert_shows(&resting, &expected, &format!("row {height}"));
         fixture.frame();
     }
+}
+
+/// A view built for a late change can hold a list that measures its rows by
+/// it, and a view that reads that list in turn: each is built in the same
+/// frame, from the outermost in.
+#[test]
+fn a_late_change_reaches_the_views_reading_a_list_it_changed() {
+    let mut fixture = Fixture::new(1, false, false);
+    let renders = Rc::new(Cell::new(0));
+    fixture
+        .window
+        .update(&mut fixture.cx, |root, _, cx| {
+            let of = root.bars[0].read(cx).list.clone();
+            let list = ListState::new(5, ListAlignment::Top, px(0.)).measure_all();
+            let rows = cx.new(|_| MirrorRows { of, list: list.clone() });
+            let bar = cx.new(|_| Bar { list, sized: false, renders: renders.clone() });
+            root.mirror = Some(cx.new(|_| Mirror { rows, bar }));
+            cx.notify();
+        })
+        .unwrap();
+    fixture.frame();
+    fixture.rest();
+    fixture.frame();
+    for notify_root in [false, true] {
+        for height in [4000., 90.] {
+            let before = renders.get();
+            let shown = change_and_draw(&mut fixture, height, notify_root);
+            assert_eq!(renders.get(), before + 1, "the inner reader is built once");
+            assert!(fixture.rest() <= 1);
+            let expected = fixture.from_scratch();
+            assert_shows(&shown, &expected, &format!("root notified {notify_root}, row {height}"));
+            fixture.frame();
+        }
+    }
+}
+
+/// A view built late under the pointer is drawn hovered, and is drawn again
+/// without it once the pointer leaves.
+#[test]
+fn a_view_built_late_keeps_the_hover_it_is_drawn_by() {
+    let mut fixture = Fixture::new(1, false, false);
+    // The bar is right below the list, which is 200 px high.
+    let on_the_bar = crate::point(px(4.), px(204.));
+    let away = crate::point(px(300.), px(20.));
+    let hovered = |shown: &[String]| {
+        let yellow = format!("{:?}", crate::Hsla::from(rgb(0xffff00)));
+        shown.iter().any(|line| line.contains(&yellow))
+    };
+    for (at, height) in [(on_the_bar, 90.), (on_the_bar, 20.), (away, 20.), (away, 90.)] {
+        let mut cx = crate::VisualTestContext::from_window(fixture.window.into(), &fixture.cx);
+        cx.simulate_mouse_move(at, None, crate::Modifiers::default());
+        fixture.frame();
+        fixture.rest();
+        let shown = change_and_draw(&mut fixture, height, false);
+        assert_eq!(hovered(&shown), at == on_the_bar, "row {height}");
+        assert!(fixture.rest() <= 1);
+        let expected = fixture.from_scratch();
+        assert_shows(&shown, &expected, &format!("row {height}"));
+        fixture.frame();
+    }
+    // Moved away with nothing else changed since a late build.
+    let mut cx = crate::VisualTestContext::from_window(fixture.window.into(), &fixture.cx);
+    cx.simulate_mouse_move(on_the_bar, None, crate::Modifiers::default());
+    fixture.frame();
+    let shown = change_and_draw(&mut fixture, 40., false);
+    assert!(hovered(&shown));
+    let mut cx = crate::VisualTestContext::from_window(fixture.window.into(), &fixture.cx);
+    cx.simulate_mouse_move(away, None, crate::Modifiers::default());
+    assert!(!hovered(&fixture.frame()));
 }
 
 /// A list that measures what it did builds no view that reads it, and asks
