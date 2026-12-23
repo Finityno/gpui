@@ -8315,7 +8315,6 @@ mod partial_present_tests {
         use gpui::PresentOutcome;
         use objc2_core_foundation::CFRetained;
         use objc2_io_surface::IOSurfaceRef;
-        use std::time::Duration;
 
         #[derive(Default)]
         struct Shown {
@@ -8338,7 +8337,6 @@ mod partial_present_tests {
                 }
                 let shown = &mut *shown.lock();
                 let landed = shown.frames.len();
-                std::thread::sleep(Duration::from_micros(landed as u64 % 4 * 500));
                 let texture = crate::surface_swapchain::surface_texture(&device, &frame.surface, frame.placement.size)
                     .expect("a texture of the surface");
                 shown.frames.push(super::readback::rgba_image(
@@ -8378,10 +8376,21 @@ mod partial_present_tests {
         };
         let mut previous = scene_of(&colors, false);
         let mut presented = Vec::new();
-        let (mut resized, mut failed, mut most_surfaces) = (0, 0, 0);
+        let (mut resized, mut failed, mut late, mut most_surfaces) = (0, 0, 0, 0);
         for step in 0..600 {
             for _ in 0..random.below(3) {
                 colors[random.below(24) as usize] = random.color();
+            }
+            // Presents land only once something waits for them: either here,
+            // before the next frame is drawn, or while it is, which has to
+            // wait when it needs the surface one gives back.
+            if let Some(swapchain) = &renderer.swapchain {
+                if swapchain.presenter.is_held() && random.below(3) > 0 {
+                    late += 1;
+                } else {
+                    let held = swapchain.presenter.hold();
+                    swapchain.presenter.release_when_waiting(held);
+                }
             }
             let mut scene = scene_of(&colors, step / 100 % 2 == 1);
             scene.compare_static_quads(&previous, size);
@@ -8403,15 +8412,10 @@ mod partial_present_tests {
                 _ => {}
             }
             renderer.set_presents_with_transaction(random.below(6) == 0);
-            // One that finds no surface is drawn again or, like one that a
-            // later scene overtakes, never.
-            let mut outcome = PresentOutcome::Deferred;
-            if has_to_be_whole || random.below(8) > 0 {
-                outcome = renderer.draw(&scene).outcome;
-                while outcome == PresentOutcome::Deferred && (has_to_be_whole || random.below(4) > 0) {
-                    std::thread::sleep(Duration::from_micros(200));
-                    outcome = renderer.draw(&scene).outcome;
-                }
+            // One that a later scene overtakes is never drawn.
+            let drawn = has_to_be_whole || random.below(8) > 0;
+            if drawn {
+                assert_eq!(renderer.draw(&scene).outcome, PresentOutcome::Presented, "step {step}");
             }
             if has_to_be_whole {
                 assert_eq!(renderer.full_presents, whole + 1, "step {step}");
@@ -8420,7 +8424,7 @@ mod partial_present_tests {
                 let one = crate::surface_swapchain::surface_bytes(&renderer.device, size)?;
                 most_surfaces = most_surfaces.max(swapchain.allocated_bytes() / one);
             }
-            if outcome == PresentOutcome::Presented {
+            if drawn {
                 presented.push((step, size, scene_of(&colors, step / 100 % 2 == 1)));
             }
             previous = scene;
@@ -8435,7 +8439,8 @@ mod partial_present_tests {
             assert!(*frame == expected, "the frame of step {step} is not what a whole one is");
         }
         assert!(partial > 150, "{partial} in part, {whole} whole");
-        assert!(resized > 5 && failed > 5 && most_surfaces >= 3, "{resized}, {failed}, {most_surfaces}");
+        assert!(late > 150 && resized > 5 && failed > 5, "{late}, {resized}, {failed}");
+        assert!(most_surfaces >= 3, "{most_surfaces}");
         Ok(())
     }
 
