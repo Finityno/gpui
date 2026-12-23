@@ -32,6 +32,27 @@ impl RoundedClipRegion {
         inside_corner && self.parent.as_ref().is_none_or(|parent| parent.contains(position))
     }
 
+    /// The left, top, right and bottom edges of what lies between the rounded
+    /// corners of this clip and of the ones around it: what stays between the
+    /// top and the bottom one, or between the left and the right one, is in
+    /// no corner. An edge without a rounded corner is no limit.
+    pub(crate) fn between_corners(&self) -> [f32; 4] {
+        let Corners { top_left, top_right, bottom_right, bottom_left } = self.corners.map(|radius| radius.0);
+        let (near, far) = (self.bounds.origin, self.bounds.bottom_right());
+        let edge = |at: Pixels, radius: f32, inward: f32| {
+            if radius > 0. { at.0 + inward * radius } else { -inward * f32::INFINITY }
+        };
+        let own = [
+            edge(near.x, top_left.max(bottom_left), 1.),
+            edge(near.y, top_left.max(top_right), 1.),
+            edge(far.x, top_right.max(bottom_right), -1.),
+            edge(far.y, bottom_left.max(bottom_right), -1.),
+        ];
+        let Some(parent) = &self.parent else { return own };
+        let around = parent.between_corners();
+        [own[0].max(around[0]), own[1].max(around[1]), own[2].min(around[2]), own[3].min(around[3])]
+    }
+
     pub(crate) fn depth(&self) -> usize {
         1 + self.parent.as_ref().map_or(0, |parent| parent.depth())
     }

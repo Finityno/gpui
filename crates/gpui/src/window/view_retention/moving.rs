@@ -29,7 +29,10 @@
 //!   more of it shows than showed, moved, if nothing in it read the content
 //!   mask as it prepainted ([`Window::content_mask`]): what was culled stays
 //!   out of view, and every mask edge that was the one around it is moved to
-//!   the one around it now;
+//!   the one around it now. Neither is asked along an axis on which the mask
+//!   around the view stands to the view as it did (see [`beside_moved_mask`]):
+//!   a column scrolled up or down is clipped at its sides as it was, unless
+//!   what it drew passes a rounded corner of the clip;
 //! - it deferred nothing (an anchored popover places itself against the
 //!   window, which does not move with it), holds no input handler (the
 //!   platform asks the focused input for bounds), was not painted inside a
@@ -186,6 +189,36 @@ pub(crate) fn clipped_only_inside(extent: [f32; 4], mask: [f32; 4], outer: [f32;
         || (top < mask_top - EPSILON && outer_edge(mask_top, outer_top))
         || (right > mask_right + EPSILON && outer_edge(mask_right, outer_right))
         || (bottom > mask_bottom + EPSILON && outer_edge(mask_bottom, outer_bottom)))
+}
+
+/// `limits`, the edges that what a view drew is held against, without those
+/// of each axis along which the mask around the view stands to it as it did:
+/// `old_outer`, moved with the view, is `new_outer` there, and the view at
+/// `bounds` lies between its edges. What was culled or clipped past those
+/// edges (ink that reaches out of a column of text) is so again, and what
+/// comes into view along the other axis lies beyond the view's own edges.
+fn beside_moved_mask(
+    limits: [f32; 4],
+    bounds: [f32; 4],
+    old_outer: [f32; 4],
+    new_outer: [f32; 4],
+    delta: [f32; 2],
+) -> [f32; 4] {
+    const EPSILON: f32 = 1e-3;
+    let mut limits = limits;
+    for (axis, delta) in delta.into_iter().enumerate() {
+        let (near, far) = (axis, axis + 2);
+        let stands = |edge: usize| (old_outer[edge] + delta - new_outer[edge]).abs() < EPSILON;
+        if stands(near)
+            && stands(far)
+            && bounds[near] >= old_outer[near] - EPSILON
+            && bounds[far] <= old_outer[far] + EPSILON
+        {
+            limits[near] = f32::NEG_INFINITY;
+            limits[far] = f32::INFINITY;
+        }
+    }
+    limits
 }
 
 /// The edges of `bounds`, left, top, right and bottom.
@@ -553,10 +586,37 @@ impl Window {
             return Err(MoveRefusal::PlacedAccessibilityNode);
         }
         let frame = &self.rendered_frame;
+        let at_corner = self.rounded_clip.as_ref().is_some_and(|clip| {
+            let drawn = paint.start.scene_index..paint.end.scene_index;
+            [[0., 0.], [delta.x.0, delta.y.0]].into_iter().any(|[dx, dy]| {
+                let [left, top, right, bottom] = clip.between_corners().map(|edge| edge * scale_factor);
+                let (dx, dy) = (dx * scale_factor, dy * scale_factor);
+                let (from, to) = (f32::NEG_INFINITY, f32::INFINITY);
+                !frame.scene.drawn_inside(drawn.clone(), [from, top - dy, to, bottom - dy])
+                    && !frame.scene.drawn_inside(drawn.clone(), [left - dx, from, right - dx, to])
+            })
+        });
+        let beside = |limits: [f32; 4]| {
+            if at_corner {
+                return limits;
+            }
+            beside_moved_mask(
+                limits,
+                edges(&context.bounds),
+                outer,
+                edges(&mask.bounds),
+                [delta.x.0, delta.y.0],
+            )
+        };
+        // Painted in another mask than it was prepainted in, it may be again,
+        // in one not known here.
+        let beside_painted = |limits: [f32; 4]| {
+            if record.paint_mask == context.content_mask { beside(limits) } else { limits }
+        };
         if shrinking
             && !frame.scene.drawn_inside(
                 paint.start.scene_index..paint.end.scene_index,
-                scaled_edges(&self.cover_bounds(context.bounds)),
+                beside_painted(scaled_edges(&self.cover_bounds(context.bounds))),
             )
         {
             return Err(MoveRefusal::DrawnOutside);
@@ -576,7 +636,7 @@ impl Window {
                 clipped_only_inside(
                     edges(&hitbox.bounds),
                     edges(&hitbox.content_mask.bounds),
-                    outer,
+                    beside(outer),
                 )
             });
         if !hitboxes_clipped_inside {
@@ -587,7 +647,7 @@ impl Window {
         }
         if !frame.scene.clipped_only_inside(
             paint.start.scene_index..paint.end.scene_index,
-            scaled_edges(&self.cover_bounds(record.paint_mask.bounds)),
+            beside_painted(scaled_edges(&self.cover_bounds(record.paint_mask.bounds))),
         ) {
             return Err(MoveRefusal::PrimitiveClippedByOuterMask);
         }

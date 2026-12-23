@@ -2602,10 +2602,12 @@ pub(crate) fn describe_frame(window: &Window) -> Vec<String> {
     lines.sort_unstable();
     let frame = &window.rendered_frame;
     lines.extend(frame.hitboxes.iter().map(|hitbox| {
+        // Clipped to nothing, it is nowhere, whichever edge did it.
+        let visible = hitbox.bounds.intersect(&hitbox.content_mask.bounds);
         format!(
             "hitbox {:?} {:?} {:?}",
             rounded_pixels(hitbox.bounds),
-            rounded_pixels(hitbox.bounds.intersect(&hitbox.content_mask.bounds)),
+            (!visible.is_empty()).then(|| rounded_pixels(visible)),
             hitbox.behavior
         )
     }));
