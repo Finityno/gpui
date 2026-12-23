@@ -969,20 +969,17 @@ impl RetainedViews {
         if self.holders.is_empty() || self.by_id.contains_key(id) {
             return self.find(id);
         }
-        let holds = |record: &ViewRecord| {
+        // An item's id begins with the id of the view it is in. Each holder
+        // is asked once: its items are found by id from then on.
+        let position = self.holders.iter().position(|holder| {
+            let record = &self.records[*holder];
+            let depth = record.id.len();
             matches!(record.paint, PaintStatus::Painted { .. })
-                && record.set_aside.as_ref().is_some_and(|items| {
-                    items
-                        .records
-                        .iter()
-                        .any(|item| item.id.last() == id.last() && item.id == *id)
-                })
-        };
-        let holder = self
-            .holders
-            .iter()
-            .copied()
-            .find(|holder| holds(&self.records[*holder]))?;
+                && depth < id.len()
+                && record.id.last() == id.get(depth - 1)
+                && id.starts_with(&record.id)
+        })?;
+        let holder = self.holders.swap_remove(position);
         let items: Vec<ViewRecord> = self.records[holder].items_put_back().collect();
         for item in items {
             self.push(item);
