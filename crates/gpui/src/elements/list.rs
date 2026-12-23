@@ -154,10 +154,13 @@ struct StateInner {
     /// Tells this list's rows' records from another list's; see
     /// [`crate::window::view_retention::list_rows`].
     serial: u64,
-    /// With list row replay on, the scale factor the list was last
-    /// prepainted at: the wheel and the scrollbar then scroll it by whole
-    /// device pixels, which is what its rows can be drawn again moved by.
+    /// With list row replay on, or with recorded items in its rows, the scale
+    /// factor the list was last prepainted at: the wheel and the scrollbar
+    /// then scroll it by whole device pixels, which is what its rows, or the
+    /// items in them, can be drawn again moved by.
     snap_scale: Option<f32>,
+    /// Whether a row ever laid out [`crate::RecordedItems`].
+    holds_recorded_items: bool,
     /// The wheel scroll the snapping left over, carried into the events of
     /// the next listener painted, and the listener whose events scroll from
     /// that carry: a slow wheel still moves the list, a device pixel at a
@@ -840,6 +843,7 @@ impl ListState {
             at_end_answer: None,
             serial: crate::window::view_retention::list_rows::next_list_serial(),
             snap_scale: None,
+            holds_recorded_items: false,
             wheel_remainder: px(0.),
             wheel_carry: px(0.),
             wheel_listener: None,
@@ -1788,8 +1792,8 @@ impl ListState {
 }
 
 impl StateInner {
-    /// `scroll_top`, at most `scroll_max`, on a whole device pixel when list
-    /// row replay is on (see `snap_scale`); as it is otherwise.
+    /// `scroll_top`, at most `scroll_max`, on a whole device pixel with a
+    /// `snap_scale`; as it is otherwise.
     fn snap_to_device_pixels(&self, scroll_top: Pixels, scroll_max: Pixels) -> Pixels {
         let Some(scale) = self.snap_scale.filter(|scale| *scale > 0.) else {
             return scroll_top;
@@ -2799,7 +2803,11 @@ impl Element for List {
         // scrolled as they were and drawn again only when that lands them on
         // whole device pixels.
         state.snap_scale = Some(window.scale_factor())
-            .filter(|scale| cx.records_list_rows() && scale.fract() == 0.);
+            .filter(|scale| {
+                (cx.records_list_rows() || (state.holds_recorded_items && cx.records_items()))
+                    && scale.fract() == 0.
+            });
+        let items_before = window.view_retention.items_laid_out;
         let mut records = cx.records_list_rows().then(|| RowRecords {
             replay: window.list_rows_replayable(
                 &[&state.scrolls, &state.version, &state.item_version, &state.at_end],
@@ -2842,6 +2850,7 @@ impl Element for List {
             }
         };
 
+        state.holds_recorded_items |= window.view_retention.items_laid_out != items_before;
         state.last_layout_bounds = Some(bounds);
         state.last_padding = Some(padding);
         if let Some(handler) = self.rows_replayed.as_mut() {

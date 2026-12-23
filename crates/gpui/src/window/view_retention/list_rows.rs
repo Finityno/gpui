@@ -34,10 +34,11 @@ use super::{
     splice::view_entity,
 };
 use crate::{
-    AnyElement, App, Bounds, ElementId, GlobalElementId, LayoutId, Pixels, Point, SharedString,
+    AnyElement, App, AvailableSpace, Bounds, ElementId, GlobalElementId, LayoutId, Pixels, Point, SharedString,
     Size, Window,
 };
 use std::{
+    cell::Cell,
     rc::Rc,
     sync::{
         OnceLock,
@@ -55,6 +56,11 @@ pub(crate) fn list_row_replay_from_environment() -> bool {
             Ok("1" | "true")
         )
     })
+}
+
+/// Whether the environment turns `name` on, with `1` or `true`.
+pub(crate) fn from_environment(name: &str) -> bool {
+    matches!(std::env::var(name).as_deref(), Ok("1" | "true"))
 }
 
 /// A number no other list state has, for its rows' records to be told apart
@@ -312,6 +318,17 @@ impl Window {
         bounds: Bounds<Pixels>,
         cx: &mut App,
     ) -> Option<usize> {
+        let record = self.prepaint_replayed_record(previous, bounds, cx);
+        self.frame_work.stats.list_rows_replayed += u64::from(record.is_some());
+        record
+    }
+
+    fn prepaint_replayed_record(
+        &mut self,
+        previous: usize,
+        bounds: Bounds<Pixels>,
+        cx: &mut App,
+    ) -> Option<usize> {
         let moved = if self.view_context_matches(previous, bounds) {
             None
         } else {
@@ -323,7 +340,6 @@ impl Window {
                 }
             }
         };
-        self.frame_work.stats.list_rows_replayed += 1;
         // What the row and the views in it used as they were laid out, as a
         // view drawn again uses it as it is laid out (outside its prepaint,
         // which copies what was used there).
@@ -358,5 +374,271 @@ impl Window {
     /// `index` in this frame.
     pub(crate) fn paint_replayed_list_row(&mut self, index: usize) {
         self.reuse_view_paint(index);
+    }
+}
+
+/// What an element that lays out items of its own (a virtualized stack that
+/// is not a [`crate::list`]) keeps for them to be drawn again from the last
+/// frame, moved, on frames where the view drawing the element is built only
+/// for being somewhere else than it was.
+///
+/// Kept by the element's state, across frames. Items are known by their
+/// index: whatever changes which item an index stands for, or what an item is
+/// drawn by besides what drawing it reads, has to be told with
+/// [`Self::changed`]. The space the items are laid out in need not be: all of
+/// them are laid out in the same, and built when it is another than before.
+#[derive(Clone)]
+pub struct RecordedItems {
+    serial: u64,
+    version: StateVersion,
+    space: Rc<Cell<Option<Size<AvailableSpace>>>>,
+}
+
+impl Default for RecordedItems {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RecordedItems {
+    /// Records for the items of one element, none drawn yet.
+    pub fn new() -> Self {
+        Self {
+            serial: next_list_serial(),
+            version: StateVersion::default(),
+            space: Rc::default(),
+        }
+    }
+
+    fn laid_out_in(&self, space: Size<AvailableSpace>) {
+        let last = self.space.replace(Some(space));
+        self.version.bump_if(last.is_some_and(|last| last != space));
+    }
+
+    /// Has every item built the next time it is drawn.
+    pub fn changed(&self) {
+        self.version.bump();
+    }
+}
+
+/// An item laid out by [`Window::lay_out_item`], to be prepainted and painted
+/// in the same frame.
+pub struct RecordedItem {
+    size: Size<Pixels>,
+    drawing: ItemDrawing,
+}
+
+enum ItemDrawing {
+    /// Built, and recorded with `layout`, unless items are not recorded.
+    Built {
+        element: AnyElement,
+        id: Option<GlobalElementId>,
+        layout: Option<RowLayout>,
+        only_moved: bool,
+        record: Option<usize>,
+    },
+    /// To be drawn again from last frame's record `previous`, into `record`;
+    /// built after all without one.
+    Replayed { previous: Option<usize>, record: Option<usize> },
+}
+
+impl RecordedItem {
+    /// The size the item was laid out at.
+    pub fn size(&self) -> Size<Pixels> {
+        self.size
+    }
+
+    /// Whether the item is drawn again from the last frame rather than built.
+    pub fn is_replayed(&self) -> bool {
+        matches!(self.drawing, ItemDrawing::Replayed { .. })
+    }
+
+    /// Leaves no record of the item, for it to be built on the next frame: it
+    /// is not what it will be, for a reason that drawing it does not read. An
+    /// item that was to be drawn again is built on this frame already:
+    /// [`Window::prepaint_item`] refuses it.
+    pub fn forget(&mut self) {
+        match &mut self.drawing {
+            ItemDrawing::Built { id, layout, .. } => {
+                *id = None;
+                *layout = None;
+            }
+            ItemDrawing::Replayed { previous, .. } => *previous = None,
+        }
+    }
+}
+
+impl App {
+    /// Turns drawing the items of [`RecordedItems`] again on or off. Only
+    /// takes effect with view retention on ([`App::set_view_retention`]).
+    pub fn set_item_replay(&mut self, enabled: bool) {
+        if self.item_replay != enabled {
+            self.item_replay = enabled;
+            self.refresh_windows();
+        }
+    }
+
+    /// Whether [`App::set_item_replay`] is on.
+    pub fn item_replay(&self) -> bool {
+        self.item_replay
+    }
+
+    pub(crate) fn records_items(&self) -> bool {
+        self.item_replay && self.view_retention()
+    }
+}
+
+impl Window {
+    /// Lays out item `index` of `items`, built by `render`, in
+    /// `available_space`; or finds that it can be drawn again from the last
+    /// frame, at the size it had, if what is being built is built only for
+    /// being somewhere else, and nothing the item read changed.
+    ///
+    /// Drawn again, `render` is not called: whatever else it does for an item
+    /// happens only on the frames that build it.
+    pub fn lay_out_item(
+        &mut self,
+        items: &RecordedItems,
+        index: usize,
+        available_space: Size<AvailableSpace>,
+        render: &mut dyn FnMut(&mut Window, &mut App) -> AnyElement,
+        cx: &mut App,
+    ) -> RecordedItem {
+        self.lay_out_item_with(items, index, available_space, render, true, cx)
+    }
+
+    /// As [`Self::lay_out_item`], always built: for an item that could not be
+    /// drawn again where it is ([`Self::prepaint_item`]).
+    pub fn build_item(
+        &mut self,
+        items: &RecordedItems,
+        index: usize,
+        available_space: Size<AvailableSpace>,
+        render: &mut dyn FnMut(&mut Window, &mut App) -> AnyElement,
+        cx: &mut App,
+    ) -> RecordedItem {
+        self.lay_out_item_with(items, index, available_space, render, false, cx)
+    }
+
+    fn lay_out_item_with(
+        &mut self,
+        items: &RecordedItems,
+        index: usize,
+        available_space: Size<AvailableSpace>,
+        render: &mut dyn FnMut(&mut Window, &mut App) -> AnyElement,
+        replay: bool,
+        cx: &mut App,
+    ) -> RecordedItem {
+        if !cx.records_items() || self.view_retention.build_scopes.is_empty() {
+            let mut element = render(self, cx);
+            let size = element.layout_as_root(available_space, self, cx);
+            return RecordedItem {
+                size,
+                drawing: ItemDrawing::Built { element, id: None, layout: None, only_moved: false, record: None },
+            };
+        }
+        self.view_retention.items_laid_out += 1;
+        items.laid_out_in(available_space);
+        let id = self.item_id(items.serial, index);
+        let only_moved = self.view_retention.build_scopes.last() == Some(&true);
+        let previous = only_moved
+            .then(|| self.rendered_frame.retained_views.find(&id))
+            .flatten();
+        if let Some(previous) = previous.filter(|_| replay) {
+            let size = self.rendered_frame.retained_views.records[previous].context.bounds.size;
+            // What the item inherits decides its size, and the items below it
+            // are placed by that before it is prepainted.
+            if self.inherits_as_recorded(previous)
+                && let Some(previous) = self.replayable_list_row(&id, size, cx)
+            {
+                return RecordedItem {
+                    size,
+                    drawing: ItemDrawing::Replayed { previous: Some(previous), record: None },
+                };
+            }
+        }
+        // What is nested in the item is as it was only if the item is.
+        let unchanged = previous.is_some() && self.reusable_record(&id, cx).is_ok();
+        let recording = self.begin_list_row_layout(&items.version, cx);
+        self.view_retention.build_scopes.push(unchanged);
+        let mut element = render(self, cx);
+        let size = element.layout_as_root(available_space, self, cx);
+        self.view_retention.build_scopes.pop();
+        let layout = self.finish_list_row_layout(recording, &element, cx);
+        RecordedItem {
+            size,
+            drawing: ItemDrawing::Built {
+                element,
+                id: Some(id),
+                layout: Some(layout),
+                only_moved: unchanged,
+                record: None,
+            },
+        }
+    }
+
+    /// Prepaints `item` at `origin`, returning whether it was: an item laid
+    /// out to be drawn again may turn out not to be what building it there
+    /// would draw. It is then built with [`Self::build_item`], and prepainted.
+    #[must_use]
+    pub fn prepaint_item(
+        &mut self,
+        item: &mut RecordedItem,
+        origin: Point<Pixels>,
+        cx: &mut App,
+    ) -> bool {
+        let size = item.size;
+        match &mut item.drawing {
+            ItemDrawing::Built { element, id, layout, only_moved, record } => {
+                self.view_retention.build_scopes.push(*only_moved);
+                match (id, layout.take()) {
+                    (Some(id), Some(layout)) => {
+                        let recording = self.begin_record_prepaint(id, ViewSource::default(), cx);
+                        element.prepaint_at(origin, self, cx);
+                        *record = self.finish_view_prepaint(
+                            recording,
+                            Bounds { origin, size },
+                            layout.layout,
+                            Some(layout.dependencies),
+                            cx,
+                        );
+                        self.frame_work.stats.items_built += 1;
+                    }
+                    _ => {
+                        element.prepaint_at(origin, self, cx);
+                    }
+                }
+                self.view_retention.build_scopes.pop();
+                true
+            }
+            ItemDrawing::Replayed { previous, record } => {
+                *record = previous.and_then(|previous| {
+                    self.prepaint_replayed_record(previous, Bounds { origin, size }, cx)
+                });
+                self.frame_work.stats.items_replayed += u64::from(record.is_some());
+                record.is_some()
+            }
+        }
+    }
+
+    /// Paints an item [`Self::prepaint_item`] prepainted.
+    pub fn paint_item(&mut self, item: &mut RecordedItem, cx: &mut App) {
+        match &mut item.drawing {
+            ItemDrawing::Built { element, id: Some(id), record, .. } => {
+                self.paint_list_row(*record, id, element, cx);
+            }
+            ItemDrawing::Built { element, .. } => element.paint(self, cx),
+            ItemDrawing::Replayed { record: Some(index), .. } => self.paint_replayed_list_row(*index),
+            ItemDrawing::Replayed { record: None, .. } => {}
+        }
+    }
+
+    fn item_id(&mut self, serial: u64, index: usize) -> GlobalElementId {
+        self.with_id(
+            ElementId::NamedInteger(SharedString::new_static("recorded-items"), serial),
+            |window| {
+                window.with_global_id(ElementId::Integer(index as u64), |id, _| id.clone())
+            },
+        )
     }
 }
