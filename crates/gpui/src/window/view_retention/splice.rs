@@ -203,7 +203,11 @@ impl Window {
     /// nested in it was), or something it read itself, or a hover it was
     /// drawn by itself, changed.
     fn own_rebuild_reason(&self, record: &ViewRecord, cx: &App) -> Option<ViewRebuildReason> {
-        let entity = view_entity(&record.id)?;
+        let Some(entity) = view_entity(&record.id) else {
+            // An item or a list's row, which reads for itself what the view
+            // around it then does not count as its own.
+            return self.record_rebuild_reason(record, cx);
+        };
         if self.dirty_views.contains(&entity) {
             return Some(ViewRebuildReason::Notified);
         }
@@ -221,6 +225,12 @@ impl Window {
         if cx.non_retainable_views.contains(&entity) {
             return Some(ViewRebuildReason::OptedOut);
         }
+        self.record_rebuild_reason(record, cx)
+    }
+
+    /// Why what `record` stands for, a view or not, has to be built, by what
+    /// it read itself and was drawn by.
+    fn record_rebuild_reason(&self, record: &ViewRecord, cx: &App) -> Option<ViewRebuildReason> {
         if record.layout_blocked
             || (self.view_retention.settling && record.unsettled)
             || !matches!(record.paint, PaintStatus::Painted { .. })
@@ -380,15 +390,26 @@ impl Window {
             // it has nothing of its own to build: it is spliced in turn.
             // Copied whole, its record would span a gap built at another
             // length than the one it had.
-            let subtree = index..=index + nested.nested;
-            if !subtree
-                .into_iter()
-                .any(|inner| self.own_rebuild_reason(&records[inner], cx).is_some())
-            {
+            let mut subtree = index..=index + nested.nested;
+            let Some(inner) = subtree
+                .find(|inner| self.own_rebuild_reason(&records[*inner], cx).is_some())
+            else {
                 index += nested.nested + 1;
                 continue;
-            }
-            if !Self::buildable_on_its_own(nested, record) {
+            };
+            // An item laid out as the layout of the view around it is asked
+            // for writes to that layout as it is built again, which on its
+            // own the view would take for another layout than it had. What a
+            // view with its items set aside answers for may be an item's.
+            let item_changed = !nested.source.cached
+                && std::iter::once(inner).chain(subtree).any(|inner| {
+                    let record = &records[inner];
+                    (record.item || record.set_aside.is_some())
+                        && self
+                            .own_rebuild_reason(record, cx)
+                            .is_some_and(|reason| reason != ViewRebuildReason::Notified)
+                });
+            if !Self::buildable_on_its_own(nested, record) || item_changed {
                 return None;
             }
             gaps.push(index);
@@ -513,16 +534,17 @@ impl Window {
         let writes_now = cx.entities.write_generation();
         let source = &self.rendered_frame.retained_views;
         let target = &mut self.next_frame.retained_views;
-        for index in records {
-            let record = &source.records[index];
+        target.unsettled |= source.records[records.clone()]
+            .iter()
+            .any(|record| record.unsettled);
+        let copy = |record: &ViewRecord, _: usize| {
             let paint = match record.paint {
                 PaintStatus::Painted { .. } => PaintStatus::Pending { anchor },
                 _ => PaintStatus::Unpainted,
             };
-            target.unsettled |= record.unsettled;
-            let copy = target.push(record.copied(from, to, paint, writes_now));
-            copied.push((copy, gap));
-        }
+            record.copied(from, to, paint, writes_now)
+        };
+        target.copy_records(source, records, false, copy, |copy| copied.push((copy, gap)));
     }
 
     /// Puts the window where the view of last frame's record `gap` was
@@ -601,9 +623,13 @@ impl Window {
         let inherited = self.enter_gap(gap, false);
         let scope = self.layout_keys.enter_prepaint_scope(layout_scope);
         let untracked = cx.push_untracked_reads(entity);
+        // Built for what changed in it, whatever the views around it are
+        // built for: its items are built, and recorded.
+        self.view_retention.build_scopes.push(false);
         let drawn = self.with_named_view(entity, ViewName::default(), |window| {
             draw(window, cx)
         });
+        self.view_retention.build_scopes.pop();
         cx.pop_untracked_reads(untracked);
         self.layout_keys.exit_prepaint_scope(scope);
         self.leave_gap(inherited, false);
@@ -638,9 +664,8 @@ impl Window {
                 index += nested.nested + 1;
                 continue;
             }
-            engine.keep_retained(&nested.prepaint_layout_keys);
-            if let Some(layout) = nested.layout.as_deref() {
-                engine.keep_retained(&layout.keys);
+            for keys in nested.prepaint_layout_keys().chain(nested.layout_keys()) {
+                engine.keep_retained(keys);
             }
             index += 1;
         }
@@ -885,6 +910,8 @@ impl Window {
                 layout_scope: record.layout_scope,
                 inherited_groups: record.inherited_groups.clone(),
                 layout_blocked: false,
+                item: false,
+                set_aside: None,
             };
             let target = &mut self.next_frame.retained_views;
             target.reused_any = true;

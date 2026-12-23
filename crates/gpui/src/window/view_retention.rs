@@ -239,6 +239,42 @@ pub(crate) struct RetainedViews {
     /// Whether a view drawn in this frame is unsettled: drawn again moved
     /// since it was last built. See [`moving`].
     pub(crate) unsettled: bool,
+    /// The records with items set aside; see [`SetAsideItems`].
+    holders: Vec<usize>,
+}
+
+/// The records of the items (see [`RecordedItems`]) a view drew, once it was
+/// drawn again whole and where it was. They are of use only once the view is
+/// built, so from there on the view's record carries them as one, shared by
+/// every frame that draws the view again: what a frame costs does not grow
+/// with the items in the views it leaves alone. They are records of their own
+/// again once the view moves, or is built and asks for one of them.
+struct SetAsideItems {
+    /// The records, in the frame the view was drawn again from as they were
+    /// set aside.
+    records: Vec<ViewRecord>,
+    /// Where the view's prepaint and its paint began in that frame.
+    prepaint_start: PrepaintStateIndex,
+    paint_start: PaintIndex,
+    /// What the items' layouts, and their prepaints, claimed and used, which
+    /// is kept for as long as the view is drawn.
+    layout_keys: Vec<u64>,
+    prepaint_layout_keys: Vec<u64>,
+    element_states: Vec<(GlobalElementId, TypeId)>,
+}
+
+impl SetAsideItems {
+    /// What the view being drawn again keeps, without the items' records.
+    fn without_records(&self) -> Self {
+        Self {
+            records: Vec::new(),
+            prepaint_start: self.prepaint_start.clone(),
+            paint_start: self.paint_start.clone(),
+            layout_keys: self.layout_keys.clone(),
+            prepaint_layout_keys: self.prepaint_layout_keys.clone(),
+            element_states: self.element_states.clone(),
+        }
+    }
 }
 
 struct ViewRecord {
@@ -303,9 +339,57 @@ struct ViewRecord {
     /// laid out at, so its own layout is out of date: it is built on the
     /// next frame.
     layout_blocked: bool,
+    /// Stands for one of the [`RecordedItems`] of the view around it.
+    item: bool,
+    /// The items it drew, if they are not records after it.
+    set_aside: Option<Rc<SetAsideItems>>,
 }
 
 impl ViewRecord {
+    /// The layout nodes the view's layout claimed, and those its set aside
+    /// items' did.
+    fn layout_keys(&self) -> impl Iterator<Item = &[u64]> + Clone {
+        let items = self.set_aside.as_deref();
+        self.layout
+            .as_deref()
+            .map(|layout| layout.keys.as_slice())
+            .into_iter()
+            .chain(items.map(|items| items.layout_keys.as_slice()))
+    }
+
+    /// The layout nodes the view claimed as it prepainted, likewise.
+    fn prepaint_layout_keys(&self) -> impl Iterator<Item = &[u64]> {
+        let items = self.set_aside.as_deref();
+        std::iter::once(&*self.prepaint_layout_keys)
+            .chain(items.map(|items| items.prepaint_layout_keys.as_slice()))
+    }
+
+    /// The element states used laying the view out, likewise.
+    fn layout_states(&self) -> impl Iterator<Item = &(GlobalElementId, TypeId)> {
+        let items = self.set_aside.as_deref();
+        self.layout
+            .as_deref()
+            .map(|layout| layout.element_states.as_slice())
+            .into_iter()
+            .chain(items.map(|items| items.element_states.as_slice()))
+            .flatten()
+    }
+
+    /// The records of the items set aside, as the view's frame would hold
+    /// them had they not been.
+    fn items_put_back(&self) -> impl Iterator<Item = ViewRecord> {
+        let floor = self.dependencies.floor;
+        self.set_aside.iter().flat_map(move |items| {
+            let from = &items.prepaint_start;
+            let paint_from = &items.paint_start;
+            items.records.iter().map(move |item| ViewRecord {
+                paint_range: item.paint_range.start.shifted(paint_from, &self.paint_range.start)
+                    ..item.paint_range.end.shifted(paint_from, &self.paint_range.start),
+                ..item.copied(from, &self.prepaint_range.start, item.paint.clone(), floor)
+            })
+        })
+    }
+
     /// Whether something drawn in the view, or in a view nested in it,
     /// asked to be scrolled into view as it prepainted. The request is for
     /// that frame; drawn again, the view would not make it, and what scrolls
@@ -351,6 +435,8 @@ impl ViewRecord {
             layout_scope: self.layout_scope,
             inherited_groups: self.inherited_groups.clone(),
             layout_blocked: self.layout_blocked,
+            item: self.item,
+            set_aside: self.set_aside.clone(),
         }
     }
 }
@@ -826,6 +912,7 @@ impl RetainedViews {
         self.records.clear();
         self.by_id.clear();
         self.open.clear();
+        self.holders.clear();
         self.reused_any = false;
         self.unsettled = false;
     }
@@ -869,8 +956,135 @@ impl RetainedViews {
                 self.records[first].paint = PaintStatus::Unpainted;
             }
         }
+        if record.set_aside.is_some() {
+            self.holders.push(index);
+        }
         self.records.push(record);
         index
+    }
+
+    /// [`Self::find`], for an item, which may have been set aside: the items
+    /// it was set aside with then become records again, after all others.
+    fn find_item(&mut self, id: &GlobalElementId) -> Option<usize> {
+        if self.holders.is_empty() || self.by_id.contains_key(id) {
+            return self.find(id);
+        }
+        // An item's id begins with the id of the view it is in. Each holder
+        // is asked once: its items are found by id from then on.
+        let position = self.holders.iter().position(|holder| {
+            let record = &self.records[*holder];
+            let depth = record.id.len();
+            matches!(record.paint, PaintStatus::Painted { .. })
+                && depth < id.len()
+                && record.id.last() == id.get(depth - 1)
+                && id.starts_with(&record.id)
+        })?;
+        let holder = self.holders.swap_remove(position);
+        let items: Vec<ViewRecord> = self.records[holder].items_put_back().collect();
+        for item in items {
+            self.push(item);
+        }
+        self.find(id)
+    }
+
+    /// The items of the view recorded at `index`, to be set aside: all it
+    /// has nested in it, none with anything nested in it or deferred, and
+    /// each fit to be drawn again as it is.
+    fn items_to_set_aside(&self, index: usize) -> Option<Rc<SetAsideItems>> {
+        let view = &self.records[index];
+        let items = &self.records[index + 1..=index + view.nested];
+        let settled = |item: &ViewRecord| {
+            let range = &item.prepaint_range;
+            item.item
+                && item.nested == 0
+                && item.set_aside.is_none()
+                && matches!(item.paint, PaintStatus::Painted { .. })
+                && !item.unsettled
+                && !item.layout_blocked
+                && !item.asked_for_autoscroll()
+                && range.start.deferred_draws_index == range.end.deferred_draws_index
+        };
+        if items.is_empty()
+            || !matches!(view.paint, PaintStatus::Painted { .. })
+            || !items.iter().all(settled)
+        {
+            return None;
+        }
+        let start = &view.prepaint_range.start;
+        Some(Rc::new(SetAsideItems {
+            records: items
+                .iter()
+                .map(|item| item.copied(start, start, item.paint.clone(), item.dependencies.floor))
+                .collect(),
+            prepaint_start: start.clone(),
+            paint_start: view.paint_range.start.clone(),
+            layout_keys: items.iter().flat_map(ViewRecord::layout_keys).flatten().copied().collect(),
+            prepaint_layout_keys: items
+                .iter()
+                .flat_map(|item| item.prepaint_layout_keys.iter())
+                .copied()
+                .collect(),
+            element_states: items.iter().flat_map(ViewRecord::layout_states).cloned().collect(),
+        }))
+    }
+
+    /// Copies the records `records` of the frame before, each as `copy` makes
+    /// it from the record and where it goes, and tells `copied` where each
+    /// went. The items of a view are set aside with it, or records of their
+    /// own if the views `moved`.
+    fn copy_records(
+        &mut self,
+        source: &RetainedViews,
+        records: Range<usize>,
+        moved: bool,
+        mut copy: impl FnMut(&ViewRecord, usize) -> ViewRecord,
+        mut copied: impl FnMut(usize),
+    ) {
+        // The records copied around the next one: where each ends in
+        // `source`, and where it went.
+        let mut around: SmallVec<[(usize, usize); 8]> = SmallVec::new();
+        let mut index = records.start;
+        while index < records.end {
+            while around.last().is_some_and(|(end, _)| *end <= index) {
+                around.pop();
+            }
+            let record = &source.records[index];
+            let end = index + record.nested + 1;
+            let target = self.records.len();
+            let mut view = copy(record, target);
+            index += 1;
+            if moved {
+                view.set_aside = None;
+            } else if let Some(items) = source.items_to_set_aside(index - 1) {
+                // What decides whether the view is built on its own (see
+                // [`splice`]) is all it answers for now.
+                view.own_dependencies = view.dependencies.clone();
+                view.own_hovers = view.hovers.clone();
+                view.set_aside = Some(items);
+                view.nested = 0;
+                for (_, around) in &around {
+                    self.records[*around].nested -= record.nested;
+                }
+                index = end;
+            }
+            self.push(view);
+            copied(target);
+            if index < end {
+                around.push((end, target));
+            }
+            if moved && record.set_aside.is_some() {
+                for item in record.items_put_back() {
+                    let index = self.records.len();
+                    self.push(copy(&item, index));
+                    copied(index);
+                }
+                let items = self.records.len() - target - 1;
+                self.records[target].nested += items;
+                for (_, around) in around.iter().filter(|(_, around)| *around != target) {
+                    self.records[*around].nested += items;
+                }
+            }
+        }
     }
 
     /// Adds `dependencies`, read drawing something deferred inside the views
@@ -922,6 +1136,7 @@ impl RetainedViews {
         for record in &mut self.records {
             record.layout = None;
             record.prepaint_layout_keys = Rc::new([]);
+            record.set_aside = None;
         }
     }
 
@@ -963,6 +1178,7 @@ impl RetainedViews {
         self.records.truncate(kept);
         self.by_id.retain(|_, index| *index < kept);
         self.open.retain(|index| *index < kept);
+        self.holders.retain(|index| *index < kept);
     }
 }
 
@@ -1346,10 +1562,7 @@ impl Window {
         // The view's own nodes and those of the views nested in it, each of
         // which recorded its own.
         let subtree = &records[previous..=previous + record.nested];
-        let key_sets = subtree
-            .iter()
-            .filter_map(|record| record.layout.as_deref())
-            .map(|layout| layout.keys.as_slice());
+        let key_sets = subtree.iter().flat_map(ViewRecord::layout_keys);
         let engine = self.layout_engine.as_mut()?;
         let keys_before = engine.claimed_keys_len();
         if !engine.try_keep_retained_sets(key_sets, root) {
@@ -1358,9 +1571,7 @@ impl Window {
         let keys_after = engine.claimed_keys_len();
         let states = &mut self.next_frame.accessed_element_states;
         let states_before = states.len();
-        for layout in subtree.iter().filter_map(|record| record.layout.as_deref()) {
-            states.extend(layout.element_states.iter().cloned());
-        }
+        states.extend(subtree.iter().flat_map(ViewRecord::layout_states).cloned());
         let states_after = states.len();
         self.note_nested(keys_before..keys_after, states_before..states_after);
         Some(root)
@@ -1521,9 +1732,8 @@ impl Window {
             if let Some(engine) = self.layout_engine.as_mut() {
                 let keys_before = engine.claimed_keys_len();
                 for nested in &records[previous..=previous + record.nested] {
-                    engine.keep_retained(&nested.prepaint_layout_keys);
-                    if let Some(layout) = nested.layout.as_deref() {
-                        engine.keep_retained(&layout.keys);
+                    for keys in nested.prepaint_layout_keys().chain(nested.layout_keys()) {
+                        engine.keep_retained(keys);
                     }
                 }
                 let keys_after = engine.claimed_keys_len();
@@ -1573,67 +1783,36 @@ impl Window {
         target.reused_any = true;
         let anchor = target.records.len();
         let mut unsettled = false;
-        let nested = if copied_whole {
-            source.records[previous].nested
-        } else {
-            0
-        };
-        for index in previous..=previous + nested {
-            let record = &source.records[index];
+        let mut copy = |record: &ViewRecord, index: usize| {
             let paint = match record.paint {
                 PaintStatus::Painted { .. } => PaintStatus::Pending { anchor },
                 _ => PaintStatus::Unpainted,
             };
-            let prepaint_range = if index == previous {
-                start.clone()..end.clone()
-            } else {
-                record
-                    .prepaint_range
-                    .start
-                    .shifted(&prepaint_range.start, &start)
-                    ..record
-                        .prepaint_range
-                        .end
-                        .shifted(&prepaint_range.start, &start)
-            };
-            target.push(ViewRecord {
-                id: record.id.clone(),
-                prepaint_range,
-                paint_range: record.paint_range.clone(),
-                paint,
-                nested: if index == previous {
-                    nested
-                } else {
-                    record.nested
-                },
-                context: match &moved {
-                    Some(moved) => moved.move_record(record),
-                    None => record.context.clone(),
-                },
-                paint_context: record.paint_context.clone(),
-                dependencies: record.dependencies.written_up_to(writes_now),
-                own_dependencies: record.own_dependencies.written_up_to(writes_now),
-                prepaint_dependencies: record.prepaint_dependencies.written_up_to(writes_now),
-                hovers: record.hovers.clone(),
-                own_hovers: record.own_hovers.clone(),
-                groups: record.groups.clone(),
-                fresh_hitboxes: 0..0,
-                prepaint_layout_keys: record.prepaint_layout_keys.clone(),
-                layout: record.layout.clone(),
-                unsettled: record.unsettled || moved.is_some(),
-                stays_put: record.stays_put,
-                read_mask: record.read_mask,
-                moved: if index == previous { moved } else { None },
-                paint_mask: match &moved {
-                    Some(moved) if index != previous => moved.mask_of(&record.paint_mask),
-                    _ => record.paint_mask,
-                },
-                source: record.source.clone(),
-                layout_scope: record.layout_scope,
-                inherited_groups: record.inherited_groups.clone(),
-                layout_blocked: record.layout_blocked,
-            });
-            unsettled |= record.unsettled || moved.is_some();
+            let mut copy = record.copied(&prepaint_range.start, &start, paint, writes_now);
+            if index == anchor {
+                copy.prepaint_range = start.clone()..end.clone();
+                copy.moved = moved;
+                if !copied_whole {
+                    copy.nested = 0;
+                }
+            }
+            if let Some(moved) = &moved {
+                copy.context = moved.move_record(record);
+                copy.unsettled = true;
+                if index != anchor {
+                    copy.paint_mask = moved.mask_of(&record.paint_mask);
+                }
+            }
+            unsettled |= copy.unsettled;
+            copy
+        };
+        if copied_whole {
+            let records = previous..previous + source.records[previous].nested + 1;
+            target.copy_records(source, records, moved.is_some(), copy, |_| {});
+        } else {
+            let mut copy = copy(&source.records[previous], anchor);
+            copy.set_aside = None;
+            target.push(copy);
         }
         target.unsettled |= unsettled;
         anchor
@@ -1677,6 +1856,12 @@ impl Window {
         };
         record.paint_context = current.clone();
         record.paint_mask = paint_mask;
+        if !copied_whole && let Some(items) = record.set_aside.take() {
+            // What they painted is not where it was in what the view painted:
+            // they are built again, as nested records are (see
+            // [`RetainedViews::finish_frame`]).
+            record.set_aside = Some(Rc::new(items.without_records()));
+        }
 
         // The hovers were checked against the last frame's hitboxes, and this
         // frame's may put something over the view; the text effect, opacity
@@ -1764,6 +1949,8 @@ impl Window {
                 layout_scope,
                 inherited_groups: Rc::new([]),
                 layout_blocked: false,
+                item: false,
+                set_aside: None,
             });
             views.open.push(index);
             index
@@ -2145,10 +2332,9 @@ impl Window {
         let Some(records) = self.rendered_frame.retained_views.records.get(records) else {
             return;
         };
-        let layouts = records.iter().filter_map(|record| record.layout.as_deref());
         self.next_frame
             .accessed_element_states
-            .extend(layouts.flat_map(|layout| layout.element_states.iter().cloned()));
+            .extend(records.iter().flat_map(ViewRecord::layout_states).cloned());
     }
 
     /// Copies the records of the views a deferred draw drew last frame,
@@ -2164,30 +2350,29 @@ impl Window {
     ) -> Range<usize> {
         let writes_now = cx.entities.write_generation();
         let source = &self.rendered_frame.retained_views;
-        let Some(records) = source.records.get(records) else {
+        let Some(copied) = source.records.get(records.clone()) else {
             return 0..0;
         };
         if let Some(engine) = self.layout_engine.as_mut() {
-            for record in records {
-                engine.keep_retained(&record.prepaint_layout_keys);
-                if let Some(layout) = record.layout.as_deref() {
-                    engine.keep_retained(&layout.keys);
+            for record in copied {
+                for keys in record.prepaint_layout_keys().chain(record.layout_keys()) {
+                    engine.keep_retained(keys);
                 }
             }
         }
         let target = &mut self.next_frame.retained_views;
         let start = target.records.len();
-        for record in records {
-            let index = target.records.len();
+        target.unsettled |= copied.iter().any(|record| record.unsettled);
+        let copy = |record: &ViewRecord, index: usize| {
             let paint = match record.paint {
                 // Shifted once the deferred draw is painted again; see
                 // [`Self::paint_deferred_records`].
                 PaintStatus::Painted { .. } => PaintStatus::Pending { anchor: index },
                 _ => PaintStatus::Unpainted,
             };
-            target.unsettled |= record.unsettled;
-            target.push(record.copied(from, to, paint, writes_now));
-        }
+            record.copied(from, to, paint, writes_now)
+        };
+        target.copy_records(source, records, false, copy, |_| {});
         start..target.records.len()
     }
 
@@ -2822,8 +3007,8 @@ impl Window {
             let nested = records[previous].nested;
             if let Some(engine) = self.layout_engine.as_mut() {
                 for record in &records[previous..=previous + nested] {
-                    if let Some(layout) = record.layout.as_deref() {
-                        engine.release_kept(&layout.keys);
+                    for keys in record.layout_keys() {
+                        engine.release_kept(keys);
                     }
                 }
             }

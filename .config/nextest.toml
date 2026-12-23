@@ -17,3 +17,8 @@ test-group = "windows-desktop"
 platform = "cfg(target_os = \"macos\")"
 filter = "(package(=gpui_platform) | package(=gpui_platform_macos)) & (binary(=lifecycle) | binary(=native))"
 test-group = "macos-frames"
+
+# Two histories of random frames take 45 to 60 seconds on a slow Linux runner.
+[[profile.default.overrides]]
+filter = "package(=gpui) & (test(=scene::tests::rebuilt_damage_covers_every_pixel_that_changed_since_any_recent_scene) | test(=window::layout_retention_tests::retained_layout_frames_match_frames_laid_out_from_scratch))"
+slow-timeout = { period = "180s", terminate-after = 1 }
