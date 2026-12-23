@@ -3121,6 +3121,12 @@ impl MetalRenderer {
         let (mut quad_cursor, mut path_tile_cursor) = (0, 0);
         let mut drawn = Ok(());
         for batch in scene.batches().take_while(|batch| scene.batch_order(batch) < order) {
+            if !batch_may_reach(&batch, scene, &region) {
+                if let PrimitiveBatch::Quads { range, .. } = &batch {
+                    quad_cursor += range.len() as u32;
+                }
+                continue;
+            }
             drawn = self.draw_batch(
                 batch,
                 scene,
@@ -4790,6 +4796,40 @@ struct FrameInstances {
 }
 
 /// How many tiles the paths in `paths` were uploaded as.
+/// Whether `batch` may draw in `region`. Only kinds a frame has many batches of
+/// are looked through; the last painted first, as a composer lies at the end of
+/// what is painted beneath it.
+fn batch_may_reach(batch: &PrimitiveBatch, scene: &Scene, region: &Bounds<DevicePixels>) -> bool {
+    let reaches = |bounds: &Bounds<ScaledPixels>, mask: &ContentMask<ScaledPixels>| {
+        // A pixel to spare, as `Selection` leaves.
+        let within = |bounds: &Bounds<ScaledPixels>| {
+            bounds.left().0 <= region.right().0 as f32 + 1.
+                && bounds.right().0 >= region.left().0 as f32 - 1.
+                && bounds.top().0 <= region.bottom().0 as f32 + 1.
+                && bounds.bottom().0 >= region.top().0 as f32 - 1.
+        };
+        within(bounds) && within(&mask.bounds)
+    };
+    match batch {
+        PrimitiveBatch::Quads { blended_range, .. } => {
+            scene.blended_quad_indices[blended_range.clone()].iter().rev().any(|&index| {
+                let quad = &scene.quads[index as usize];
+                reaches(&quad.bounds, &quad.content_mask)
+            })
+        }
+        PrimitiveBatch::MonochromeSprites { range, .. } => {
+            scene.monochrome_sprites[range.clone()].iter().rev().any(|sprite| {
+                !sprite.transformation.is_unit() || reaches(&sprite.bounds, &sprite.content_mask)
+            })
+        }
+        PrimitiveBatch::PolychromeSprites { range, .. } => scene.polychrome_sprites[range.clone()]
+            .iter()
+            .rev()
+            .any(|sprite| reaches(&sprite.bounds, &sprite.content_mask)),
+        _ => true,
+    }
+}
+
 fn path_tile_count(scene: &Scene, paths: &Range<usize>) -> usize {
     scene
         .paths
