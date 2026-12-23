@@ -107,7 +107,8 @@ const BACKDROP_SCRATCH_SHRINK_AFTER_USES: u32 = 120;
 /// for every frame's size.
 const BACKDROP_SCRATCH_GRANULE: usize = 32;
 /// A blur over more than one part in this many of the window interrupts the
-/// frame's pass, as drawing what lies beneath it twice costs more than that.
+/// frame's pass: drawing what lies beneath it twice takes up what that saves,
+/// measured as a tenth of the frame up to here and nothing at three quarters.
 const MAX_BLUR_FIRST_SHARE_DENOMINATOR: i64 = 4;
 /// Half floats, so the three passes a blur makes through the scratch do not
 /// each round to eight bits; measured, eight-bit scratch doubled the share
@@ -8431,6 +8432,11 @@ mod partial_present_tests {
                         sprite.effect.origin = bounds.origin;
                         sprite.effect.highlight_color = random.color();
                         sprite.effect.band_width = 9.;
+                    }
+                    if random.below(4) == 0 {
+                        // Drawn elsewhere than its bounds.
+                        let by = [80, 50].map(|extent| ScaledPixels(random.below(extent) as f32 - extent as f32 / 2.));
+                        sprite.transformation = sprite.transformation.translate(gpui::point(by[0], by[1]));
                     }
                     scene.insert_primitive(sprite)
                 }
