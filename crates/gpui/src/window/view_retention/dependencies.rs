@@ -286,7 +286,7 @@ impl StateVersion {
         }
     }
 
-    fn same_state(&self, other: &Self) -> bool {
+    pub(super) fn same_state(&self, other: &Self) -> bool {
         Rc::ptr_eq(&self.0, &other.0)
     }
 }

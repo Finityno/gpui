@@ -63,6 +63,8 @@ mod rounded_clip_tests;
 mod list_rows_tests;
 #[cfg(test)]
 mod item_tests;
+#[cfg(test)]
+mod late_state_tests;
 
 use super::{ArenaClearNeeded, PaintIndex, PrepaintStateIndex, Window};
 use crate::{
@@ -2849,6 +2851,16 @@ impl Window {
                     window.finish_view_prepaint(recording, bounds, layout, Some(dependencies), cx);
                 ViewPrepaint::Built { element, record }
             }
+            ViewLayout::Retained { previous }
+                if window.read_state_changed(
+                    &window.rendered_frame.retained_views.records[previous].dependencies,
+                ) =>
+            {
+                let context_matches = window.view_context_matches(previous, bounds);
+                window.build_late(
+                    previous, entity, view_name, bounds, global_id, source, context_matches, render, cx,
+                )
+            }
             ViewLayout::Retained { previous } => {
                 let only_moved;
                 if window.view_context_matches(previous, bounds) {
@@ -2881,7 +2893,9 @@ impl Window {
             }
             ViewLayout::Spliced(splice) => {
                 let previous = splice.previous;
-                let context_matches = window.view_context_matches(previous, bounds);
+                let own = &window.rendered_frame.retained_views.records[previous].own_dependencies;
+                let context_matches =
+                    !window.read_state_changed(own) && window.view_context_matches(previous, bounds);
                 if context_matches && let Some(spliced) = window.splice_prepaint(splice, cx) {
                     return spliced;
                 }
@@ -2949,6 +2963,56 @@ impl Window {
         });
         cx.pop_untracked_reads(untracked);
         prepaint
+    }
+
+    /// Whether versioned state in `dependencies` changed since it was read.
+    ///
+    /// Asked of a view as it is prepainted, after it was found unchanged and
+    /// its layout kept: a list prepainted before it in this frame measures
+    /// its rows, and only then has the length and the scroll offset a
+    /// scrollbar reads. Entities and globals are not asked about: what is
+    /// written while a window draws reaches the views that read it on the
+    /// next frame.
+    fn read_state_changed(&self, dependencies: &dependencies::RenderDependencies) -> bool {
+        dependencies.states.iter().any(|(version, read_at)| {
+            version.get() != *read_at && !version.same_state(&self.view_retention.every_frame)
+        })
+    }
+
+    /// Builds the view of last frame's record `previous`, whose layout was
+    /// kept, because state it or a view nested in it read changed since: again
+    /// around the views nested in it where it is, or at the nodes it kept.
+    /// Asking for another layout than it had, it is drawn at the size it was
+    /// given, and the next frame lays it out anew (see
+    /// [`Self::build_at_kept_layout`]).
+    fn build_late(
+        &mut self,
+        previous: usize,
+        entity: EntityId,
+        view_name: ViewName,
+        bounds: Bounds<Pixels>,
+        global_id: &GlobalElementId,
+        source: ViewSource,
+        in_place: bool,
+        render: &mut dyn FnMut(&mut Window, &mut App) -> AnyElement,
+        cx: &mut App,
+    ) -> ViewPrepaint {
+        let own = &self.rendered_frame.retained_views.records[previous].own_dependencies;
+        if in_place
+            && !self.read_state_changed(own)
+            && let Some(spliced) = self.splice_kept_view(previous, cx)
+        {
+            return spliced;
+        }
+        self.note_rebuild(entity, ViewRebuildReason::StateChanged);
+        #[cfg(feature = "profiler")]
+        self.record_view_render(entity, view_name);
+        #[cfg(not(feature = "profiler"))]
+        let _ = view_name;
+        self.view_retention.build_scopes.push(false);
+        let built = self.build_at_kept_layout(previous, bounds, global_id, source, render, cx);
+        self.view_retention.build_scopes.pop();
+        built
     }
 
     /// Builds a view whose layout was taken from the last frame, at the
