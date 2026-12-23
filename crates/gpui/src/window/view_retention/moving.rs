@@ -287,6 +287,42 @@ pub(crate) enum MoveRefusal {
     PlacedAccessibilityNode,
 }
 
+impl MoveRefusal {
+    /// Whether the view was refused only for where it is and what clips it,
+    /// not for something that what it draws is drawn by: built, it builds
+    /// what it built then, so that parts of it that can be drawn where they
+    /// are now need not be.
+    pub(super) fn is_of_place(self) -> bool {
+        match self {
+            Self::GroupsChanged
+            | Self::NotWholeDevicePixels
+            | Self::UnderPointer
+            | Self::HoveredOtherwise
+            | Self::OutsideMaskBefore
+            | Self::OutsideMaskNow
+            | Self::ReadMask
+            | Self::DrawnOutside
+            | Self::DeferredDraw
+            | Self::InputHandler
+            | Self::HitboxClippedByOuterMask
+            | Self::OutsidePaintMask
+            | Self::PrimitiveClippedByOuterMask
+            | Self::PlacedAccessibilityNode => true,
+            Self::Settling
+            | Self::MovesOff
+            | Self::StaysPut
+            | Self::InheritedShimmer
+            | Self::InheritedRoundedClip
+            | Self::SizeChanged
+            | Self::OpacityChanged
+            | Self::RemSizeChanged
+            | Self::ImageCacheChanged
+            | Self::GlassModeChanged
+            | Self::TextStyleChanged => false,
+        }
+    }
+}
+
 /// A callback registered with [`Window::on_replayed_at_offset`].
 struct ReplayedAtOffset(Box<dyn Fn(Point<Pixels>)>);
 
