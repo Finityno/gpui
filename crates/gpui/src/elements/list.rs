@@ -214,7 +214,7 @@ enum PrepaintRetry {
 #[derive(PartialEq)]
 struct ListObserved {
     scroll_top: (usize, Pixels),
-    pending_scroll: bool,
+    pending_scroll: Option<PendingScroll>,
     item_count: usize,
     height: Pixels,
     follow_state: FollowState,
@@ -328,7 +328,7 @@ impl ListItemHeightEstimate {
 /// visible text stable while content is appended to or removed from that item. A
 /// proportional pending scroll preserves the same fractional position within the item,
 /// which is useful when the whole list is being resized and each item scales similarly.
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 enum PendingScroll {
     Reveal { item_ix: usize, space_above: Pixels },
     /// Preserve the same pixel offset into the item after it is remeasured.
@@ -339,7 +339,7 @@ enum PendingScroll {
 
 /// Keeps track of a fractional scroll position within an item for restoration
 /// after remeasurement.
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 struct PendingScrollFraction {
     /// The index of the item to scroll within.
     item_ix: usize,
@@ -1846,7 +1846,7 @@ impl StateInner {
                 let top = self.logical_scroll_top();
                 (top.item_ix, top.offset_in_item)
             },
-            pending_scroll: self.pending_scroll.is_some(),
+            pending_scroll: self.pending_scroll.clone(),
             item_count: summary.count,
             height: summary.height,
             follow_state: self.follow_state,

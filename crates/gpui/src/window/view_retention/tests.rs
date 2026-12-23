@@ -2123,7 +2123,7 @@ fn a_list_scrolled_by_a_call_is_drawn_there_in_the_next_frame() {
         }
     }
     type Scroll = (&'static str, fn(&ListState));
-    let scrolls: [Scroll; 6] = [
+    let scrolls: [Scroll; 9] = [
         ("scroll_to", |list| {
             list.scroll_to(ListOffset {
                 item_ix: 7,
@@ -2136,7 +2136,17 @@ fn a_list_scrolled_by_a_call_is_drawn_there_in_the_next_frame() {
         ("set_offset_from_scrollbar", |list| {
             list.set_offset_from_scrollbar(point(px(0.), px(-90.)))
         }),
+        ("remeasure, then scroll_to_reveal_item", |list| {
+            list.scroll_to(ListOffset {
+                item_ix: 3,
+                offset_in_item: px(5.),
+            });
+            list.remeasure();
+            list.scroll_to_reveal_item(9);
+        }),
         ("set_follow_mode", |list| list.set_follow_mode(FollowMode::Tail)),
+        ("set_follow_mode back", |list| list.set_follow_mode(FollowMode::Normal)),
+        ("set_alignment", |list| list.set_alignment(ListAlignment::Bottom)),
     ];
     let draw = |retained: bool| {
         let mut cx = TestAppContext::single();
