@@ -691,7 +691,8 @@ fn random_histories_match_frames_drawn_from_scratch() {
 }
 
 /// The same, of items that draw past their sides, in a clip that is square
-/// or rounded, that they also scroll sideways in and that changes its width.
+/// or rounded, that they also scroll sideways in and that changes its width and
+/// the radius of its corners.
 #[test]
 fn random_histories_of_ink_past_the_clip_match_frames_drawn_from_scratch() {
     random_histories(0..18, Ink::Sides);
@@ -733,6 +734,11 @@ fn random_histories(seeds: Range<u64>, ink: Ink) {
                 let width = [180., 180., 183., 190., 170.][rng.random_range(0..5)];
                 fixture.update_hosts(&mut cx, |host| host.clip_width = width);
                 what += &format!("clip {width} wide ");
+            }
+            if ink != Ink::None && seed % 6 < 3 && rng.random_bool(0.25) {
+                let corners = [24., 16., 8., 0.][rng.random_range(0..4)];
+                fixture.update_hosts(&mut cx, |host| host.corners = corners);
+                what += &format!("corners {corners} ");
             }
             // Often enough in a frame of its own, which leaves the stack be.
             if rng.random_bool(0.3) {
