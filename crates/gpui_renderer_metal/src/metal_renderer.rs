@@ -1644,6 +1644,19 @@ impl MetalRenderer {
         Ok(command_encoder)
     }
 
+    /// Keeps what is drawn next out of `gaps`, whose colour stays as it is.
+    /// Leaves the viewport, the scissor and the depth state for the caller.
+    fn seal(
+        &self,
+        command_encoder: &RenderEncoderRef,
+        gaps: &[Bounds<DevicePixels>],
+        viewport_size: Size<DevicePixels>,
+    ) {
+        command_encoder.setDepthStencilState(Some(&self.depth_write_state));
+        set_fragment_value(command_encoder, 0, &[0f32; 4]);
+        draw_rects(command_encoder, &self.seal_undamaged_pipeline, gaps, viewport_size);
+    }
+
     pub fn update_transparency(&mut self, transparent: bool) {
         self.opaque = !transparent;
         self.presented_frame = None;
@@ -2815,15 +2828,25 @@ impl MetalRenderer {
         // Seal the gaps with the previous colour at depth 1. Every scene
         // pipeline tests strictly Greater, even when quad_depth saturates,
         // so all islands can share one traversal and one opaque prepass.
-        // A blur can end this pass, so its depth must survive the restart.
+        // A blur ends this pass: unless depth is stored, it is sealed again
+        // in the next one, whose colour already has what was there.
+        let mut gaps = Vec::new();
         let reaches_blur = |rects: &[Bounds<DevicePixels>], blur: &BackdropBlur| {
             rects.iter().any(|rect| scissor_reaches_blur(&scissor_rect(rect), blur))
         };
         let joined = if let Some(rects) = damage.as_deref()
             && rects.len() > 1
-            && (store_depth || !scene.backdrop_blurs.iter().any(|blur| reaches_blur(rects, blur)))
             && let Some(union) = rects.iter().copied().reduce(|bounds, rect| bounds.union(&rect))
         {
+            if matches!(undamaged, Some(Undamaged::Kept))
+                || !store_depth && scene.backdrop_blurs.iter().any(|blur| reaches_blur(rects, blur))
+            {
+                gaps = undamaged_rects(rects, viewport_size)
+                    .iter()
+                    .map(|rect| rect.intersect(&union))
+                    .filter(|rect| rect.size.width.0 > 0 && rect.size.height.0 > 0)
+                    .collect();
+            }
             match (undamaged, &self.previous_frame_pipeline) {
                 (Some(Undamaged::CopiedFrom(previous)), Some(pipeline)) => {
                     command_encoder.setDepthStencilState(Some(&self.depth_write_state));
@@ -2831,14 +2854,7 @@ impl MetalRenderer {
                     Some(union)
                 }
                 (Some(Undamaged::Kept), _) => {
-                    command_encoder.setDepthStencilState(Some(&self.depth_write_state));
-                    let gaps: Vec<_> = undamaged_rects(rects, viewport_size)
-                        .iter()
-                        .map(|rect| rect.intersect(&union))
-                        .filter(|rect| rect.size.width.0 > 0 && rect.size.height.0 > 0)
-                        .collect();
-                    set_fragment_value(&command_encoder, 0, &[0f32; 4]);
-                    draw_rects(&command_encoder, &self.seal_undamaged_pipeline, &gaps, viewport_size);
+                    self.seal(&command_encoder, &gaps, viewport_size);
                     Some(union)
                 }
                 _ => None,
@@ -2939,6 +2955,10 @@ impl MetalRenderer {
                         viewport_size,
                         quad_depth(quad_cursor) as f64,
                     )?;
+                    if joined.is_some() && !store_depth {
+                        self.seal(&command_encoder, &gaps, viewport_size);
+                        command_encoder.setDepthStencilState(Some(&self.depth_test_state));
+                    }
                     if let Some(scissor) = scissor {
                         command_encoder.setScissorRect(scissor);
                     }
@@ -4413,8 +4433,9 @@ impl Selection {
     }
 }
 
-/// A single entry per renderer. Only build the prefix map after a second
-/// identical request, so a moving transition pays no per-glyph search.
+/// A single entry per renderer. Only build the prefix map once the damage
+/// repeats often enough for [`Self::BUILT_AFTER`], so a moving transition pays
+/// no per-glyph search.
 /// The map selects indices only. Colours, sweep positions and transforms
 /// always come from the current frame and the normal upload buffer.
 #[derive(Default)]
@@ -4422,10 +4443,17 @@ struct GlyphCoverage {
     content: u64,
     glyph_count: usize,
     damage: Vec<Bounds<DevicePixels>>,
+    /// How many frames in a row redrew just this.
+    requests: u32,
     selection: Option<Selection>,
 }
 
 impl GlyphCoverage {
+    /// A search costs more than uploading every glyph once. After a change,
+    /// each of the other surfaces a window alternates between redraws the
+    /// same once to catch up, and then never again.
+    const BUILT_AFTER: u32 = 3;
+
     fn repeated(&mut self, scene: &Scene, damage: &[Bounds<DevicePixels>]) -> bool {
         let content = scene.content_id();
         if content == 0 || scene.monochrome_sprites.is_empty() {
@@ -4433,8 +4461,10 @@ impl GlyphCoverage {
         }
         let glyph_count = scene.monochrome_sprites.len();
         if self.content == content && self.glyph_count == glyph_count && self.damage == damage {
-            return true;
+            self.requests = self.requests.saturating_add(1);
+            return self.requests >= Self::BUILT_AFTER;
         }
+        self.requests = 1;
         self.content = content;
         self.glyph_count = glyph_count;
         self.damage.clear();
@@ -4446,12 +4476,11 @@ impl GlyphCoverage {
     fn take_selection(&mut self, scene: &Scene) -> Selection {
         self.selection.take().unwrap_or_else(|| {
             let glyphs = &scene.monochrome_sprites;
-            let identity = gpui::TransformationMatrix::unit();
             let selection = Selection::new(glyphs.len(), Some(&self.damage), |index| {
                 let glyph = &glyphs[index];
                 // A transition (pad) or time transform can move into a
                 // previously empty region without changing the content id.
-                (glyph.pad == 0 && glyph.effect.animation == 0 && glyph.transformation == identity)
+                (glyph.pad == 0 && glyph.effect.animation == 0 && glyph.transformation.is_unit())
                     .then_some(glyph.bounds)
             });
             // Dense uploads are faster as one contiguous copy.
@@ -6033,7 +6062,7 @@ mod present_report_tests {
         renderer.update_transparency(true);
         assert_eq!(renderer.draw(&scene).outcome, PresentOutcome::Presented);
         assert_eq!(renderer.full_presents, full_presents + 1, "a changed clear color is drawn everywhere");
-        renderer.surfaces_damaged.store(true, Ordering::Release);
+        renderer.surfaces_damaged.store(true, std::sync::atomic::Ordering::Release);
         assert_eq!(renderer.draw(&scene).outcome, PresentOutcome::Presented);
         assert_eq!(renderer.full_presents, full_presents + 2, "after a frame the GPU did not finish");
         Ok(())
@@ -7509,7 +7538,7 @@ mod partial_present_tests {
         draw(&mut renderer, &old, &previous, None);
         for x in [Some(6.), Some(55.25), Some(55.25), None] {
             let mut scene = scene_at(x);
-            scene.compare_static_quads(&old);
+            scene.compare_static_quads(&old, SIZE);
             assert!(!scene.rebuilt_damage(scene.content_id(), old.last_advanced_at(), SIZE, &mut renderer.damage_rects));
             assert!(!scene.rebuilt_damage(old.content_id(), None, SIZE, &mut renderer.damage_rects));
             assert!(scene.rebuilt_damage(old.content_id(), old.last_advanced_at(), SIZE, &mut renderer.damage_rects));
@@ -7522,8 +7551,20 @@ mod partial_present_tests {
             old = scene;
         }
         let mut pulse = pulsing_scene();
-        pulse.compare_static_quads(&old);
-        assert!(!pulse.rebuilt_damage(old.content_id(), old.last_advanced_at(), SIZE, &mut renderer.damage_rects));
+        pulse.compare_static_quads(&old, SIZE);
+        assert!(!pulse.rebuilt_damage(old.content_id(), old.last_advanced_at(), SIZE, &mut renderer.damage_rects), "a blur came");
+        pulse.advance_time_animations();
+        let previous = target(&renderer);
+        draw(&mut renderer, &pulse, &previous, None);
+        let mut again = pulsing_scene();
+        again.compare_static_quads(&pulse, SIZE);
+        again.advance_time_animations();
+        assert!(again.rebuilt_damage(pulse.content_id(), pulse.last_advanced_at(), SIZE, &mut renderer.damage_rects));
+        assert!(!renderer.damage_rects.is_empty(), "what pulses is drawn again");
+        let next = target(&renderer);
+        let partial = draw(&mut renderer, &again, &next, Some(&previous));
+        let reference = target(&renderer);
+        assert_eq!(partial, draw(&mut renderer, &again, &reference, None));
         Ok(())
     }
 
@@ -7653,11 +7694,11 @@ mod partial_present_tests {
                     gpui::point(DevicePixels(x), DevicePixels(12)),
                     gpui::size(DevicePixels(24), DevicePixels(12)),
                 )];
-                for step in 0..3 {
+                for step in 1..=4 {
                     let actual = draw(&mut renderer, scene, &next, Some(&previous));
                     assert_eq!(actual, reference);
                     let selection = renderer.glyph_coverage.selection.as_ref();
-                    assert_eq!(selection.is_some(), step > 0);
+                    assert_eq!(selection.is_some(), step >= super::GlyphCoverage::BUILT_AFTER);
                     if let Some(selection) = selection {
                         assert!(selection.indices.len() < scene.monochrome_sprites.len() / 2);
                         assert!(selection.indices.contains(&10), "keep the transformed glyph");
@@ -7678,7 +7719,7 @@ mod partial_present_tests {
             gpui::point(DevicePixels(10), DevicePixels(12)),
             gpui::size(DevicePixels(24), DevicePixels(12)),
         )];
-        for _ in 0..2 {
+        for _ in 0..super::GlyphCoverage::BUILT_AFTER {
             assert_eq!(draw(&mut renderer, &moving, &next, Some(&previous)), before);
         }
         moving.monochrome_sprites[0].bounds = rect(13., 15., 8., 8.);
@@ -8157,6 +8198,7 @@ mod partial_present_tests {
         let mut random = Random(7);
         let kept = target(&renderer);
         let reference = target(&renderer);
+        let copied = target(&renderer);
         for round in 0..400 {
             renderer.update_transparency(round % 2 == 0);
             let blurs: Vec<_> = (0..random.below(3)).map(|_| random.rect(24)).collect();
@@ -8166,7 +8208,10 @@ mod partial_present_tests {
             let fresh = draw(&mut renderer, &scene, &reference, None);
             let damage = random_damage(&mut random, &blurs);
             renderer.damage_rects = damage.clone();
+            let from_copy = draw(&mut renderer, &scene, &copied, Some(&kept));
+            renderer.damage_rects = damage.clone();
             let partial = draw_kept(&mut renderer, &scene, &kept);
+            assert!(from_copy == partial, "round {round}, {damage:?}, blurs {blurs:?}");
             for (x, y, pixel) in partial.enumerate_pixels() {
                 let at = gpui::point(DevicePixels(x as i32), DevicePixels(y as i32));
                 let changed = damage.iter().any(|rect| {
@@ -8257,6 +8302,145 @@ mod partial_present_tests {
             assert!(frames.get(index) == Some(&expected), "frame {index} is not what was presented");
         }
         assert_eq!(frames.len(), presented.len());
+        Ok(())
+    }
+
+    /// Frames drawn in part land with the bytes of whole ones, whatever comes
+    /// between them: presents that land late, scenes that are never drawn,
+    /// failed work on the GPU, a resize, and a window server that keeps
+    /// surfaces so long that a third is made.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn frames_drawn_in_part_land_whole_whatever_comes_between() -> anyhow::Result<()> {
+        use gpui::PresentOutcome;
+        use objc2_core_foundation::CFRetained;
+        use objc2_io_surface::IOSurfaceRef;
+
+        #[derive(Default)]
+        struct Shown {
+            frames: Vec<image::RgbaImage>,
+            read_on: Option<(CFRetained<IOSurfaceRef>, usize)>,
+        }
+        // SAFETY: The surface is only counted as used, by the thread that holds the lock around this.
+        unsafe impl Send for Shown {}
+
+        let mut renderer = MetalRenderer::new(Arc::new(Mutex::new(InstanceBufferPool::default())), false, false)?;
+        renderer.compare_rebuilds = true;
+        let shown = Arc::new(Mutex::new(Shown::default()));
+        let Some(swapchain) = &renderer.swapchain else { return Ok(()) };
+        swapchain.presenter.record({
+            let shown = shown.clone();
+            let device = renderer.device.clone();
+            move |frame| {
+                if let Some(command_buffer) = &frame.command_buffer {
+                    command_buffer.waitUntilCompleted();
+                }
+                let shown = &mut *shown.lock();
+                let landed = shown.frames.len();
+                let texture = crate::surface_swapchain::surface_texture(&device, &frame.surface, frame.placement.size)
+                    .expect("a texture of the surface");
+                shown.frames.push(super::readback::rgba_image(
+                    read_texture_to_image(&texture, true).expect("readback succeeds"),
+                ));
+                // Now and then a surface is read on for three frames more.
+                if let Some((surface, _)) = shown.read_on.take_if(|(_, until)| *until <= landed) {
+                    surface.decrement_use_count();
+                }
+                if shown.read_on.is_none() && landed % 9 == 0 {
+                    frame.surface.increment_use_count();
+                    shown.read_on = Some((frame.surface.clone(), landed + 3));
+                }
+            }
+        });
+
+        let smaller = gpui::size(DevicePixels(80), DevicePixels(48));
+        let mut random = Random(3);
+        let mut size = SIZE;
+        renderer.update_drawable_size(size);
+        let mut colors = [gpui::blue(); 24];
+        let scene_of = |colors: &[Hsla; 24], frosted: bool| {
+            let mut scene = Scene::default();
+            scene.insert_primitive(quad(rect(0., 0., 96., 64.), gpui::white()));
+            for (index, color) in colors.iter().enumerate() {
+                let (x, y) = ((index % 6) as f32 * 16., (index / 6) as f32 * 16.);
+                scene.insert_primitive(quad(rect(x + 2.5, y + 2.25, 9., 10.), *color));
+            }
+            if frosted {
+                scene.insert_backdrop_blur(BackdropBlur {
+                    order: 0, blur_radius: ScaledPixels(3.), saturation: 1.4, opacity: 1., bounds: rect(40., 20., 30., 20.),
+                    content_mask: ContentMask { bounds: rect(0., 0., 96., 64.) }, corner_radii: Corners::all(ScaledPixels(6.)),
+                });
+            }
+            scene.finish();
+            scene
+        };
+        let mut previous = scene_of(&colors, false);
+        let mut presented = Vec::new();
+        let (mut resized, mut failed, mut late, mut most_surfaces) = (0, 0, 0, 0);
+        for step in 0..600 {
+            for _ in 0..random.below(3) {
+                colors[random.below(24) as usize] = random.color();
+            }
+            // Presents land only once something waits for them: either here,
+            // before the next frame is drawn, or while it is, which has to
+            // wait when it needs the surface one gives back.
+            if let Some(swapchain) = &renderer.swapchain {
+                if swapchain.presenter.is_held() && random.below(3) > 0 {
+                    late += 1;
+                } else {
+                    let held = swapchain.presenter.hold();
+                    swapchain.presenter.release_when_waiting(held);
+                }
+            }
+            let mut scene = scene_of(&colors, step / 100 % 2 == 1);
+            scene.compare_static_quads(&previous, size);
+            scene.advance_time_animations();
+            let whole = renderer.full_presents;
+            let mut has_to_be_whole = step == 0;
+            match random.below(40) {
+                0 => {
+                    size = if size == SIZE { smaller } else { SIZE };
+                    renderer.update_drawable_size(size);
+                    has_to_be_whole = true;
+                    resized += 1;
+                }
+                1 => {
+                    renderer.surfaces_damaged.store(true, std::sync::atomic::Ordering::Release);
+                    has_to_be_whole = true;
+                    failed += 1;
+                }
+                _ => {}
+            }
+            renderer.set_presents_with_transaction(random.below(6) == 0);
+            // One that a later scene overtakes is never drawn.
+            let drawn = has_to_be_whole || random.below(8) > 0;
+            if drawn {
+                assert_eq!(renderer.draw(&scene).outcome, PresentOutcome::Presented, "step {step}");
+            }
+            if has_to_be_whole {
+                assert_eq!(renderer.full_presents, whole + 1, "step {step}");
+            }
+            if let Some(swapchain) = &renderer.swapchain {
+                let one = crate::surface_swapchain::surface_bytes(&renderer.device, size)?;
+                most_surfaces = most_surfaces.max(swapchain.allocated_bytes() / one);
+            }
+            if drawn {
+                presented.push((step, size, scene_of(&colors, step / 100 % 2 == 1)));
+            }
+            previous = scene;
+        }
+        let Some(swapchain) = &renderer.swapchain else { return Ok(()) };
+        swapchain.presenter.wait();
+        let (partial, whole) = (renderer.partial_presents, renderer.full_presents);
+        let frames = std::mem::take(&mut shown.lock().frames);
+        assert_eq!(frames.len(), presented.len());
+        for ((step, size, scene), frame) in presented.iter().zip(&frames) {
+            let expected = super::readback::rgba_image(renderer.render_scene_to_image(scene, *size)?);
+            assert!(*frame == expected, "the frame of step {step} is not what a whole one is");
+        }
+        assert!(partial > 150, "{partial} in part, {whole} whole");
+        assert!(late > 150 && resized > 5 && failed > 5, "{late}, {resized}, {failed}");
+        assert!(most_surfaces >= 3, "{most_surfaces}");
         Ok(())
     }
 
@@ -8436,6 +8620,8 @@ mod partial_present_tests {
     /// Text edited at random, drawn into surfaces of random age from what
     /// each still holds, shows what a whole frame would: also when a glyph
     /// is new to the atlas, and when it takes the place of one that left it.
+    /// A spinner turns, a caret blinks and something fades in meanwhile, for
+    /// some of the edits.
     #[test]
     fn edited_text_drawn_over_older_frames_matches_a_whole_frame() -> anyhow::Result<()> {
         use gpui::PlatformAtlas as _;
@@ -8455,7 +8641,18 @@ mod partial_present_tests {
             .collect();
         let mut old = Scene::default();
         let (mut partial_after_upload, mut reused, mut partial) = (0, 0, 0);
+        let (mut spinner, mut caret, mut arriving) = (None, None, None);
+        let (mut partial_spinning, mut partial_blinking, mut partial_fading) = (0, 0, 0);
         for step in 0..600 {
+            match random.below(20) {
+                0 => spinner = Some((random.below(80) as f32, random.below(50) as f32)),
+                1 => caret = Some((random.below(90) as f32, random.below(50) as f32)),
+                2 => spinner = None,
+                3 => caret = None,
+                4 => arriving = Some((random.below(80) as f32, random.below(50) as f32, std::time::Instant::now())),
+                5 => arriving = None,
+                _ => {}
+            }
             let index = random.below(cells.len() as u32) as usize;
             let mut uploads = false;
             match random.below(8) {
@@ -8505,33 +8702,66 @@ mod partial_present_tests {
                     });
                 }
             }
+            if let Some((x, y, since)) = arriving {
+                let fade = gpui::TimeTransition::new(since, std::time::Duration::from_millis(60)).opacity(0., 1.);
+                scene.insert_transitioned_quad(quad(rect(x, y, 13., 8.), gpui::green()), fade, 1.);
+            }
+            // Short enough that no two presents show the same.
+            if let Some((x, y)) = spinner {
+                scene.insert_turning_sprite(gpui::MonochromeSprite {
+                    tile: glyph_of(&renderer, 0)?, bounds: rect(x, y, 9., 7.), content_mask: ContentMask { bounds: viewport },
+                    color: gpui::white(), effect: Default::default(),
+                    transformation: gpui::TransformationMatrix::unit(),
+                    rounded_clip: 0, clip_padding: 0, order: 0, pad: 0,
+                }, std::time::Duration::from_millis(37));
+            }
+            if let Some((x, y)) = caret {
+                let interval = std::time::Duration::from_millis(3);
+                scene.insert_opacity_cycled_quad(
+                    quad(rect(x, y, 2., 9.), gpui::white()),
+                    OpacityCycle::blink(interval, std::time::Instant::now()),
+                );
+            }
             let frosted = rect(60., 40., 30., 20.);
             scene.insert_backdrop_blur(BackdropBlur {
                 order: 0, blur_radius: ScaledPixels(2.), saturation: 1.4, opacity: 1., bounds: frosted,
                 content_mask: ContentMask { bounds: frosted }, corner_radii: Corners::all(ScaledPixels(4.)),
             });
             scene.finish();
-            scene.compare_static_quads(&old);
-            scene.advance_time_animations();
-
-            let surface = random.below(3) as usize;
-            let held = surfaces[surface].1.replace(super::HeldFrame {
-                reuse_generation: Some(renderer.sprite_atlas.reuse_generation()),
-                content_id: scene.content_id(),
-                advanced_at: scene.last_advanced_at(),
-            });
-            let texture = surfaces[surface].0.clone();
-            let actual = if renderer.damage_since(held, &scene, SIZE) {
-                partial += 1;
-                partial_after_upload += usize::from(uploads);
-                draw_kept(&mut renderer, &scene, &texture)
-            } else {
-                draw(&mut renderer, &scene, &texture, None)
-            };
-            let full = draw(&mut renderer, &scene, &reference, None);
-            assert!(actual == full, "step {step}, damage {:?}", renderer.damage_rects);
+            scene.compare_static_quads(&old, SIZE);
+            for present in 0..1 + random.below(3) {
+                scene.restore_lifted_quads();
+                scene.advance_time_animations();
+                if random.below(2) == 0 {
+                    scene.lift_stepped_quads();
+                }
+                let surface = random.below(3) as usize;
+                let held = surfaces[surface].1.replace(super::HeldFrame {
+                    reuse_generation: Some(renderer.sprite_atlas.reuse_generation()),
+                    content_id: scene.content_id(),
+                    advanced_at: scene.last_advanced_at(),
+                });
+                let texture = surfaces[surface].0.clone();
+                let rebuilt = held.is_some_and(|held| held.content_id != scene.content_id());
+                let actual = if renderer.damage_since(held, &scene, SIZE) {
+                    partial += 1;
+                    partial_after_upload += usize::from(uploads);
+                    partial_spinning += usize::from(rebuilt && spinner.is_some());
+                    partial_blinking += usize::from(rebuilt && caret.is_some());
+                    partial_fading += usize::from(rebuilt && arriving.is_some());
+                    draw_kept(&mut renderer, &scene, &texture)
+                } else {
+                    draw(&mut renderer, &scene, &texture, None)
+                };
+                let damage = renderer.damage_rects.clone();
+                let full = draw(&mut renderer, &scene, &reference, None);
+                assert!(actual == full, "step {step}, present {present}, damage {damage:?}");
+            }
             old = scene;
         }
+        assert!(partial_spinning > 100, "only {partial_spinning} rebuilt frames were drawn in part around a spinner");
+        assert!(partial_blinking > 100, "only {partial_blinking} rebuilt frames were drawn in part around a caret");
+        assert!(partial_fading > 100, "only {partial_fading} rebuilt frames were drawn in part around something that fades");
         assert!(partial > 100, "only {partial} frames were drawn in part");
         assert!(partial_after_upload > 20, "only {partial_after_upload} of them after an upload");
         assert!(reused > 20, "only {reused} glyphs took another's place");

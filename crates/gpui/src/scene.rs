@@ -159,6 +159,16 @@ pub struct Scene {
     /// How many scenes in a row, up to this one, were compared with the one
     /// before for nothing, or not compared because of that.
     fruitless_comparisons: u32,
+    /// What [`Self::reached_over_time`] gave when this scene was finished,
+    /// or `None`. Kept because the glyphs it asks are gone once the scene is
+    /// replaced.
+    over_time: Option<Vec<(Bounds<ScaledPixels>, ContentMask<ScaledPixels>)>>,
+    /// The monochrome and the subpixel glyphs painted by copying them from
+    /// the scene before, in the order they were painted in this one.
+    copied_glyphs: [Vec<CopiedGlyphs>; 2],
+    /// Which monochrome and subpixel glyphs lines of text painted, each entry
+    /// all under one mask. Those in none were painted some other way.
+    glyph_lines: [Vec<Range<usize>>; 2],
     // Ranges into this stream survive cached-view replay. Keep one small
     // entry per operation, with the unsorted originals in append-only arrays.
     paint_operations: Vec<PaintOperation>,
@@ -322,6 +332,9 @@ impl Scene {
         self.lifted_quads.clear();
         self.lift_refusal = None;
         self.fruitless_comparisons = 0;
+        self.over_time = None;
+        self.copied_glyphs.iter_mut().for_each(Vec::clear);
+        self.glyph_lines.iter_mut().for_each(Vec::clear);
         self.loop_damage.take();
     }
 
@@ -520,15 +533,25 @@ impl Scene {
     pub(crate) fn glyph_watermark(&self) -> GlyphWatermark {
         GlyphWatermark {
             operations: self.paint_operations.len(),
-            sprites: self.painted_monochrome_sprites.len() + self.painted_subpixel_sprites.len(),
+            sprites: [self.painted_monochrome_sprites.len(), self.painted_subpixel_sprites.len()],
         }
+    }
+
+    /// Notes that all glyphs painted since `start` are of one line of text,
+    /// and so under one mask.
+    pub(crate) fn end_glyph_line(&mut self, start: GlyphWatermark) {
+        let [monochrome, subpixel] = start.sprites;
+        let [monochrome_lines, subpixel_lines] = &mut self.glyph_lines;
+        extend_glyph_lines(monochrome_lines, &self.painted_monochrome_sprites, monochrome, |sprite| &sprite.content_mask);
+        extend_glyph_lines(subpixel_lines, &self.painted_subpixel_sprites, subpixel, |sprite| &sprite.content_mask);
     }
 
     /// The paint operations since `start`, if every one of them is a glyph
     /// sprite.
     pub(crate) fn glyph_sprites_since(&self, start: GlyphWatermark) -> Option<Range<usize>> {
         let end = self.glyph_watermark();
-        (end.operations - start.operations == end.sprites - start.sprites)
+        let sprites = |at: &GlyphWatermark| at.sprites.iter().sum::<usize>();
+        (end.operations - start.operations == sprites(&end) - sprites(&start))
             .then_some(start.operations..end.operations)
     }
 
@@ -586,33 +609,51 @@ impl Scene {
             }
             let sources = first as usize..first as usize + run;
             if subpixel {
+                let clip = self.current_rounded_clip;
+                let mut alike = pad == 0;
                 let start = append_replayed_sprites(
                     &mut self.painted_subpixel_sprites,
                     &prev_scene.painted_subpixel_sprites[sources],
                     |sprite| {
+                        alike &= (sprite.order == order) & (sprite.pad == 0)
+                            & (sprite.rounded_clip == clip) & (sprite.effect.animation == 0);
                         if shift_y != 0. {
                             sprite.bounds.origin.y.0 += shift_y;
                         }
                         sprite.order = order;
                         sprite.pad = pad;
-                        sprite.rounded_clip = self.current_rounded_clip;
+                        sprite.rounded_clip = clip;
                     },
                 );
+                if alike {
+                    CopiedGlyphs::record(&mut self.copied_glyphs[1], CopiedGlyphs {
+                        from: first as usize, to: start as usize, count: run, shifted: shift_y != 0., clip,
+                    });
+                }
                 self.paint_operations
                     .extend((start..start + run as u32).map(PaintOperation::SubpixelSprite));
             } else {
+                let clip = self.current_rounded_clip;
+                let mut alike = pad == 0;
                 let start = append_replayed_sprites(
                     &mut self.painted_monochrome_sprites,
                     &prev_scene.painted_monochrome_sprites[sources],
                     |sprite| {
+                        alike &= (sprite.order == order) & (sprite.pad == 0)
+                            & (sprite.rounded_clip == clip) & (sprite.effect.animation == 0);
                         if shift_y != 0. {
                             sprite.bounds.origin.y.0 += shift_y;
                         }
                         sprite.order = order;
                         sprite.pad = pad;
-                        sprite.rounded_clip = self.current_rounded_clip;
+                        sprite.rounded_clip = clip;
                     },
                 );
+                if alike {
+                    CopiedGlyphs::record(&mut self.copied_glyphs[0], CopiedGlyphs {
+                        from: first as usize, to: start as usize, count: run, shifted: shift_y != 0., clip,
+                    });
+                }
                 self.paint_operations
                     .extend((start..start + run as u32).map(PaintOperation::MonochromeSprite));
             }
@@ -872,6 +913,14 @@ impl Scene {
         let outer = self.set_current_transition(id);
         self.insert_primitive(quad);
         self.set_current_transition(outer);
+    }
+
+    /// Inserts `sprite` turning about its centre once every `period`, as an
+    /// icon with a repeating rotation is, for a renderer's tests.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn insert_turning_sprite(&mut self, mut sprite: MonochromeSprite, period: std::time::Duration) {
+        sprite.effect.animation = self.push_rotation_animation(RotationAnimation { period });
+        self.insert_primitive(sprite);
     }
 
     /// Registers a continuous turn for one sprite, returning the value its
@@ -1247,25 +1296,21 @@ impl Scene {
     }
 
     /// Only call after replay: the outgoing frame is about to be cleared.
-    /// Paint-order storage is needed during replay, but draw-order glyphs
-    /// are only read again when comparing frames for partial presentation.
-    pub(crate) fn finish_frame(&mut self, previous: &mut Self, compare: bool) {
+    /// Paint-order storage is needed during replay and to compare frames for
+    /// partial presentation. Draw-order glyphs are not read again.
+    pub(crate) fn finish_frame(&mut self, previous: &mut Self, compare: bool, viewport: Size<DevicePixels>) {
         std::mem::swap(&mut self.draw_order_scratch, &mut previous.draw_order_scratch);
         let fruitless = previous.fruitless_comparisons;
-        let put_off = compare && !comparison_is_due(fruitless);
-        let compare = compare && !put_off;
-        if !compare {
-            let [monochrome, subpixel] = &mut previous.glyph_shrink;
-            monochrome.clear_vec(&mut previous.monochrome_sprites);
-            subpixel.clear_vec(&mut previous.subpixel_sprites);
-            std::mem::swap(&mut self.glyph_shrink, &mut previous.glyph_shrink);
-            std::mem::swap(&mut self.monochrome_sprites, &mut previous.monochrome_sprites);
-            std::mem::swap(&mut self.subpixel_sprites, &mut previous.subpixel_sprites);
-        }
+        let [monochrome, subpixel] = &mut previous.glyph_shrink;
+        monochrome.clear_vec(&mut previous.monochrome_sprites);
+        subpixel.clear_vec(&mut previous.subpixel_sprites);
+        std::mem::swap(&mut self.glyph_shrink, &mut previous.glyph_shrink);
+        std::mem::swap(&mut self.monochrome_sprites, &mut previous.monochrome_sprites);
+        std::mem::swap(&mut self.subpixel_sprites, &mut previous.subpixel_sprites);
         self.finish();
-        if compare {
-            self.compare_static_quads(previous);
-        } else if put_off && self.is_comparable_with(previous) {
+        if compare && comparison_is_due(fruitless) {
+            self.compare_static_quads(previous, viewport);
+        } else if compare && self.is_comparable_with(previous) {
             self.fruitless_comparisons = fruitless.wrapping_add(1);
         }
     }
@@ -1361,6 +1406,11 @@ impl Scene {
         self.step_hold = None;
         self.lifted_quads.clear();
         self.loop_damage.take();
+        let mut over_time = self.over_time.take().unwrap_or_default();
+        over_time.clear();
+        self.over_time = self
+            .reached_over_time(|bounds, mask| over_time.push((*bounds, *mask)))
+            .map(|()| over_time);
     }
 
     /// Drops every occurrence of a native view but the one painted first,
@@ -1920,60 +1970,11 @@ impl Scene {
         {
             return false;
         }
-        for sprite in self
-            .animated_monochrome_sprites
-            .iter()
-            .map(|&index| &self.monochrome_sprites[index as usize])
-        {
-            if sprite.transformation != TransformationMatrix::unit() {
-                return false;
-            }
-            rects.extend(DamageRect::covering(&sprite.bounds, &sprite.content_mask, viewport));
-        }
-        for sprite in self
-            .animated_subpixel_sprites
-            .iter()
-            .map(|&index| &self.subpixel_sprites[index as usize])
-        {
-            if sprite.transformation != TransformationMatrix::unit() {
-                return false;
-            }
-            rects.extend(DamageRect::covering(&sprite.bounds, &sprite.content_mask, viewport));
-        }
-        for &(index, painted, _, _) in &self.rotating_monochrome_sprites {
-            // An arbitrary scale or translation can leave the spinner's fixed sweep.
-            let id = self.monochrome_sprites[index as usize].effect.animation & !ROTATION_ANIMATION;
-            if matches!(self.rotation_animations[id as usize - 1], SpriteMotion::Timed { .. }) {
-                return false;
-            }
-            // Turning about its centre, the sprite stays inside the square
-            // its corners sweep.
-            // A fixed affine transform has the same sweep on every tick.
-            // A concurrent transition can move its pivot between presents.
-            if painted != TransformationMatrix::unit() && !self.transitions.is_empty() {
-                return false;
-            }
-            let sprite = &self.monochrome_sprites[index as usize];
-            rects.extend(DamageRect::covering(
-                &swept_by_turning(&sprite.bounds, painted),
-                &sprite.content_mask,
-                viewport,
-            ));
-        }
-        for &index in &self.animated_quads {
-            let quad = &self.quads[index as usize];
-            if self.quad_offset(quad).is_none() {
-                rects.extend(DamageRect::covering(&quad.bounds, &quad.content_mask, viewport));
-            }
-        }
-        // From where the latest advance put each one at rest, so a landed
-        // transition's offset moves the span along with the quad.
-        for offset_quad in &self.offset_quads {
-            let quad = &self.quads[offset_quad.index as usize];
-            if let Some(offset) = self.quad_offset(quad) {
-                let swept = offset.swept(&quad.bounds, Some(offset_quad.rest_origin));
-                rects.extend(DamageRect::covering(&swept, &quad.content_mask, viewport));
-            }
+        let swept = self.swept_by_loops(|bounds, mask| {
+            rects.extend(DamageRect::covering(bounds, mask, viewport));
+        });
+        if swept.is_none() {
+            return false;
         }
         let partial = self.finish_damage(rects, viewport, damage);
         if partial && stable && !damage.is_empty() {
@@ -1985,19 +1986,131 @@ impl Scene {
         partial
     }
 
+    /// Everything a looping animation of this scene can reach at any time, as
+    /// it was painted or where the latest advance put it at rest: the whole
+    /// sweep of a spinner or an offset cycle, whatever its phase. `None` if
+    /// that cannot be bounded.
+    fn swept_by_loops(
+        &self,
+        mut reached: impl FnMut(&Bounds<ScaledPixels>, &ContentMask<ScaledPixels>),
+    ) -> Option<()> {
+        for sprite in self
+            .animated_monochrome_sprites
+            .iter()
+            .map(|&index| &self.monochrome_sprites[index as usize])
+        {
+            if sprite.transformation != TransformationMatrix::unit() {
+                return None;
+            }
+            reached(&sprite.bounds, &sprite.content_mask);
+        }
+        for sprite in self
+            .animated_subpixel_sprites
+            .iter()
+            .map(|&index| &self.subpixel_sprites[index as usize])
+        {
+            if sprite.transformation != TransformationMatrix::unit() {
+                return None;
+            }
+            reached(&sprite.bounds, &sprite.content_mask);
+        }
+        for &(index, painted, _, _) in &self.rotating_monochrome_sprites {
+            // An arbitrary scale or translation can leave the spinner's fixed sweep.
+            let id = self.monochrome_sprites[index as usize].effect.animation & !ROTATION_ANIMATION;
+            if matches!(self.rotation_animations[id as usize - 1], SpriteMotion::Timed { .. }) {
+                return None;
+            }
+            // Turning about its centre, the sprite stays inside the square
+            // its corners sweep.
+            // A fixed affine transform has the same sweep on every tick,
+            // unless a transition moves its pivot between presents.
+            let sprite = &self.monochrome_sprites[index as usize];
+            if painted != TransformationMatrix::unit() && self.travels(sprite.pad) {
+                return None;
+            }
+            reached(&swept_by_turning(&sprite.bounds, painted), &sprite.content_mask);
+        }
+        for &index in &self.animated_quads {
+            let quad = &self.quads[index as usize];
+            if self.quad_offset(quad).is_none() {
+                reached(&quad.bounds, &quad.content_mask);
+            }
+        }
+        // From where the latest advance put each one at rest, so a landed
+        // transition's offset moves the span along with the quad.
+        for offset_quad in &self.offset_quads {
+            let quad = &self.quads[offset_quad.index as usize];
+            if let Some(offset) = self.quad_offset(quad) {
+                reached(&offset.swept(&quad.bounds, Some(offset_quad.rest_origin)), &quad.content_mask);
+            }
+        }
+        Some(())
+    }
+
+    /// Whether `transition`, or one it was pushed inside, moves what it
+    /// carries rather than only fading it.
+    fn travels(&self, mut transition: u32) -> bool {
+        while let Some(index) = (transition as usize).checked_sub(1) {
+            let Some(SceneTransition { transition: own, parent, .. }) = self.transitions.get(index) else {
+                return true;
+            };
+            if own.from_offset != Point::default() || own.to_offset != Point::default() {
+                return true;
+            }
+            transition = *parent;
+        }
+        false
+    }
+
+    /// Everything that looks different from one present of this scene to
+    /// another: what loops, and what fades, such as arriving words. `None`
+    /// if a transition moves something, or if a loop has no bounds.
+    fn reached_over_time(
+        &self,
+        mut reached: impl FnMut(&Bounds<ScaledPixels>, &ContentMask<ScaledPixels>),
+    ) -> Option<()> {
+        self.swept_by_loops(&mut reached)?;
+        if self.rounded_clips.iter().any(|clip| self.travels(clip.transition)) {
+            return None;
+        }
+        for primitive in &self.transitioned {
+            if self.travels(primitive.transition) {
+                return None;
+            }
+            // One that turns while it fades has its sweep counted above.
+            if let TransitionTarget::MonochromeSprite { index, .. } = primitive.target
+                && self.monochrome_sprites[index as usize].effect.animation & ROTATION_ANIMATION != 0
+            {
+                continue;
+            }
+            let (extent, mask) = self.transitioned_extent(primitive)?;
+            reached(&extent, mask);
+        }
+        Some(())
+    }
+
     /// Works out where this scene draws something else than `old`, the one
     /// finished before it, for [`Self::rebuilt_damage`]: quads, text, images,
-    /// shadows, underlines and paths of static scenes. Compares the final
-    /// draw streams before the old frame is recycled: no hashes, atlas
-    /// ownership or borrowed scene data survive the comparison.
-    pub fn compare_static_quads(&mut self, old: &Self) {
+    /// shadows, underlines and paths of scenes in which nothing travels. Compares
+    /// the final draw streams before the old frame is recycled: no hashes,
+    /// atlas ownership or borrowed scene data survive the comparison.
+    ///
+    /// What loops, such as a spinner, or fades looks different in every
+    /// present and so always counts as changed, wherever it is in both scenes.
+    /// That holds for whichever present of `old` a surface shows, and for
+    /// every later present of this scene.
+    ///
+    /// `viewport` tells what is too much of the frame to be worth keeping.
+    pub fn compare_static_quads(&mut self, old: &Self, viewport: Size<DevicePixels>) {
         self.rebuilds.clear();
         self.fruitless_comparisons = 0;
         // Zero is the id of a scene that was never finished.
         if old.content_id == 0 || !self.is_comparable_with(old) {
             return;
         }
-        let Some(changed) = self.changed_since(old) else {
+        let changed = self.changed_since(old).map(DamageRect::merge)
+            .filter(|changed| self.finish_damage(changed.clone(), viewport, &mut Vec::new()));
+        let Some(changed) = changed else {
             self.fruitless_comparisons = old.fruitless_comparisons.wrapping_add(1);
             return;
         };
@@ -2015,24 +2128,78 @@ impl Scene {
         let bounded = |scene: &Self| {
             scene.surfaces.is_empty()
                 && scene.native_views.is_empty()
-                && scene.transitions.is_empty()
-                && !scene.has_time_animations()
+                && scene.over_time.is_some()
         };
-        bounded(self)
-            && bounded(old)
-            && self.rounded_clips == old.rounded_clips
-            && self.backdrop_blurs == old.backdrop_blurs
+        bounded(self) && bounded(old) && self.backdrop_blurs == old.backdrop_blurs
+    }
+
+    /// For each rounded clip a primitive can name, one-based, whether it cuts
+    /// out something else than in `old`: then so do the primitives that name
+    /// it, equal or not. Empty if none does.
+    fn clips_changed_since(&self, old: &Self) -> smallvec::SmallVec<[bool; 32]> {
+        let mut changed = smallvec::smallvec![false];
+        for index in 0..self.rounded_clips.len().max(old.rounded_clips.len()) {
+            changed.push(match (old.rounded_clips.get(index), self.rounded_clips.get(index)) {
+                // Transitions are numbered anew in every scene, and none
+                // that is compared moves a clip.
+                (Some(old), Some(new)) => {
+                    debug_assert!(new.parent as usize <= index, "a clip comes after the one it is in");
+                    RoundedClipNode { transition: 0, ..*old } != RoundedClipNode { transition: 0, ..*new }
+                        || changed[new.parent as usize]
+                }
+                _ => true,
+            });
+        }
+        if !changed.contains(&true) {
+            changed.clear();
+        }
+        changed
     }
 
     /// Where a primitive of this scene differs from `old`'s, both where it
-    /// was drawn and where it is. `None` if that cannot be bounded, or is so
-    /// much that the frame is better drawn whole.
-    fn changed_since(&self, old: &Self) -> Option<Vec<Bounds<ScaledPixels>>> {
+    /// was drawn and where it is. `None` if that cannot be bounded.
+    fn changed_since(&self, old: &Self) -> Option<Vec<DamageRect>> {
+        let clips = self.clips_changed_since(old);
+        let clipped = |clip: u32| clips.get(clip as usize).copied().unwrap_or(false);
         let mut changed = ChangedBounds::default();
-        changed.compare(&old.quads, &self.quads, |quad| quad.order, PartialEq::eq, |quad| {
+        let (loops, looped) = (self.over_time.as_ref()?, old.over_time.as_ref()?);
+        for (index, reached) in looped.iter().enumerate() {
+            // Where nothing else happened, the same label shimmers in both.
+            if loops.get(index) != Some(reached) {
+                changed.add(&reached.0, &reached.1);
+            }
+        }
+        for (bounds, mask) in loops {
+            changed.add(bounds, mask);
+        }
+        // First, as text that scrolls gives all that masks it, and what draws
+        // inside that needs no comparing.
+        changed.compare_glyphs(
+            [&old.painted_monochrome_sprites, &self.painted_monochrome_sprites],
+            [&old.glyph_lines[0], &self.glyph_lines[0]],
+            &self.copied_glyphs[0],
+            |sprite| clipped(sprite.rounded_clip),
+            |sprite| sprite.effect.animation != 0 || sprite.pad != 0,
+            |sprite| &sprite.content_mask,
+            |sprite| sprite.transformation.is_unit().then_some((sprite.bounds, &sprite.content_mask)),
+        )?;
+        changed.compare_glyphs(
+            [&old.painted_subpixel_sprites, &self.painted_subpixel_sprites],
+            [&old.glyph_lines[1], &self.glyph_lines[1]],
+            &self.copied_glyphs[1],
+            |sprite| clipped(sprite.rounded_clip),
+            |sprite| sprite.effect.animation != 0 || sprite.pad != 0,
+            |sprite| &sprite.content_mask,
+            |sprite| sprite.transformation.is_unit().then_some((sprite.bounds, &sprite.content_mask)),
+        )?;
+        let loops = |quad: &Quad| {
+            quad.background.time_animation() != 0 || quad.background.time_transition() != 0
+        };
+        changed.compare(&old.quads, &self.quads, |quad| quad.order, same_item, |quad| clipped(quad.rounded_clip), loops, |quad| {
             Some((quad.bounds, &quad.content_mask))
         })?;
-        changed.compare(&old.shadows, &self.shadows, |shadow| shadow.order, PartialEq::eq, |shadow| {
+        let fades = |shadow: &Shadow| shadow.pad != 0;
+        changed.compare(&old.shadows, &self.shadows, |shadow| shadow.order, PartialEq::eq, |shadow| clipped(shadow.rounded_clip), fades, |shadow| {
             Some((shadow.drawn_extent(), &shadow.content_mask))
         })?;
         changed.compare(
@@ -2040,6 +2207,8 @@ impl Scene {
             &self.underlines,
             |underline| underline.order,
             PartialEq::eq,
+            |underline| clipped(underline.rounded_clip),
+            |underline| underline.clip_padding != 0,
             |underline| Some((underline.drawn_extent(), &underline.content_mask)),
         )?;
         changed.compare(
@@ -2047,38 +2216,20 @@ impl Scene {
             &self.paths,
             |path| path.order,
             PaintedPath::draws_the_same,
+            |path| clipped(path.paint.rounded_clip),
+            |_| false,
             |path| Some((path.paint.bounds, &path.paint.content_mask)),
-        )?;
-        let (old_sprites, sprites) = without_common_bits(&old.monochrome_sprites, &self.monochrome_sprites);
-        changed.compare(
-            old_sprites,
-            sprites,
-            |sprite| (sprite.order, sprite.tile.texture_id.index, sprite.tile.tile_id.0),
-            same_sprite,
-            |sprite| {
-                (sprite.transformation == TransformationMatrix::unit())
-                    .then_some((sprite.bounds, &sprite.content_mask))
-            },
-        )?;
-        let (old_sprites, sprites) = without_common_bits(&old.subpixel_sprites, &self.subpixel_sprites);
-        changed.compare(
-            old_sprites,
-            sprites,
-            |sprite| (sprite.order, sprite.tile.texture_id.index, sprite.tile.tile_id.0),
-            same_sprite,
-            |sprite| {
-                (sprite.transformation == TransformationMatrix::unit())
-                    .then_some((sprite.bounds, &sprite.content_mask))
-            },
         )?;
         changed.compare(
             &old.polychrome_sprites,
             &self.polychrome_sprites,
             |sprite| (sprite.order, sprite.tile.texture_id.index, sprite.tile.tile_id.0),
             PartialEq::eq,
+            |sprite| clipped(sprite.rounded_clip),
+            |sprite| sprite.pad != 0,
             |sprite| Some((sprite.bounds, &sprite.content_mask)),
         )?;
-        Some(changed.0)
+        Some(changed.finish())
     }
 
     /// Where this scene draws something else than the one whose
@@ -2093,9 +2244,10 @@ impl Scene {
         let (Some(since), Some(_)) = (since, at) else {
             return false;
         };
-        let rects = self.rebuilds[since..].iter().flat_map(|rebuild| rebuild.changed.iter()).filter_map(|bounds| {
-            DamageRect::covering(bounds, &ContentMask { bounds: *bounds }, viewport)
-        }).collect();
+        let rects = self.rebuilds[since..].iter().flat_map(|rebuild| rebuild.changed.iter())
+            .map(|rect| rect.clamped_to(viewport))
+            .filter(|rect| rect.left < rect.right && rect.top < rect.bottom)
+            .collect();
         self.finish_damage(rects, viewport, damage)
     }
 
@@ -2189,53 +2341,64 @@ impl Scene {
             let Some(back) = back(primitive.transition) else {
                 continue;
             };
-            let (extent, mask) = match primitive.target {
-                TransitionTarget::MonochromeSprite { index, .. } => {
-                    let sprite = &self.monochrome_sprites[index as usize];
-                    if sprite.transformation != TransformationMatrix::unit() {
-                        return false;
-                    }
-                    (sprite.bounds, &sprite.content_mask)
-                }
-                TransitionTarget::SubpixelSprite { index, .. } => {
-                    let sprite = &self.subpixel_sprites[index as usize];
-                    if sprite.transformation != TransformationMatrix::unit() {
-                        return false;
-                    }
-                    (sprite.bounds, &sprite.content_mask)
-                }
-                TransitionTarget::PolychromeSprite { index, .. } => {
-                    let sprite = &self.polychrome_sprites[index as usize];
-                    (sprite.bounds, &sprite.content_mask)
-                }
-                TransitionTarget::Underline { index, .. } => {
-                    let underline = &self.underlines[index as usize];
-                    (underline.drawn_extent(), &underline.content_mask)
-                }
-                TransitionTarget::Shadow { index, .. } => {
-                    let shadow = &self.shadows[index as usize];
-                    (shadow.drawn_extent(), &shadow.content_mask)
-                }
-                // A bouncing quad sweeps its whole cycle from where the
-                // transition rests it, at either time; its bounds hold
-                // this present's phase on top.
-                TransitionTarget::Quad { index, .. } => {
-                    let quad = &self.quads[index as usize];
-                    // `finish` lists the bouncing quads in quad order.
-                    let swept = self.quad_offset(quad).and_then(|offset| {
-                        let position = self
-                            .offset_quads
-                            .binary_search_by_key(&index, |offset_quad| offset_quad.index)
-                            .ok()?;
-                        Some(offset.swept(&quad.bounds, Some(self.offset_quads[position].rest_origin)))
-                    });
-                    let extent = swept.unwrap_or(quad.bounds);
-                    (extent, &quad.content_mask)
-                }
+            let Some((extent, mask)) = self.transitioned_extent(primitive) else {
+                return false;
             };
             push_both(extent, mask, back);
         }
         true
+    }
+
+    /// Where the latest advance has `primitive` drawing, or `None` for a
+    /// glyph or icon that is transformed.
+    fn transitioned_extent(
+        &self,
+        primitive: &TransitionedPrimitive,
+    ) -> Option<(Bounds<ScaledPixels>, &ContentMask<ScaledPixels>)> {
+        Some(match primitive.target {
+            TransitionTarget::MonochromeSprite { index, .. } => {
+                let sprite = &self.monochrome_sprites[index as usize];
+                if sprite.transformation != TransformationMatrix::unit() {
+                    return None;
+                }
+                (sprite.bounds, &sprite.content_mask)
+            }
+            TransitionTarget::SubpixelSprite { index, .. } => {
+                let sprite = &self.subpixel_sprites[index as usize];
+                if sprite.transformation != TransformationMatrix::unit() {
+                    return None;
+                }
+                (sprite.bounds, &sprite.content_mask)
+            }
+            TransitionTarget::PolychromeSprite { index, .. } => {
+                let sprite = &self.polychrome_sprites[index as usize];
+                (sprite.bounds, &sprite.content_mask)
+            }
+            TransitionTarget::Underline { index, .. } => {
+                let underline = &self.underlines[index as usize];
+                (underline.drawn_extent(), &underline.content_mask)
+            }
+            TransitionTarget::Shadow { index, .. } => {
+                let shadow = &self.shadows[index as usize];
+                (shadow.drawn_extent(), &shadow.content_mask)
+            }
+            // A bouncing quad sweeps its whole cycle from where the
+            // transition rests it, at either time; its bounds hold
+            // this present's phase on top.
+            TransitionTarget::Quad { index, .. } => {
+                let quad = &self.quads[index as usize];
+                // `finish` lists the bouncing quads in quad order.
+                let swept = self.quad_offset(quad).and_then(|offset| {
+                    let position = self
+                        .offset_quads
+                        .binary_search_by_key(&index, |offset_quad| offset_quad.index)
+                        .ok()?;
+                    Some(offset.swept(&quad.bounds, Some(self.offset_quads[position].rest_origin)))
+                });
+                let extent = swept.unwrap_or(quad.bounds);
+                (extent, &quad.content_mask)
+            }
+        })
     }
 
     /// Each transition's offset and opacity at `at`, composed with the
@@ -2871,17 +3034,28 @@ pub fn quad_depth(quad_id: u32) -> f32 {
 
 static NEXT_SCENE_CONTENT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
-/// As many surfaces as a renderer alternates between: the one it draws into
-/// next can hold a frame that many presents old.
-const MAX_REBUILDS: usize = 3;
-/// Past this many primitives, what a rebuilt scene changed is not worked out.
-/// Laying out a page of text again is drawn whole.
-const MAX_CHANGED_PRIMITIVES: usize = 2048;
+/// How many scenes back a surface can be and still catch up. A renderer goes
+/// between two surfaces and takes a third only when a frame comes early, so
+/// that one is often ten scenes old.
+const MAX_REBUILDS: usize = 12;
+/// Past this many primitives that changed, the rest counts together: all of
+/// it that one content mask holds, such as the text that scrolls in a view.
+const MAX_LISTED_CHANGES: usize = if cfg!(test) { 16 } else { 256 };
+/// Past this many glyphs that have to be looked at one by one, in either
+/// scene, telling which changed costs more than it saves: most of them moved,
+/// and all of them are redrawn. An edit moves the rest of its line at most.
+const MAX_CHANGED_GLYPHS: usize = if cfg!(test) { 48 } else { 1024 };
+/// How many are still looked at one by one in a frame with more than that:
+/// the smaller edits beside a text that scrolls.
+const MAX_GLYPHS_BESIDE: usize = MAX_CHANGED_GLYPHS / 4;
+/// More than this many of them in a row under one mask are taken for text
+/// that no line noted, as a cached view that is painted again leaves it.
+const MAX_STRAYS_IN_A_ROW: usize = if cfg!(test) { 4 } else { 32 };
 
 /// Whether to compare the next scene after `fruitless` comparisons in a row.
 ///
-/// While text scrolls, every frame changes more than is worked out and is
-/// drawn whole anyway, so only one in eight is still compared. It takes a few
+/// While text scrolls across most of a window, every frame changes too much
+/// and is drawn whole anyway, so only one in eight is still compared. It takes a few
 /// in a row to get there: a reply that follows its end moves everything at
 /// each new line, and the frames between are what comparing is for.
 fn comparison_is_due(fruitless: u32) -> bool {
@@ -2893,14 +3067,130 @@ fn comparison_is_due(fruitless: u32) -> bool {
 struct Rebuild {
     /// The [`Scene::content_id`] of the one before.
     content_id: u64,
-    changed: Rc<[Bounds<ScaledPixels>]>,
+    changed: Rc<[DamageRect]>,
 }
 
 /// What [`Scene::changed_since`] found to differ, in either scene.
 #[derive(Default)]
-struct ChangedBounds(Vec<Bounds<ScaledPixels>>);
+struct ChangedBounds {
+    listed: Vec<DamageRect>,
+    /// What came after [`MAX_LISTED_CHANGES`], and lines that moved, by the
+    /// mask it is under.
+    by_mask: smallvec::SmallVec<[(Bounds<ScaledPixels>, Bounds<ScaledPixels>); 8]>,
+    /// The largest rectangle in `by_mask`. Changed or not, what draws inside
+    /// it is redrawn, so it needs no comparing: most of a column that scrolls.
+    covered: Bounds<ScaledPixels>,
+}
 
 impl ChangedBounds {
+    fn add(&mut self, bounds: &Bounds<ScaledPixels>, mask: &ContentMask<ScaledPixels>) {
+        if self.covers(bounds) {
+            return;
+        }
+        let drawn = bounds.intersect(&mask.bounds);
+        if drawn.is_empty() {
+            return;
+        }
+        if self.listed.len() < MAX_LISTED_CHANGES {
+            self.listed.push(DamageRect::from_scaled(&drawn));
+            return;
+        }
+        self.unite(drawn, mask);
+    }
+
+    /// Adds all that `mask` lets through.
+    fn add_masked(&mut self, mask: &ContentMask<ScaledPixels>) {
+        if !self.covers(&mask.bounds) && !mask.bounds.is_empty() {
+            self.unite(mask.bounds, mask);
+        }
+    }
+
+    /// Adds `drawn` to the rectangle of what is under `mask`.
+    fn unite(&mut self, drawn: Bounds<ScaledPixels>, mask: &ContentMask<ScaledPixels>) {
+        let area = |bounds: &Bounds<ScaledPixels>| bounds.size.width.0 * bounds.size.height.0;
+        let united = match self.by_mask.iter().position(|(under, _)| *under == mask.bounds) {
+            None if self.by_mask.len() < self.by_mask.inline_size() => {
+                self.by_mask.push((mask.bounds, drawn));
+                drawn
+            }
+            index => {
+                // With more masks than are told apart, it goes to the one
+                // that grows the least by it.
+                let index = index.unwrap_or_else(|| {
+                    let grown = |other: &Bounds<ScaledPixels>| area(&other.union(&drawn)) - area(other);
+                    let grown = self.by_mask.iter().map(|(_, other)| grown(other));
+                    grown.enumerate().min_by(|(_, one), (_, other)| one.total_cmp(other)).map_or(0, |(index, _)| index)
+                });
+                let united = &mut self.by_mask[index].1;
+                *united = united.union(&drawn);
+                *united
+            }
+        };
+        if area(&united) > area(&self.covered) {
+            self.covered = united;
+        }
+    }
+
+    /// Adds what masks the `lines` that have some of the glyphs in `range`.
+    fn add_lines<T>(
+        &mut self,
+        glyphs: &[T],
+        lines: &[Range<usize>],
+        range: &Range<usize>,
+        mask: &impl Fn(&T) -> &ContentMask<ScaledPixels>,
+    ) {
+        let first = lines.partition_point(|line| line.end <= range.start);
+        for line in lines[first..].iter().take_while(|line| line.start < range.end) {
+            self.add_masked(mask(&glyphs[line.start]));
+        }
+    }
+
+    /// Adds where each of the glyphs in `range` is that is in none of `lines`,
+    /// or what masks them where many in a row are under one mask.
+    fn add_strays<T>(
+        &mut self,
+        glyphs: &[T],
+        lines: &[Range<usize>],
+        range: Range<usize>,
+        mask: &impl Fn(&T) -> &ContentMask<ScaledPixels>,
+        extent: &impl Fn(&T) -> Option<(Bounds<ScaledPixels>, &ContentMask<ScaledPixels>)>,
+    ) -> Option<()> {
+        let mut next = range.start;
+        let first = lines.partition_point(|line| line.end <= range.start);
+        for line in lines[first..].iter().take_while(|line| line.start < range.end).chain([&(range.end..range.end)]) {
+            let mut strays = &glyphs[next..line.start.max(next)];
+            while let Some(first) = strays.first() {
+                let under_one;
+                (under_one, strays) = strays.split_at(under_one_mask(strays, mask));
+                if under_one.len() > MAX_STRAYS_IN_A_ROW {
+                    self.add_masked(mask(first));
+                    continue;
+                }
+                for glyph in under_one {
+                    let (bounds, mask) = extent(glyph)?;
+                    self.add(&bounds, mask);
+                }
+            }
+            next = line.end.min(range.end);
+        }
+        Some(())
+    }
+
+    fn covers(&self, bounds: &Bounds<ScaledPixels>) -> bool {
+        // All four at once: this runs for every glyph of a window.
+        (bounds.left() >= self.covered.left())
+            & (bounds.top() >= self.covered.top())
+            & (bounds.right() <= self.covered.right())
+            & (bounds.bottom() <= self.covered.bottom())
+    }
+
+    fn finish(self) -> Vec<DamageRect> {
+        // The large ones first: merging then takes the many inside them in
+        // one by one instead of trying each against all others.
+        let united = self.by_mask.iter().map(|(_, drawn)| DamageRect::from_scaled(drawn));
+        united.chain(self.listed).collect()
+    }
+
     /// Adds where `old` and `new`, each sorted by `key`, differ. `extent`
     /// says where one can draw and what masks it, or `None` when that is not
     /// known, which ends the comparison with `None`.
@@ -2910,36 +3200,202 @@ impl ChangedBounds {
     /// lies between a common start and a common end counts as changed: that
     /// covers any that changed places. Two that did not change are drawn in
     /// the order they were, since their keys say which comes first.
+    ///
+    /// What is `clipped` differently is never the same, equal or not. What
+    /// `loops` has all it can reach counted as changed already, so any
+    /// two of those are the same here, and none adds to what changed.
+    ///
+    /// What is redrawn anyway is passed over in either. An equal pair has equal
+    /// bounds and so is passed over as one, unless something before it in only
+    /// one of them is not: then it counts as changed where it adds nothing.
     fn compare<'a, T, K: Ord>(
         &mut self,
         mut old: &'a [T],
         mut new: &'a [T],
         key: impl Fn(&T) -> K,
         same: impl Fn(&T, &T) -> bool,
+        clipped: impl Fn(&T) -> bool,
+        loops: impl Fn(&T) -> bool,
         extent: impl Fn(&T) -> Option<(Bounds<ScaledPixels>, &ContentMask<ScaledPixels>)>,
     ) -> Option<()> {
+        let same = |old: &T, new: &T| same(old, new) && !clipped(new) || loops(old) && loops(new);
         (old, new) = without_common_ends(old, new, &same);
-        while let Some(least) = match (old.first(), new.first()) {
-            (Some(old), Some(new)) => Some(key(old).min(key(new))),
-            (first, second) => first.or(second).map(&key),
-        } {
+        loop {
+            if !self.by_mask.is_empty() {
+                let covered = |item: &&T| extent(item).is_some_and(|(bounds, _)| self.covers(&bounds));
+                old = &old[old.iter().take_while(covered).count()..];
+                new = &new[new.iter().take_while(covered).count()..];
+            }
+            let least = match (old.first(), new.first()) {
+                (Some(old), Some(new)) => key(old).min(key(new)),
+                (first, second) => match first.or(second) {
+                    Some(only) => key(only),
+                    None => break,
+                },
+            };
             let run = |items: &[T]| items.iter().take_while(|item| key(item) == least).count();
             let (old_run, old_rest) = old.split_at(run(old));
             let (new_run, new_rest) = new.split_at(run(new));
             (old, new) = (old_rest, new_rest);
             let (gone, added) = without_common_ends(old_run, new_run, &same);
-            if self.0.len() + gone.len() + added.len() > MAX_CHANGED_PRIMITIVES {
-                return None;
-            }
-            for primitive in gone.iter().chain(added) {
+            for primitive in gone.iter().chain(added).filter(|primitive| !loops(primitive)) {
                 let (bounds, mask) = extent(primitive)?;
-                let drawn = bounds.intersect(&mask.bounds);
-                if !drawn.is_empty() {
-                    self.0.push(drawn);
-                }
+                self.add(&bounds, mask);
             }
         }
         Some(())
+    }
+
+    /// [`Self::compare`] for glyphs, `old` and `new` as they were painted: a
+    /// window has thousands, almost all of them where they were, and which
+    /// those are is mostly known from `copied`.
+    ///
+    /// Two that match are drawn in the order they were. Their matches come in
+    /// the order they were painted in, and that is what orders two glyphs of
+    /// one draw order and tile, all other orders being part of what matches.
+    ///
+    /// Past [`MAX_CHANGED_GLYPHS`] of which nothing is known, most of them are
+    /// added unseen, and those in `lines` by what masks them.
+    ///
+    /// This holds while every glyph painted is drawn, as `Scene::finish` does.
+    /// One of `old` that was left out would count as shown already.
+    fn compare_glyphs<T: WithoutPadding + PartialEq>(
+        &mut self,
+        [old, new]: [&[T]; 2],
+        lines: [&[Range<usize>]; 2],
+        copied: &[CopiedGlyphs],
+        clipped: impl Fn(&T) -> bool,
+        loops: impl Fn(&T) -> bool,
+        mask: impl Fn(&T) -> &ContentMask<ScaledPixels>,
+        extent: impl Fn(&T) -> Option<(Bounds<ScaledPixels>, &ContentMask<ScaledPixels>)>,
+    ) -> Option<()> {
+        // A line of text that moved, all of it under one mask. What scrolls
+        // fills that mask as a rule, and one rectangle is cheaper to tell
+        // than each glyph's two. First, as it covers most of what is left.
+        for run in copied.iter().filter(|run| run.shifted) {
+            self.add_masked(mask(&new[run.to]));
+        }
+        // What lies between the runs, without the ends it has in common.
+        let mut unknown: smallvec::SmallVec<[[Range<usize>; 2]; 16]> = smallvec::SmallVec::new();
+        let mut note_between = |old_range: Range<usize>, new_range: Range<usize>| {
+            if old_range.is_empty() && new_range.is_empty() {
+                return;
+            }
+            let (start, end) = common_bits(&old[old_range.clone()], &new[new_range.clone()], &clipped, &loops);
+            let left = [old_range.start + start..old_range.end - end, new_range.start + start..new_range.end - end];
+            if !left.iter().all(Range::is_empty) {
+                unknown.push(left);
+            }
+        };
+        let (mut old_done, mut new_done) = (0, 0);
+        for run in copied {
+            // Painted before one it used to come after: compared below, with
+            // whatever is there now.
+            if run.from < old_done {
+                continue;
+            }
+            let glyphs = &new[run.to..run.to + run.count];
+            note_between(old_done..run.from, new_done..run.to);
+            if !run.shifted && glyphs.first().is_some_and(&clipped) {
+                for glyph in glyphs {
+                    let (bounds, mask) = extent(glyph)?;
+                    self.add(&bounds, mask);
+                }
+            }
+            (old_done, new_done) = (run.from + run.count, run.to + run.count);
+        }
+        note_between(old_done..old.len(), new_done..new.len());
+
+        let glyphs = |[old, new]: &[Range<usize>; 2]| old.len() + new.len();
+        let mut left: usize = unknown.iter().map(glyphs).sum();
+        let mut unseen = 0;
+        if left > MAX_CHANGED_GLYPHS {
+            unknown.sort_unstable_by_key(|between| std::cmp::Reverse(glyphs(between)));
+            while left > MAX_GLYPHS_BESIDE {
+                left -= glyphs(&unknown[unseen]);
+                unseen += 1;
+            }
+        }
+        let (unseen, one_by_one) = unknown.split_at(unseen);
+        // The lines of all of them first: what masks those covers most of
+        // the glyphs that are in none.
+        for [old_range, new_range] in unseen {
+            self.add_lines(old, lines[0], old_range, &mask);
+            self.add_lines(new, lines[1], new_range, &mask);
+        }
+        for [old_range, new_range] in unseen {
+            self.add_strays(old, lines[0], old_range.clone(), &mask, &extent)?;
+            self.add_strays(new, lines[1], new_range.clone(), &mask, &extent)?;
+        }
+        for between in one_by_one {
+            self.compare_between([old, new], between.clone(), &clipped, &loops, &extent)?;
+        }
+        Some(())
+    }
+
+    /// Adds where the glyphs `between` differ, of which nothing is known: all
+    /// of them, except that of as many in both those that match one by one
+    /// stay out.
+    fn compare_between<T: WithoutPadding + PartialEq>(
+        &mut self,
+        [old, new]: [&[T]; 2],
+        [old_range, new_range]: [Range<usize>; 2],
+        clipped: &impl Fn(&T) -> bool,
+        loops: &impl Fn(&T) -> bool,
+        extent: &impl Fn(&T) -> Option<(Bounds<ScaledPixels>, &ContentMask<ScaledPixels>)>,
+    ) -> Option<()> {
+        let (old, new) = (&old[old_range], &new[new_range]);
+        let one_by_one = old.len() == new.len();
+        for (index, glyph) in old.iter().chain(new).enumerate() {
+            if loops(glyph) {
+                continue;
+            }
+            let (bounds, mask) = extent(glyph)?;
+            if self.covers(&bounds) {
+                continue;
+            }
+            if one_by_one {
+                let index = index % old.len();
+                if same_item(&old[index], &new[index]) && !clipped(&new[index]) {
+                    continue;
+                }
+            }
+            self.add(&bounds, mask);
+        }
+        Some(())
+    }
+}
+
+/// Glyphs one scene painted by copying them from the scene before it, which
+/// spares comparing them: they differ at most in their height.
+#[derive(Clone, Copy)]
+struct CopiedGlyphs {
+    /// The first one, among those the scene before painted.
+    from: usize,
+    /// The first one, among those of this scene.
+    to: usize,
+    count: usize,
+    shifted: bool,
+    /// The rounded clip all of them are under, which can have changed.
+    clip: u32,
+}
+
+impl CopiedGlyphs {
+    /// Adds `copied` to `runs`, as part of the last one if it goes on there.
+    fn record(runs: &mut Vec<Self>, copied: Self) {
+        if let Some(last) = runs.last_mut()
+            && last.shifted == copied.shifted
+            && last.clip == copied.clip
+            && last.from + last.count == copied.from
+            && last.to + last.count == copied.to
+            // One that moved is redrawn by its mask, which another line of
+            // text need not share.
+            && !copied.shifted
+        {
+            last.count += copied.count;
+        } else {
+            runs.push(copied);
+        }
     }
 }
 
@@ -2955,9 +3411,26 @@ fn without_common_ends<'a, T>(
     (&old[..old.len() - end], &new[..new.len() - end])
 }
 
-/// Glyph sprites, of which a frame has thousands, almost all of them where
-/// they were: comparing those a field at a time costs more than anything else
-/// in telling two scenes apart.
+/// How many of `glyphs`, from the first on, are under the mask of the first.
+fn under_one_mask<T>(glyphs: &[T], mask: &impl Fn(&T) -> &ContentMask<ScaledPixels>) -> usize {
+    let bits = |glyph: &T| {
+        let bounds = &mask(glyph).bounds;
+        [bounds.origin.x, bounds.origin.y, bounds.size.width, bounds.size.height].map(|edge| edge.0.to_bits())
+    };
+    let Some(first) = glyphs.first().map(bits) else { return 0 };
+    let differing = |glyph: &T| {
+        let bits = bits(glyph);
+        (0..4).fold(0, |differing, edge| differing | (bits[edge] ^ first[edge]))
+    };
+    // Many at once, without stopping at the first that differs.
+    let together = glyphs.chunks(32).take_while(|some| some.iter().fold(0, |all, glyph| all | differing(glyph)) == 0);
+    let same = together.map(<[T]>::len).sum::<usize>();
+    same + glyphs[same..].iter().take_while(|glyph| differing(glyph) == 0).count()
+}
+
+/// Glyph sprites, of which a frame has thousands, and quads, almost all of
+/// them where they were: comparing those a field at a time costs more than
+/// anything else in telling two scenes apart.
 ///
 /// # Safety
 ///
@@ -2971,6 +3444,8 @@ const _: () = {
     assert!(size_of::<SpriteEffect>() == 64);
     assert!(size_of::<MonochromeSprite>() == 184 && align_of::<MonochromeSprite>() == 4);
     assert!(size_of::<SubpixelSprite>() == 184 && align_of::<SubpixelSprite>() == 4);
+    assert!(size_of::<Background>() == 72);
+    assert!(size_of::<Quad>() == 168 && align_of::<Quad>() == 4);
 };
 
 // SAFETY: its fields take 8 (order, pad), 32 (tile), 16 (bounds), 16 (mask),
@@ -2979,8 +3454,13 @@ const _: () = {
 unsafe impl WithoutPadding for MonochromeSprite {}
 // SAFETY: as for `MonochromeSprite`, whose fields it has.
 unsafe impl WithoutPadding for SubpixelSprite {}
+// SAFETY: its fields take 8 (order, border style), 16 (bounds), 16 (mask), 72
+// (background: 8 of tags, 16 and 4 of color and angle, two stops of 20, and a
+// `pad` of 4), 16 (border color), 16 (radii), 16 (widths) and 8 (clip and its
+// padding) bytes, which are the 168 it has.
+unsafe impl WithoutPadding for Quad {}
 
-fn same_sprite<T: WithoutPadding + PartialEq>(old: &T, new: &T) -> bool {
+fn same_item<T: WithoutPadding + PartialEq>(old: &T, new: &T) -> bool {
     same_bits(std::slice::from_ref(old), std::slice::from_ref(new)) || old == new
 }
 
@@ -3001,37 +3481,65 @@ fn same_bits<T: WithoutPadding>(old: &[T], new: &[T]) -> bool {
     words.fold(0, |differing, (old, new)| differing | (old ^ new)) == 0
 }
 
-/// `old` and `new` without the items both start with, and both end with, bit
-/// for bit. Items that are equal and yet not the same bits stay.
-fn without_common_bits<'a, T: WithoutPadding>(
-    old: &'a [T],
-    new: &'a [T],
-) -> (&'a [T], &'a [T]) {
-    const TOGETHER: usize = 32;
-    let same = same_bits::<T>;
-    let shorter = old.len().min(new.len());
-    let mut start = 0;
-    while start + TOGETHER <= shorter
-        && same(&old[start..start + TOGETHER], &new[start..start + TOGETHER])
-    {
-        start += TOGETHER;
+/// How many items `old` and `new` both start with, and how many of the rest
+/// both end with, bit for bit and not `clipped` differently, or because both
+/// of a pair `loops`. Items that are equal and yet not the same bits do not
+/// count.
+fn common_bits<T: WithoutPadding>(
+    old: &[T],
+    new: &[T],
+    clipped: impl Fn(&T) -> bool,
+    loops: impl Fn(&T) -> bool,
+) -> (usize, usize) {
+    // How many of `count` items are the same before the first that is not,
+    // where `at` gives those of both sides from one to another.
+    fn common<'a, T: WithoutPadding + 'a>(
+        count: usize,
+        clipped: impl Fn(&T) -> bool,
+        loops: impl Fn(&T) -> bool,
+        at: impl Fn(std::ops::Range<usize>) -> (&'a [T], &'a [T]),
+    ) -> usize {
+        const TOGETHER: usize = 32;
+        let mut same = 0;
+        while same < count {
+            let next = (same + TOGETHER).min(count);
+            let (old, new) = at(same..next);
+            // One that loops only holds up the items around it.
+            if !same_bits(old, new) || new.iter().any(&clipped) {
+                let differs = |&index: &usize| {
+                    let (old, new) = at(index..index + 1);
+                    (!same_bits(old, new) || new.iter().any(&clipped)) && !(old.iter().all(&loops) && new.iter().all(&loops))
+                };
+                if let Some(index) = (same..next).find(differs) {
+                    return index;
+                }
+            }
+            same = next;
+        }
+        count
     }
-    while start < shorter && same(&old[start..=start], &new[start..=start]) {
-        start += 1;
-    }
+    let start = common(old.len().min(new.len()), &clipped, &loops, |range| (&old[range.clone()], &new[range]));
     let (old, new) = (&old[start..], &new[start..]);
-    let shorter = shorter - start;
-    let mut end = 0;
-    let from_end = |items: &'a [T], end: usize, count: usize| {
-        &items[items.len() - end - count..items.len() - end]
-    };
-    while end + TOGETHER <= shorter && same(from_end(old, end, TOGETHER), from_end(new, end, TOGETHER)) {
-        end += TOGETHER;
+    let end = common(old.len().min(new.len()), &clipped, &loops, |range| {
+        (&old[old.len() - range.end..old.len() - range.start], &new[new.len() - range.end..new.len() - range.start])
+    });
+    (start, end)
+}
+
+/// Adds what `glyphs` has from `start` on to `lines`, as part of the last one
+/// if it goes on there under the same mask.
+fn extend_glyph_lines<T>(
+    lines: &mut Vec<Range<usize>>,
+    glyphs: &[T],
+    start: usize,
+    mask: impl Fn(&T) -> &ContentMask<ScaledPixels>,
+) {
+    let Some(first) = glyphs.get(start) else { return };
+    debug_assert!(glyphs[start..].iter().all(|glyph| mask(glyph) == mask(first)), "a line is under one mask");
+    match lines.last_mut() {
+        Some(last) if last.end == start && mask(&glyphs[last.start]) == mask(first) => last.end = glyphs.len(),
+        _ => lines.push(start..glyphs.len()),
     }
-    while end < shorter && same(from_end(old, end, 1), from_end(new, end, 1)) {
-        end += 1;
-    }
-    (&old[..old.len() - end], &new[..new.len() - end])
 }
 
 struct LoopDamage {
@@ -3702,7 +4210,7 @@ mod tests {
         for tile in [4, 2, 3] {
             glyph.tile.tile_id = crate::TileId(tile);
             next.insert_monochrome_sprite(glyph);
-            next.finish_frame(&mut previous, false);
+            next.finish_frame(&mut previous, false, device_viewport(800, 600));
             assert_eq!(next.monochrome_sprites.as_ptr(), buffer);
             assert_eq!(next.monochrome_sprites.len(), 1);
             assert_eq!(next.monochrome_sprites[0].tile.tile_id.0, tile);
@@ -3715,8 +4223,9 @@ mod tests {
             std::mem::swap(&mut previous, &mut next);
         }
         previous.last_advanced_at = Some(gpui_scheduler::Instant::now());
-        next.finish_frame(&mut previous, true);
-        assert_eq!(previous.monochrome_sprites.len(), 1);
+        // Comparing the two needs them no more than drawing the next does.
+        next.finish_frame(&mut previous, true, device_viewport(800, 600));
+        assert_eq!(previous.monochrome_sprites.capacity(), 0);
         assert!(next.monochrome_sprites.is_empty());
         // One glyph went, and nothing took its place.
         assert_eq!(next.rebuilds.len(), 1);
@@ -3727,13 +4236,34 @@ mod tests {
     /// always, and no scene knows what changed since one before a gap.
     #[test]
     fn scrolling_text_is_compared_one_frame_in_eight() {
+        compares_one_scrolled_frame_in_eight(false);
+    }
+
+    /// Also under a spinner and while words fade in, whose glyphs are gone
+    /// from a scene that was not compared.
+    #[test]
+    fn scrolling_text_that_animates_is_compared_one_frame_in_eight() {
+        compares_one_scrolled_frame_in_eight(true);
+    }
+
+    fn compares_one_scrolled_frame_in_eight(animates: bool) {
         let page = |top: f32, last: u32| {
             let mut scene = Scene::default();
-            for index in 0..MAX_CHANGED_PRIMITIVES as u32 {
+            if animates {
+                let spinner = turning_sprite(&mut scene, 700);
+                scene.insert_monochrome_sprite(spinner);
+                let fade = TimeTransition::new(gpui_scheduler::Instant::now(), std::time::Duration::from_secs(1));
+                let fade = SceneTransition { transition: fade.opacity(0., 1.), scale_factor: 1., parent: 0 };
+                let fade = scene.push_transition(fade).expect("the first transition");
+                scene.set_current_transition(fade);
+                scene.insert_monochrome_sprite(shimmering_glyph(0));
+                scene.set_current_transition(0);
+            }
+            for index in 0..2048 {
                 let mut glyph = shimmering_glyph(0);
                 glyph.effect = SpriteEffect::default();
                 glyph.tile.tile_id = crate::TileId(if index == 0 { last } else { 7 });
-                glyph.bounds = scaled_bounds((index % 100) as f32 * 8., top + (index / 100) as f32 * 10., 8., 10.);
+                glyph.bounds = scaled_bounds((index % 100) as f32 * 8., top + (index / 100) as f32 * 27., 8., 10.);
                 glyph.content_mask = ContentMask { bounds: scaled_bounds(0., 0., 800., 600.) };
                 scene.insert_monochrome_sprite(glyph);
             }
@@ -3745,10 +4275,9 @@ mod tests {
         previous.finish();
         previous.advance_time_animations();
         let mut show = |mut next: Scene| {
-            next.finish_frame(&mut previous, true);
+            let compared = comparison_is_due(previous.fruitless_comparisons);
+            next.finish_frame(&mut previous, true, device_viewport(800, 600));
             next.advance_time_animations();
-            // An outgoing scene that is not compared gives its glyphs away.
-            let compared = !previous.monochrome_sprites.is_empty();
             let known = next.rebuilt_damage(previous.content_id, previous.last_advanced_at, viewport, &mut damage);
             let shown = (previous.content_id, previous.last_advanced_at);
             previous = next;
@@ -3782,6 +4311,215 @@ mod tests {
         assert!(!previous.rebuilt_damage(content, at, viewport, &mut Vec::new()), "nothing spans the gap");
     }
 
+    /// A reply that scrolls in part of a window redraws that part, and what
+    /// is beside it only where it changed.
+    #[test]
+    fn a_scrolled_column_redraws_the_column() {
+        let viewport = device_viewport(800, 600);
+        let column = scaled_bounds(200., 50., 300., 500.);
+        let everything = ContentMask { bounds: scaled_bounds(0., 0., 800., 600.) };
+        let page = |scrolled: f32, unread: u32| {
+            let mut scene = Scene::default();
+            let mut insert = |tile: u32, bounds: Bounds<ScaledPixels>, content_mask| {
+                let mut glyph = shimmering_glyph(0);
+                glyph.effect = SpriteEffect::default();
+                glyph.tile.tile_id = crate::TileId(tile);
+                (glyph.bounds, glyph.content_mask) = (bounds, content_mask);
+                scene.insert_monochrome_sprite(glyph);
+            };
+            for index in 0..500 {
+                let (x, y) = ((index % 30) as f32 * 10., (index / 30) as f32 * 20.);
+                insert(index % 7, scaled_bounds(200. + x, y - scrolled, 8., 12.), ContentMask { bounds: column });
+            }
+            insert(unread, scaled_bounds(700., 20., 8., 12.), everything);
+            scene.finish();
+            scene
+        };
+        let mut previous = page(0., 1);
+        previous.advance_time_animations();
+        let mut damage = Vec::new();
+        for frame in 1..20u32 {
+            let mut next = page(frame as f32 * 3., 1 + frame);
+            next.compare_static_quads(&previous, viewport);
+            next.advance_time_animations();
+            assert!(next.rebuilt_damage(previous.content_id(), previous.last_advanced_at(), viewport, &mut damage));
+            damage.sort_by_key(|rect| rect.origin.x);
+            assert_eq!(damage.len(), 2, "{damage:?}");
+            assert_eq!(damage[0], DamageRect::from_scaled(&column).to_bounds());
+            assert_eq!((damage[1].left(), damage[1].top()), (DevicePixels(699), DevicePixels(19)));
+            previous = next;
+        }
+    }
+
+    /// Changes past those told apart are united per mask, and past as many
+    /// masks as are told apart with those nearest: none goes missing.
+    #[test]
+    fn changes_under_many_masks_are_all_redrawn() {
+        let viewport = device_viewport(800, 600);
+        let page = |hue: f32| {
+            let mut scene = Scene::default();
+            for index in 0..60 {
+                let side = if index % 2 == 0 { 20. } else { 620. };
+                let place = scaled_bounds(side + (index % 5) as f32 * 30., 20. + (index / 10) as f32 * 30., 10., 10.);
+                let mut quad = opaque_quad();
+                (quad.bounds, quad.content_mask) = (place, ContentMask { bounds: place });
+                quad.background = crate::hsla(hue, 1., 0.5, 1.).into();
+                scene.insert_primitive(quad);
+            }
+            scene.finish();
+            scene.advance_time_animations();
+            scene
+        };
+        let (old, mut new) = (page(0.1), page(0.6));
+        new.compare_static_quads(&old, viewport);
+        let mut damage = Vec::new();
+        assert!(new.rebuilt_damage(old.content_id(), old.last_advanced_at(), viewport, &mut damage));
+        for quad in &new.quads {
+            let drawn = DamageRect::from_scaled(&quad.bounds).to_bounds();
+            assert!(damage.iter().any(|rect| rect.contains(&drawn.origin)
+                && rect.right() >= drawn.right() && rect.bottom() >= drawn.bottom()), "{drawn:?}");
+        }
+        assert!(damage.iter().all(|rect| rect.size.width < DevicePixels(200)), "one rectangle holds both sides: {damage:?}");
+    }
+
+    /// What a moving clip cuts out changes in every present, though nothing
+    /// it holds moves by itself.
+    #[test]
+    fn frames_with_a_moving_clip_are_not_compared() {
+        let viewport = device_viewport(800, 600);
+        let page = |transition: Option<TimeTransition>| {
+            let mut scene = Scene::default();
+            let mut quad = opaque_quad();
+            quad.bounds = scaled_bounds(10., 10., 100., 100.);
+            quad.content_mask = ContentMask { bounds: quad.bounds };
+            let transition = transition.map_or(0, |transition| {
+                scene.push_transition(SceneTransition { transition, scale_factor: 1., parent: 0 }).unwrap()
+            });
+            scene.rounded_clips.push(RoundedClipNode {
+                bounds: quad.bounds,
+                corner_radii: Corners::all(ScaledPixels(8.)),
+                parent: 0,
+                transition,
+                base_origin: quad.bounds.origin,
+            });
+            quad.rounded_clip = 1;
+            scene.insert_primitive(quad);
+            scene.finish();
+            scene.advance_time_animations();
+            scene
+        };
+        let now = gpui_scheduler::Instant::now();
+        let fading = TimeTransition::new(now, std::time::Duration::from_secs(9)).opacity(0., 1.);
+        for (transition, compared) in [
+            (None, true),
+            (Some(fading), true),
+            (Some(fading.offset(point(px(0.), px(9.)), Point::default())), false),
+        ] {
+            let mut scene = page(transition);
+            scene.compare_static_quads(&page(None), viewport);
+            assert_eq!(!scene.rebuilds.is_empty(), compared);
+        }
+    }
+
+    /// A line is the same as before only while the clip it is under is, copied
+    /// or not, whichever other lines it was copied together with, and where it
+    /// comes in another order it is told apart as if it had not been copied.
+    #[test]
+    fn lines_under_changed_clips_or_in_another_order_are_redrawn() {
+        let viewport = device_viewport(800, 600);
+        // Each line in paint order: which one, how far down, under which clip.
+        type Lines = [(usize, f32, u32); 2];
+        let page = |radii: [f32; 2], lines: Lines, before: Option<(&Scene, &[Range<usize>; 2])>| {
+            let mut scene = Scene::default();
+            for (top, radius) in [(10., radii[0]), (300., radii[1])] {
+                let bounds = scaled_bounds(10., top, 80., 250.);
+                scene.rounded_clips.push(RoundedClipNode {
+                    bounds, corner_radii: Corners::all(ScaledPixels(radius)), base_origin: bounds.origin, ..Default::default()
+                });
+            }
+            let mut operations = [0..0, 0..0];
+            for (line, top, clip) in lines {
+                let bounds = scaled_bounds(10., top, 80., 20.);
+                scene.current_rounded_clip = clip;
+                scene.push_layer(bounds);
+                let start = scene.glyph_watermark();
+                if let Some((before, operations)) = before {
+                    let shift = top - [10., 300.][line];
+                    assert!(scene.replay_glyph_sprites(before, operations[line].clone(), shift));
+                } else {
+                    let mut glyph = shimmering_glyph(0);
+                    glyph.effect = SpriteEffect::default();
+                    glyph.tile.tile_id = crate::TileId(line as u32);
+                    glyph.bounds = bounds;
+                    glyph.content_mask = ContentMask { bounds: scaled_bounds(0., 0., 100., 600.) };
+                    scene.insert_monochrome_sprite(glyph);
+                }
+                operations[line] = scene.glyph_sprites_since(start).expect("only glyphs");
+                scene.pop_layer();
+            }
+            scene.finish();
+            scene.advance_time_animations();
+            (scene, operations)
+        };
+        let still = [(0, 10., 1), (1, 300., 2)];
+        let (old, operations) = page([4., 4.], still, None);
+        for (radii, lines, places) in [
+            ([4., 4.], still, vec![]),
+            ([4., 9.], still, vec![300]),
+            ([9., 4.], still, vec![10]),
+            ([9., 9.], still, vec![10, 300]),
+            ([4., 4.], [(0, 10., 1), (1, 300., 0)], vec![300]),
+            ([4., 4.], [(1, 300., 2), (0, 200., 1)], vec![10, 200]),
+        ] {
+            for before in [Some((&old, &operations)), None] {
+                let mut new = page(radii, lines, before).0;
+                new.compare_static_quads(&old, viewport);
+                let mut damage = Vec::new();
+                assert!(new.rebuilt_damage(old.content_id(), old.last_advanced_at(), viewport, &mut damage));
+                for line in [10, 200, 300] {
+                    let redrawn = damage.iter().any(|rect| rect.top().0 <= line && rect.bottom().0 >= line + 20);
+                    assert!(redrawn || !places.contains(&line), "{radii:?}, {lines:?}: {line} is not in {damage:?}");
+                }
+                assert_eq!(damage.is_empty(), places.is_empty(), "{radii:?}, {lines:?}: {damage:?}");
+            }
+        }
+    }
+
+    /// Lines too many to look at glyph by glyph are redrawn by their masks,
+    /// where they were and where they are, each under its own.
+    #[test]
+    fn many_lines_that_came_or_went_are_redrawn_by_their_masks() {
+        let viewport = device_viewport(800, 600);
+        let columns = [scaled_bounds(10., 10., 200., 100.), scaled_bounds(400., 300., 200., 100.)];
+        let page = |shown: bool| {
+            let mut scene = Scene::default();
+            for column in columns.into_iter().filter(|_| shown) {
+                let start = scene.glyph_watermark();
+                for index in 0..MAX_CHANGED_GLYPHS {
+                    let mut glyph = shimmering_glyph(0);
+                    glyph.effect = SpriteEffect::default();
+                    glyph.bounds = Bounds { size: crate::size(ScaledPixels(4.), ScaledPixels(8.)), ..column };
+                    glyph.bounds.origin.x.0 += index as f32;
+                    glyph.content_mask = ContentMask { bounds: column };
+                    scene.insert_monochrome_sprite(glyph);
+                }
+                scene.end_glyph_line(start);
+            }
+            scene.finish();
+            scene.advance_time_animations();
+            scene
+        };
+        for (before, after) in [(true, false), (false, true)] {
+            let (old, mut new) = (page(before), page(after));
+            new.compare_static_quads(&old, viewport);
+            let mut damage = Vec::new();
+            assert!(new.rebuilt_damage(old.content_id(), old.last_advanced_at(), viewport, &mut damage));
+            damage.sort_by_key(|rect| rect.origin.x);
+            let redrawn = columns.map(|column| DamageRect::from_scaled(&column).to_bounds());
+            assert_eq!(damage, redrawn, "{before} to {after}");
+        }
+    }
+
     #[test]
     fn comparisons_put_off_for_ever_still_come_due() {
         let mut previous = Scene::default();
@@ -3791,42 +4529,114 @@ mod tests {
         let known = (0..10).filter(|_| {
             let mut next = Scene::default();
             next.insert_primitive(opaque_quad());
-            next.finish_frame(&mut previous, true);
+            next.finish_frame(&mut previous, true, device_viewport(800, 600));
             previous = std::mem::take(&mut next);
             !previous.rebuilds.is_empty()
         }).count();
         assert!(known > 0);
     }
 
-    /// Frames that animate are never compared, which costs nothing, so the
-    /// first still one after them is.
+    /// Frames in which something eases in are never compared, which costs
+    /// nothing, so the first after them is.
     #[test]
-    fn animating_frames_do_not_put_comparisons_off() {
+    fn transitions_do_not_put_comparisons_off() {
         let still = || {
             let mut scene = Scene::default();
             scene.insert_primitive(opaque_quad());
             scene
         };
+        let easing = || {
+            let mut scene = still();
+            scene.insert_transitioned_quad(
+                opaque_quad(), rolling_in(gpui_scheduler::Instant::now()).transition, 1.);
+            scene
+        };
         let mut previous = still();
         previous.finish();
         for _ in 0..20 {
-            let mut next = blinking_caret(OpacityCycle::blink(std::time::Duration::from_secs(1), gpui_scheduler::Instant::now()), |_| {});
-            next.finish_frame(&mut previous, true);
+            let mut next = easing();
+            next.finish_frame(&mut previous, true, device_viewport(800, 600));
             assert!(next.rebuilds.is_empty());
             previous = next;
         }
         for known in [false, true] {
             let mut next = still();
-            next.finish_frame(&mut previous, true);
+            next.finish_frame(&mut previous, true, device_viewport(800, 600));
             assert_eq!(!next.rebuilds.is_empty(), known);
             previous = next;
         }
 
         // Nor does one keep them off that began while text scrolled.
         previous.fruitless_comparisons = 9;
-        let mut next = blinking_caret(OpacityCycle::blink(std::time::Duration::from_secs(1), gpui_scheduler::Instant::now()), |_| {});
-        next.finish_frame(&mut previous, true);
+        let mut next = easing();
+        next.finish_frame(&mut previous, true, device_viewport(800, 600));
         assert_eq!(next.fruitless_comparisons, 0);
+    }
+
+    /// While a spinner turns and a caret blinks, a reply that grows by a
+    /// glyph redraws that glyph, the spinner's sweep and the caret: the caret
+    /// too when nothing changed but whether the system shows it.
+    #[test]
+    fn a_frame_that_loops_redraws_what_changed_and_what_loops() {
+        let viewport = device_viewport(800, 600);
+        let everything = ContentMask { bounds: scaled_bounds(0., 0., 800., 600.) };
+        let reply = |glyphs: u32, spins: bool| {
+            let mut scene = Scene::default();
+            for index in 0..glyphs {
+                let mut glyph = shimmering_glyph(0);
+                glyph.effect = SpriteEffect::default();
+                glyph.tile.tile_id = crate::TileId(index % 5);
+                glyph.bounds = scaled_bounds(100. + index as f32 * 10., 100., 8., 10.);
+                glyph.content_mask = everything;
+                scene.insert_monochrome_sprite(glyph);
+            }
+            if spins {
+                let spinner = turning_sprite(&mut scene, 700);
+                scene.insert_monochrome_sprite(MonochromeSprite { content_mask: everything, ..spinner });
+            }
+            let mut caret = caret_quad();
+            caret.bounds = scaled_bounds(400., 500., 3., 18.);
+            caret.content_mask = everything;
+            scene.insert_opacity_cycled_quad(
+                caret, OpacityCycle::blink(std::time::Duration::from_secs(1), gpui_scheduler::Instant::now()));
+            scene.finish();
+            scene
+        };
+        // Damage reaches a pixel further on every side.
+        let device = |left: i32, top: i32, width: i32, height: i32| Bounds::new(
+            point(DevicePixels(left - 1), DevicePixels(top - 1)),
+            crate::size(DevicePixels(width + 2), DevicePixels(height + 2)),
+        );
+        let caret = device(400, 500, 3, 18);
+        // The square a turning icon of 20 by 20 at (100, 200) stays inside.
+        let sweep = device(95, 195, 30, 30);
+        let mut damage = Vec::new();
+        let mut redrawn = |old: &Scene, scene: &Scene| {
+            assert!(scene.rebuilt_damage(old.content_id(), old.last_advanced_at(), viewport, &mut damage));
+            damage.sort_by_key(|rect| rect.origin.y);
+            damage.clone()
+        };
+
+        let mut old = reply(20, true);
+        old.advance_time_animations();
+        let mut scene = reply(21, true);
+        scene.compare_static_quads(&old, viewport);
+        assert_eq!(redrawn(&old, &scene), [device(300, 100, 8, 10), sweep, caret]);
+        scene.advance_time_animations();
+        let mut settled = reply(21, false);
+        settled.compare_static_quads(&scene, viewport);
+        assert_eq!(redrawn(&scene, &settled), [sweep, caret], "where the spinner was");
+
+        for (was_lifted, is_lifted) in [(true, false), (false, true), (true, true)] {
+            let mut old = reply(21, false);
+            old.advance_time_animations();
+            assert!(!was_lifted || old.lift_stepped_quads());
+            let mut scene = reply(21, false);
+            scene.compare_static_quads(&old, viewport);
+            scene.advance_time_animations();
+            assert!(!is_lifted || scene.lift_stepped_quads());
+            assert_eq!(redrawn(&old, &scene), [caret], "lifted: {was_lifted}, then {is_lifted}");
+        }
     }
 
     /// Replaying a line copies its sprites a run of consecutive indices at a
@@ -3954,13 +4764,46 @@ mod tests {
     #[derive(Clone, Debug)]
     enum Shown {
         /// A line of text, one layer, some of its glyphs subpixel ones.
-        Line { x: f32, y: f32, glyphs: Vec<u32>, hue: f32, underlined: bool },
-        Card { bounds: Bounds<ScaledPixels>, hue: f32, shadow: Option<bool> },
+        Line { x: f32, y: f32, glyphs: Vec<u32>, hue: f32, underlined: bool, shimmers: bool, fading: usize },
+        Card { bounds: Bounds<ScaledPixels>, hue: f32, shadow: Option<bool>, motion: Option<Motion>, enters: Option<Entry>, clip: Option<f32> },
+        Spinner { bounds: Bounds<ScaledPixels>, stretched: bool },
         Image { bounds: Bounds<ScaledPixels>, tile: u32 },
         Shape(PaintedPath),
         Frost(Bounds<ScaledPixels>),
         /// What the damage of a rebuild is not worked out for.
         Unbounded,
+    }
+
+    /// How a card comes in, once.
+    #[derive(Clone, Copy, Debug)]
+    enum Entry {
+        Fades,
+        /// Nothing bounds what this redraws.
+        Slides,
+    }
+
+    fn random_entry(rng: &mut impl rand::Rng) -> Option<Entry> {
+        match rng.random_range(0..40) {
+            0 => Some(Entry::Slides),
+            1..=4 => Some(Entry::Fades),
+            _ => None,
+        }
+    }
+
+    /// How a card moves for as long as it is shown.
+    #[derive(Clone, Copy, Debug)]
+    enum Motion {
+        /// As a caret does, which the system can show in its own layer.
+        Blinks,
+        Bounces { x: f32, y: f32 },
+    }
+
+    fn random_motion(rng: &mut impl rand::Rng) -> Option<Motion> {
+        match rng.random_range(0..6) {
+            0 => Some(Motion::Blinks),
+            1 => Some(Motion::Bounces { x: rng.random_range(-9..9) as f32, y: rng.random_range(-9..9) as f32 }),
+            _ => None,
+        }
     }
 
     fn random_shown(rng: &mut impl rand::Rng) -> Shown {
@@ -3970,18 +4813,23 @@ mod tests {
             use rand::Rng;
             rng.random_range(3..most) as f32
         };
-        match rng.random_range(0..12) {
+        match rng.random_range(0..13) {
             0..=5 => Shown::Line {
                 x,
                 y,
                 glyphs: (0..rng.random_range(1..14)).map(|_| rng.random_range(0..5)).collect(),
                 hue: 0.2,
                 underlined: rng.random_bool(0.3),
+                shimmers: rng.random_bool(0.1),
+                fading: if rng.random_bool(0.2) { rng.random_range(1..4) } else { 0 },
             },
             6..=8 => Shown::Card {
                 bounds: rebuilt_rect(x, y, size(rng, 60), size(rng, 30)),
                 hue: 0.4,
                 shadow: rng.random_bool(0.4).then(|| rng.random_bool(0.5)),
+                motion: random_motion(rng),
+                enters: random_entry(rng),
+                clip: rng.random_bool(0.3).then(|| rng.random_range(1..8) as f32),
             },
             9 => Shown::Image {
                 bounds: rebuilt_rect(x, y, size(rng, 20), size(rng, 20)),
@@ -4001,6 +4849,7 @@ mod tests {
                     crate::blue().into(),
                 ))
             }
+            11 => Shown::Spinner { bounds: rebuilt_rect(x, y, size(rng, 12), size(rng, 12)), stretched: rng.random_bool(0.3) },
             _ => Shown::Frost(rebuilt_rect(x, y, size(rng, 24), size(rng, 16))),
         }
     }
@@ -4022,7 +4871,7 @@ mod tests {
             }
             3 if rng.random_bool(0.3) => shown.push(Shown::Unbounded),
             _ => match &mut shown[index] {
-                Shown::Line { x, glyphs, hue, underlined, .. } => match rng.random_range(0..8) {
+                Shown::Line { x, y, glyphs, hue, underlined, shimmers, fading } => match rng.random_range(0..12) {
                     // Typed, erased, or streamed onto the end.
                     0..=3 => {
                         let at = rng.random_range(0..=glyphs.len());
@@ -4033,13 +4882,20 @@ mod tests {
                     }
                     5 => *hue = rng.random_range(0..4) as f32 / 4.,
                     6 => *underlined = !*underlined,
+                    7 => *shimmers = !*shimmers,
+                    8 => *fading = if rng.random_bool(0.2) { rng.random_range(1..4) } else { 0 },
+                    9..=10 => *y = (*y + rng.random_range(-6..6) as f32).clamp(4., 80.),
                     _ => *x += 0.25,
                 },
-                Shown::Card { bounds, hue, shadow } => match rng.random_range(0..3) {
+                Shown::Card { bounds, hue, shadow, motion, enters, clip } => match rng.random_range(0..6) {
                     0 => *hue = rng.random_range(0..4) as f32 / 4.,
                     1 => bounds.origin.y.0 += rng.random_range(-6..6) as f32 / 2.,
+                    2 => *motion = random_motion(rng),
+                    3 => *enters = random_entry(rng),
+                    4 => *clip = rng.random_bool(0.5).then(|| rng.random_range(1..8) as f32),
                     _ => *shadow = rng.random_bool(0.5).then(|| rng.random_bool(0.5)),
                 },
+                Shown::Spinner { bounds, .. } => bounds.origin.x.0 += rng.random_range(-6..6) as f32 / 2.,
                 Shown::Image { tile, .. } => *tile = (*tile + 1) % 3,
                 Shown::Shape(_) | Shown::Frost(_) => {}
                 Shown::Unbounded => {
@@ -4052,22 +4908,90 @@ mod tests {
         }
     }
 
+    /// Leaves nothing that animates but what blinks, which is then lifted.
+    fn only_blink(shown: &mut Vec<Shown>) {
+        shown.retain(|one| !matches!(one, Shown::Spinner { .. }));
+        for one in shown {
+            match one {
+                Shown::Line { shimmers, fading, .. } => (*shimmers, *fading) = (false, 0),
+                Shown::Card { motion, enters, .. } => {
+                    *enters = None;
+                    *motion = motion.filter(|motion| matches!(motion, Motion::Blinks));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// The paint operations of the lines a scene shows that another can copy
+    /// the glyphs of.
+    type PaintedLines = Vec<(Shown, Range<usize>)>;
+
+    /// Lines are cut off at the top or the bottom part of the window, as if
+    /// each scrolled by itself.
+    fn line_mask(y: f32) -> Bounds<ScaledPixels> {
+        if y < 40. { rebuilt_rect(4., 4., 150., 36.) } else { rebuilt_rect(4., 40., 150., 48.) }
+    }
+
     fn scene_of(shown: &[Shown]) -> Scene {
+        scene_after(shown, None).0
+    }
+
+    /// A scene that shows `shown`, with the glyphs of a line copied from the
+    /// scene before where that has them, as a window does.
+    fn scene_after(shown: &[Shown], before: Option<(&Scene, PaintedLines)>) -> (Scene, PaintedLines) {
+        let (before, mut to_copy) = before.unzip();
+        let to_copy = to_copy.get_or_insert_default();
+        let mut painted = PaintedLines::new();
         let mut scene = Scene::default();
         // What is clipped draws nothing past here.
         let mask = ContentMask { bounds: rebuilt_rect(4., 4., 150., 88.) };
         let color = |hue| crate::hsla(hue, 1., 0.5, 0.8);
+        let fade = TimeTransition::new(gpui_scheduler::Instant::now(), std::time::Duration::from_secs(1)).opacity(0., 1.);
         for one in shown {
             match one {
-                Shown::Line { x, y, glyphs, hue, underlined } => {
+                Shown::Line { x, y, glyphs, hue, underlined, shimmers, fading } => {
+                    let shimmer = shimmers.then(|| scene.push_shimmer_animation(ShimmerAnimation {
+                        period: std::time::Duration::from_secs(1),
+                        hold: 0.,
+                        band_start: 0.,
+                        travel: 100.,
+                    }));
                     let width = glyphs.len() as f32 * 5.5;
+                    let line = line_mask(*y);
                     scene.push_layer(rebuilt_rect(*x, *y, width, 9.));
+                    let plain = !*underlined && !*shimmers && *fading == 0;
+                    let whole = |y: f32| y >= line.top().0 && y + 8. <= line.bottom().0;
+                    let copied = to_copy.iter().position(|(one, _)| match one {
+                        Shown::Line { x: old_x, y: old_y, glyphs: old, hue: old_hue, .. } => {
+                            plain && (x, glyphs, hue) == (old_x, old, old_hue)
+                                && (y == old_y || line == line_mask(*old_y) && whole(*y) && whole(*old_y))
+                        }
+                        _ => false,
+                    });
+                    let start = scene.glyph_watermark();
+                    if let (Some(index), Some(before)) = (copied, before) {
+                        let (one, operations) = to_copy.swap_remove(index);
+                        let Shown::Line { y: old_y, .. } = one else { unreachable!() };
+                        assert!(scene.replay_glyph_sprites(before, operations, y - old_y));
+                        painted.push((Shown::Line { x: *x, y: *y, glyphs: glyphs.clone(), hue: *hue, underlined: false, shimmers: false, fading: 0 },
+                            scene.glyph_sprites_since(start).expect("only glyphs")));
+                        scene.end_glyph_line(start);
+                        scene.pop_layer();
+                        continue;
+                    }
+                    // The last ones arrived later, each on its own.
                     for (index, &tile) in glyphs.iter().enumerate() {
+                        if index + fading >= glyphs.len() {
+                            let fade = SceneTransition { transition: fade, scale_factor: 1., parent: 0 };
+                            let fade = scene.push_transition(fade).expect("few transitions");
+                            scene.set_current_transition(fade);
+                        }
                         let mut glyph = shimmering_glyph(0);
-                        glyph.effect = SpriteEffect::default();
+                        glyph.effect = SpriteEffect { animation: shimmer.unwrap_or(0), ..SpriteEffect::default() };
                         glyph.tile.tile_id = crate::TileId(tile);
                         glyph.bounds = rebuilt_rect(x + index as f32 * 5.5, *y, 6., 8.);
-                        glyph.content_mask = mask;
+                        glyph.content_mask = ContentMask { bounds: line };
                         glyph.color = color(*hue);
                         if tile == 4 {
                             scene.insert_subpixel_sprite(SubpixelSprite {
@@ -4086,7 +5010,15 @@ mod tests {
                             scene.insert_monochrome_sprite(glyph);
                         }
                     }
+                    // Not every glyph comes from a line that says so.
+                    if glyphs.len() % 4 != 0 {
+                        scene.end_glyph_line(start);
+                    }
+                    if plain {
+                        painted.push((one.clone(), scene.glyph_sprites_since(start).expect("only glyphs")));
+                    }
                     if *underlined {
+                        // Under the last fade, if any.
                         scene.insert_primitive(Underline {
                             order: 0,
                             wave_thickness: ScaledPixels(1.),
@@ -4099,9 +5031,42 @@ mod tests {
                             clip_padding: 0,
                         });
                     }
+                    scene.set_current_transition(0);
                     scene.pop_layer();
                 }
-                Shown::Card { bounds, hue, shadow } => {
+                Shown::Spinner { bounds, stretched } => {
+                    let mut spinner = turning_sprite(&mut scene, 1000);
+                    spinner.bounds = *bounds;
+                    spinner.content_mask = mask;
+                    if *stretched {
+                        spinner.transformation = TransformationMatrix::unit().scale(crate::size(1.1, 0.8));
+                    }
+                    scene.insert_monochrome_sprite(spinner);
+                }
+                Shown::Card { bounds, hue, shadow, motion, enters, clip } => {
+                    if let Some(radius) = clip {
+                        // One inside another, cutting the card's corners.
+                        let node = RoundedClipNode {
+                            bounds: *bounds,
+                            corner_radii: Corners::all(ScaledPixels(*radius)),
+                            parent: 0,
+                            transition: 0,
+                            base_origin: bounds.origin,
+                        };
+                        scene.rounded_clips.push(node);
+                        let parent = scene.rounded_clips.len() as u32;
+                        scene.rounded_clips.push(RoundedClipNode { corner_radii: Corners::default(), parent, ..node });
+                        scene.current_rounded_clip = parent + 1;
+                    }
+                    if let Some(entry) = enters {
+                        let transition = match entry {
+                            Entry::Fades => fade,
+                            Entry::Slides => fade.offset(point(px(0.), px(10.)), Point::default()),
+                        };
+                        let entry = SceneTransition { transition, scale_factor: 1., parent: 0 };
+                        let entry = scene.push_transition(entry).expect("few transitions");
+                        scene.set_current_transition(entry);
+                    }
                     if let Some(inset) = *shadow {
                         scene.insert_primitive(Shadow {
                             order: 0,
@@ -4118,12 +5083,34 @@ mod tests {
                             clip_padding: 0,
                         });
                     }
-                    scene.insert_primitive(Quad {
+                    let mut quad = Quad {
                         bounds: *bounds,
                         content_mask: mask,
                         background: color(*hue).into(),
                         ..Default::default()
-                    });
+                    };
+                    let second = std::time::Duration::from_secs(1);
+                    match *motion {
+                        None => scene.insert_primitive(quad),
+                        Some(Motion::Blinks) => {
+                            // Only an opaque one on whole pixels is lifted.
+                            quad.bounds.origin = quad.bounds.origin.map(|value| ScaledPixels(value.0.floor()));
+                            quad.background = crate::hsla(*hue, 1., 0.5, 1.).into();
+                            scene.insert_opacity_cycled_quad(quad, OpacityCycle::blink(second, gpui_scheduler::Instant::now()));
+                        }
+                        Some(Motion::Bounces { x, y }) => {
+                            let animation = scene.push_quad_animation(QuadAnimation {
+                                opacity: None,
+                                offset: Some(OffsetCycle::bounce(second, 0.5, point(px(x), px(y))).scaled(1.)),
+                                background: quad.background,
+                                border_color: quad.border_color,
+                            });
+                            quad.background = quad.background.with_time_animation(animation);
+                            scene.insert_primitive(quad);
+                        }
+                    }
+                    scene.set_current_transition(0);
+                    scene.current_rounded_clip = 0;
                 }
                 Shown::Image { bounds, tile } => {
                     let mut tile_of = shimmering_glyph(0).tile;
@@ -4161,8 +5148,52 @@ mod tests {
             }
         }
         scene.finish();
+        (scene, painted)
+    }
+
+    /// Advances what loops in `scene` to a random moment, each on its own,
+    /// and now and then has the system show what blinks, as a present does.
+    fn advance_at_random(scene: &mut Scene, rng: &mut impl rand::Rng) {
+        scene.restore_lifted_quads();
         scene.advance_time_animations();
-        scene
+        for index in &scene.animated_monochrome_sprites {
+            scene.monochrome_sprites[*index as usize].effect.band_origin = rng.random();
+        }
+        for index in &scene.animated_subpixel_sprites {
+            scene.subpixel_sprites[*index as usize].effect.band_origin = rng.random();
+        }
+        for &(index, painted, ..) in &scene.rotating_monochrome_sprites {
+            let sprite = &mut scene.monochrome_sprites[index as usize];
+            sprite.transformation =
+                turned(painted, Point::default(), sprite.bounds.center(), rng.random_range(0.0..std::f32::consts::TAU));
+        }
+        for &index in &scene.animated_quads {
+            let quad = &mut scene.quads[index as usize];
+            let animation = &scene.quad_animations[quad.background.time_animation() as usize - 1];
+            if let Some(offset) = animation.offset {
+                let rise = rng.random_range(0..=10) as f32 / 10.;
+                let rest = scene.offset_quads.iter().find(|moving| moving.index == index).unwrap().rest_origin;
+                quad.bounds.origin = rest + offset.peak.map(|value| ScaledPixels((value.0 * rise).round()));
+            }
+        }
+        for sprite in scene.monochrome_sprites.iter_mut().filter(|sprite| sprite.pad != 0) {
+            sprite.color.a = rng.random();
+        }
+        for sprite in scene.subpixel_sprites.iter_mut().filter(|sprite| sprite.pad != 0) {
+            sprite.color.a = rng.random();
+        }
+        for quad in scene.quads.iter_mut().filter(|quad| quad.background.time_transition() != 0) {
+            quad.border_color.a = rng.random();
+        }
+        for shadow in scene.shadows.iter_mut().filter(|shadow| shadow.pad != 0) {
+            shadow.color.a = rng.random();
+        }
+        for underline in scene.underlines.iter_mut().filter(|underline| underline.clip_padding != 0) {
+            underline.color.a = rng.random();
+        }
+        if rng.random_bool(0.5) {
+            scene.lift_stepped_quads();
+        }
     }
 
     /// What every pixel shows: everything drawn over it, in the order it is
@@ -4180,13 +5211,22 @@ mod tests {
         for blur in &scene.backdrop_blurs {
             draw(blur.order, 0, blur.bounds, &blur.content_mask, format!("{:?}", BackdropBlur { order: 0, ..*blur }));
         }
+        // What a primitive's clips cut out, whatever their numbers.
+        let clip = |mut index: u32| {
+            let mut chain = Vec::new();
+            while let Some(node) = (index as usize).checked_sub(1).map(|index| scene.rounded_clips[index]) {
+                chain.push((node.bounds, node.corner_radii));
+                index = node.parent;
+            }
+            format!("{chain:?}")
+        };
         for shadow in &scene.shadows {
             // Three radii out, or across the element.
             let extent = if shadow.inset == 0 { shadow.bounds.dilate(ScaledPixels(6.)) } else { shadow.element_bounds };
-            draw(shadow.order, 1, extent, &shadow.content_mask, format!("{:?}", Shadow { order: 0, ..*shadow }));
+            draw(shadow.order, 1, extent, &shadow.content_mask, clip(shadow.rounded_clip) + &format!("{:?}", Shadow { order: 0, rounded_clip: 0, ..*shadow }));
         }
         for quad in &scene.quads {
-            draw(quad.order, 2, quad.bounds, &quad.content_mask, format!("{:?}", Quad { order: 0, ..*quad }));
+            draw(quad.order, 2, quad.bounds, &quad.content_mask, clip(quad.rounded_clip) + &format!("{:?}", Quad { order: 0, rounded_clip: 0, ..*quad }));
         }
         for path in &scene.paths {
             draw(path.order, 3, path.paint.bounds, &path.paint.content_mask, format!("{:?}", path.paint));
@@ -4198,7 +5238,16 @@ mod tests {
             let extent = if sprite.transformation == TransformationMatrix::unit() {
                 sprite.bounds
             } else {
-                rebuilt_rect(0., 0., 160., 96.)
+                // Around its corners, wherever they were turned to.
+                let corners = [(0., 0.), (1., 0.), (0., 1.), (1., 1.)].map(|(x, y)| {
+                    let (x, y) = turned_point(
+                        sprite,
+                        sprite.bounds.origin.x.0 + sprite.bounds.size.width.0 * x,
+                        sprite.bounds.origin.y.0 + sprite.bounds.size.height.0 * y,
+                    );
+                    Bounds::new(point(ScaledPixels(x), ScaledPixels(y)), Size::default())
+                });
+                corners.iter().fold(corners[0], |all, corner| all.union(corner))
             };
             draw(sprite.order, 5, extent, &sprite.content_mask, format!("{:?}", MonochromeSprite { order: 0, ..*sprite }));
         }
@@ -4234,7 +5283,7 @@ mod tests {
     }
 
     /// Redrawing only the damage of a rebuilt scene, on a surface that holds
-    /// any of the last three, leaves what drawing all of it would: outside
+    /// any of the last few, leaves what drawing all of it would: outside
     /// the damage, every pixel shows the same things in the same order.
     #[test]
     fn rebuilt_damage_covers_every_pixel_that_changed_since_any_recent_scene() {
@@ -4244,56 +5293,98 @@ mod tests {
         // How often each age was answered for, and with less than half.
         let mut answered = [0usize; MAX_REBUILDS + 1];
         let mut refused = 0;
+        // Of those answered, with something that loops; and with it lifted.
+        let (mut looping, mut lifted, mut fading) = (0, 0, 0);
+        // Lines whose glyphs were copied, where they were and elsewhere.
+        let (mut copied, mut shifted) = (0, 0);
         for seed in 0..150u64 {
             let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
             let mut shown: Vec<Shown> = (0..rng.random_range(1..14)).map(|_| random_shown(&mut rng)).collect();
-            let first = scene_of(&shown);
+            let only_blinks = seed % 4 == 0;
+            if only_blinks {
+                only_blink(&mut shown);
+            }
+            let (mut first, mut painted) = scene_after(&shown, None);
+            advance_at_random(&mut first, &mut rng);
             let mut held = vec![(first.content_id(), first.last_advanced_at(), pixels_shown(&first))];
             let mut previous = first;
             for step in 0..24 {
                 for _ in 0..rng.random_range(0..3) {
+                    if shown.is_empty() {
+                        shown.push(random_shown(&mut rng));
+                    }
                     change_shown(&mut shown, &mut rng);
                 }
-                let mut scene = scene_of(&shown);
-                scene.compare_static_quads(&previous);
-                let pixels = pixels_shown(&scene);
-                for (age, (content, at, old)) in held.iter().rev().enumerate() {
-                    if !scene.rebuilt_damage(*content, *at, viewport, &mut damage) {
-                        assert!(damage.is_empty());
-                        refused += 1;
-                        continue;
-                    }
-                    answered[age + 1] += 1;
-                    for (pixel, (now, then)) in pixels.iter().zip(old).enumerate() {
-                        let at = point(
-                            DevicePixels((pixel % REBUILT_WIDTH) as i32),
-                            DevicePixels((pixel / REBUILT_WIDTH) as i32),
-                        );
-                        let redrawn = damage.iter().any(|rect| {
-                            (rect.left()..rect.right()).contains(&at.x)
-                                && (rect.top()..rect.bottom()).contains(&at.y)
-                        });
-                        assert!(
-                            redrawn || now == then,
-                            "seed {seed}, step {step}, {} scenes back: {at:?} changed outside {damage:?}",
-                            age + 1,
-                        );
+                if only_blinks {
+                    only_blink(&mut shown);
+                }
+                // Now and then nothing is copied, as after the atlas dropped
+                // tiles.
+                if rng.random_bool(0.1) {
+                    painted.clear();
+                }
+                let (mut scene, lines) = scene_after(&shown, Some((&previous, painted)));
+                painted = lines;
+                copied += scene.copied_glyphs.iter().flatten().filter(|run| !run.shifted).count();
+                shifted += scene.copied_glyphs.iter().flatten().filter(|run| run.shifted).count();
+                scene.compare_static_quads(&previous, viewport);
+                // What loops goes on from there without another comparison.
+                for present in 0..rng.random_range(1..4) {
+                    advance_at_random(&mut scene, &mut rng);
+                    lifted += usize::from(!scene.lifted_quads().is_empty());
+                    let pixels = pixels_shown(&scene);
+                    // The newest, and one of the older ones.
+                    let older = rng.random_range(3..=MAX_REBUILDS);
+                    for (age, (content, at, old)) in held.iter().rev().enumerate() {
+                        if age > 2 && age != older {
+                            continue;
+                        }
+                        if !scene.rebuilt_damage(*content, *at, viewport, &mut damage) {
+                            assert!(damage.is_empty());
+                            refused += 1;
+                            continue;
+                        }
+                        answered[age + 1] += 1;
+                        looping += usize::from(scene.has_looping_animations());
+                        fading += usize::from(!scene.transitioned.is_empty());
+                        for (pixel, (now, then)) in pixels.iter().zip(old).enumerate() {
+                            let at = point(
+                                DevicePixels((pixel % REBUILT_WIDTH) as i32),
+                                DevicePixels((pixel / REBUILT_WIDTH) as i32),
+                            );
+                            let redrawn = damage.iter().any(|rect| {
+                                (rect.left()..rect.right()).contains(&at.x)
+                                    && (rect.top()..rect.bottom()).contains(&at.y)
+                            });
+                            assert!(
+                                redrawn || now == then,
+                                "seed {seed}, step {step}, present {present}, {} scenes back: {at:?} changed outside {damage:?}",
+                                age + 1,
+                            );
+                        }
                     }
                 }
-                held.push((scene.content_id(), scene.last_advanced_at(), pixels));
+                held.push((scene.content_id(), scene.last_advanced_at(), pixels_shown(&scene)));
                 if held.len() > MAX_REBUILDS + 1 {
                     held.remove(0);
                 }
                 previous = scene;
             }
         }
-        assert!(answered[1..].iter().all(|&count| count > 1000), "{answered:?}, refused {refused}");
+        assert!(
+            looping > 1000 && fading > 1000 && lifted > 50,
+            "{answered:?}, {looping} answers for scenes that loop, {fading} for ones that fade, {lifted} presents lifted",
+        );
+        assert!(copied > 1000 && shifted > 100, "{copied} lines copied, {shifted} shifted");
+        assert!(answered[1..4].iter().all(|&count| count > 1000), "{answered:?}, refused {refused}");
+        assert!(answered[4..].iter().all(|&count| count > 20), "{answered:?}, refused {refused}");
         // What cannot be bounded, and what is older than the history.
         assert!(refused > 1000, "{answered:?}, refused {refused}");
         // One that was never advanced was never drawn into a surface.
-        let old = scene_of(&[]);
+        let mut old = scene_of(&[]);
+        old.advance_time_animations();
         let mut scene = scene_of(&[]);
-        scene.compare_static_quads(&old);
+        scene.compare_static_quads(&old, viewport);
         assert!(scene.rebuilt_damage(old.content_id(), old.last_advanced_at(), viewport, &mut damage));
         assert!(!scene.rebuilt_damage(old.content_id(), None, viewport, &mut damage));
     }
@@ -4310,7 +5401,7 @@ mod tests {
         };
         for seed in 0..400u64 {
             let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
-            let old = (0..rng.random_range(0..150)).map(|_| glyph(rng.random_range(0..3))).collect::<Vec<_>>();
+            let mut old = (0..rng.random_range(0..150)).map(|_| glyph(rng.random_range(0..3))).collect::<Vec<_>>();
             let mut new = old.clone();
             for _ in 0..rng.random_range(0..3) {
                 let at = rng.random_range(0..=new.len());
@@ -4322,8 +5413,17 @@ mod tests {
                     _ => {}
                 }
             }
-            let left = without_common_bits(&old, &new);
-            assert_eq!(left, without_common_ends(&old, &new, PartialEq::eq), "seed {seed}");
+            for glyph in old.iter_mut().chain(&mut new) {
+                if rng.random_bool(0.1) {
+                    glyph.effect.animation = 1;
+                    glyph.effect.band_origin = rng.random();
+                }
+            }
+            let loops = |glyph: &MonochromeSprite| glyph.effect.animation != 0;
+            let same = |old: &MonochromeSprite, new: &MonochromeSprite| old == new || loops(old) && loops(new);
+            let (start, end) = common_bits(&old, &new, |_| false, loops);
+            let left = (&old[start..old.len() - end], &new[start..new.len() - end]);
+            assert_eq!(left, without_common_ends(&old, &new, same), "seed {seed}");
         }
         // Equal, and yet not the same bits: kept, for the comparison to find.
         let mut negative = glyph(0);
@@ -4331,8 +5431,7 @@ mod tests {
         let mut positive = negative;
         positive.bounds.origin.x = ScaledPixels(0.);
         assert_eq!(negative, positive);
-        let (old, new) = without_common_bits(std::slice::from_ref(&negative), std::slice::from_ref(&positive));
-        assert_eq!((old.len(), new.len()), (1, 1));
+        assert_eq!(common_bits(slice::from_ref(&negative), slice::from_ref(&positive), |_| false, |_| false), (0, 0));
     }
 
     /// Sorting keys and permuting in place gives what a stable sort by the
@@ -5755,6 +6854,25 @@ mod tests {
         assert_damage_covers(&damage, swept);
     }
 
+    /// A stretched spinner turns about a pivot that a transition can move, and
+    /// then its sweep moves too. One that only fades leaves it where it is.
+    #[test]
+    fn a_stretched_spinner_has_bounded_damage_unless_it_travels() {
+        let now = gpui_scheduler::Instant::now();
+        let fading = TimeTransition::new(now, std::time::Duration::from_secs(9)).opacity(0., 1.);
+        let sliding = fading.offset(point(px(0.), px(9.)), Point::default());
+        for (transition, bounded) in [(fading, true), (sliding, false)] {
+            let mut scene = Scene::default();
+            let mut spinner = turning_sprite(&mut scene, 700);
+            spinner.transformation = TransformationMatrix::unit().scale(crate::size(1.5, 1.5));
+            let id = scene.push_transition(SceneTransition { transition, scale_factor: 1., parent: 0 }).unwrap();
+            scene.set_current_transition(id);
+            scene.insert_monochrome_sprite(spinner);
+            scene.finish();
+            assert_eq!(scene.swept_by_loops(|_, _| {}).is_some(), bounded);
+        }
+    }
+
     #[test]
     fn clipped_spinners_do_not_keep_the_window_awake() {
         for count in [0, 1, 12] {
@@ -6278,7 +7396,8 @@ pub(crate) fn swept_by_turning(
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct GlyphWatermark {
     operations: usize,
-    sprites: usize,
+    /// Monochrome and subpixel ones.
+    sprites: [usize; 2],
 }
 
 /// A layer a paint operation starts: the bounds it orders what is in it by,

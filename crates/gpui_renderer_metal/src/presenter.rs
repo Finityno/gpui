@@ -212,6 +212,11 @@ impl Presenter {
         self.held.replace(Some(held));
     }
 
+    /// Whether presents wait for something that waits for them.
+    pub(crate) fn is_held(&self) -> bool {
+        self.held.borrow().is_some()
+    }
+
     pub(crate) fn layers(&self) -> std::sync::Weak<impl Sized + use<>> {
         Arc::downgrade(&self.layers)
     }
