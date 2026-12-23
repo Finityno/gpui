@@ -1408,6 +1408,27 @@ impl Window {
         fingerprint
     }
 
+    /// Counts every view on screen that some view untracks (see
+    /// [`crate::Context::untrack_reads_of`]) as read by the frame just drawn.
+    ///
+    /// This holds up an invariant: notifying an entity that is a view on
+    /// screen marks that view dirty and asks for a frame, whatever it or any
+    /// other view untracks. [`App::notify`] does so for the entities the
+    /// window tracks, those its last frame read. Rendering a view reads it,
+    /// and a view drawn again reads its dependencies again, those of the
+    /// views nested in it included. An untracked view is left out of them, so
+    /// without this its notification would be lost once it was drawn again,
+    /// until something else read it.
+    pub(crate) fn track_untracked_views(&self, cx: &mut App) {
+        let App { untracked_entities, entities, .. } = cx;
+        entities.extend_accessed(
+            untracked_entities
+                .iter()
+                .copied()
+                .filter(|entity| self.was_view_rendered(*entity)),
+        );
+    }
+
     /// Whether the view being drawn, or one around it, was notified since the
     /// last frame.
     pub(crate) fn inside_notified_view(&self) -> bool {

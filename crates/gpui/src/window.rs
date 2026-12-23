@@ -4872,6 +4872,7 @@ impl Window {
         self.mark_draw_phase(draw_profile::DrawClockPhase::Other);
 
         debug_assert!(self.rendered_entity_stack.is_empty());
+        self.track_untracked_views(cx);
         cx.record_frame_entity_accesses(self.handle, self.invalidator.clone());
         self.reset_cursor_style(cx);
         self.refreshing = false;

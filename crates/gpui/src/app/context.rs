@@ -262,6 +262,9 @@ impl<'a, T: 'static> Context<'a, T> {
     /// it is drawn where it was or elsewhere. A view drawn again from the last frame does
     /// not read `entity` again, so the window draws again on a notification
     /// of `entity` only if something else in it read it: notify the view.
+    /// If `entity` is itself a view on screen, notifying it still builds it:
+    /// a view may say this of a view nested in it, or of itself, for the
+    /// bookkeeping views nested in it do on it.
     ///
     /// Lasts for the life of the view; saying it again for the same entity
     /// changes nothing. Reads made before the first time it is said, in the
@@ -272,6 +275,7 @@ impl<'a, T: 'static> Context<'a, T> {
         let untracked = self.app.untracked_reads.entry(view).or_default();
         if !untracked.contains(&entity.entity_id()) {
             untracked.push(entity.entity_id());
+            self.app.untracked_entities.insert(entity.entity_id());
         }
     }
 
