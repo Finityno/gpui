@@ -1066,6 +1066,10 @@ pub struct App {
     /// Per view, the entities whose reads while it is drawn are not
     /// dependencies. See [`Context::untrack_reads_of`].
     pub(crate) untracked_reads: FxHashMap<EntityId, SmallVec<[EntityId; 1]>>,
+    /// Every entity some view untracks, itself included. One that is a view
+    /// is in no dependencies for being drawn, so the window is told that it is
+    /// on screen: see [`Window::track_untracked_views`].
+    pub(crate) untracked_entities: FxHashSet<EntityId>,
     /// Views that opted out of being drawn again moved. See
     /// [`Context::set_view_movable`].
     pub(crate) fixed_views: FxHashSet<EntityId>,
@@ -1184,6 +1188,7 @@ impl App {
                 dependencies: Default::default(),
                 non_retainable_views: FxHashSet::default(),
                 untracked_reads: FxHashMap::default(),
+                untracked_entities: FxHashSet::default(),
                 fixed_views: FxHashSet::default(),
                 list_row_replay:
                     crate::window::view_retention::list_rows::list_row_replay_from_environment(),
@@ -2569,6 +2574,7 @@ impl App {
                 self.current_window_by_entity.remove(&entity_id);
                 self.non_retainable_views.remove(&entity_id);
                 self.untracked_reads.remove(&entity_id);
+                self.untracked_entities.remove(&entity_id);
                 self.fixed_views.remove(&entity_id);
                 for release_callback in self.release_listeners.remove(&entity_id) {
                     release_callback(entity.as_mut(), self);

@@ -3194,6 +3194,203 @@ fn a_view_untracking_its_host_is_drawn_again_while_the_host_changes() {
     assert_eq!(renders.get(), entries_before + 1, "only entry 1 was built");
 }
 
+/// A view some view untracks, itself included, counting its renders.
+struct Watched {
+    renders: Rc<Cell<usize>>,
+    untracks_itself: bool,
+}
+
+impl Render for Watched {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.untracks_itself {
+            let this = cx.entity();
+            cx.untrack_reads_of(&this);
+        }
+        self.renders.set(self.renders.get() + 1);
+        // Tall enough for the test text system's glyphs, which hang far below
+        // their lines.
+        div().h(px(40.)).w(px(100.)).child(format!("watched {}", self.renders.get()))
+    }
+}
+
+/// A view drawing nothing but a view in it, which it untracks if told to.
+struct Around {
+    inner: crate::AnyView,
+    untracks: Option<Entity<Watched>>,
+}
+
+impl Render for Around {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(untracks) = &self.untracks {
+            cx.untrack_reads_of(untracks);
+        }
+        div().child(self.inner.clone())
+    }
+}
+
+/// A view drawing a list with the watched view in its third row.
+struct AroundList {
+    list_state: crate::ListState,
+    inner: Entity<Watched>,
+    untracks: bool,
+}
+
+impl Render for AroundList {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.untracks {
+            cx.untrack_reads_of(&self.inner);
+        }
+        let inner = self.inner.clone();
+        crate::list(self.list_state.clone(), move |ix, _, _| {
+            div()
+                .h(px(50.))
+                .when(ix == 2, |row| row.child(inner.clone()))
+                .into_any_element()
+        })
+        .h(px(230.))
+        .w(px(180.))
+    }
+}
+
+struct Beside;
+
+impl Render for Beside {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div().size(px(10.)).bg(PALETTE[1])
+    }
+}
+
+struct WatchedBeside {
+    content: crate::AnyView,
+    beside: Entity<Beside>,
+}
+
+impl Render for WatchedBeside {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div().size_full().child(self.content.clone()).child(self.beside.clone())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum WatchedIn {
+    Root,
+    OneView,
+    TwoViews,
+    ListRow,
+}
+
+/// Notifying a view on screen builds it and has the window draw, whatever it
+/// or the view around it untracks, after frames that drew it again: on its
+/// own, inside one view or two drawn again around it, and in a list's row
+/// drawn again moved.
+#[test]
+fn a_view_on_screen_is_built_when_notified_whoever_untracks_it() {
+    for place in [WatchedIn::Root, WatchedIn::OneView, WatchedIn::TwoViews, WatchedIn::ListRow] {
+        for untracks_itself in [true, false] {
+            // Nothing but the root is around it to untrack it.
+            if place == WatchedIn::Root && !untracks_itself {
+                continue;
+            }
+            notified_after_being_drawn_again(place, untracks_itself);
+        }
+    }
+}
+
+fn notified_after_being_drawn_again(place: WatchedIn, untracks_itself: bool) {
+    let what = format!("{place:?}, untracked by {}", if untracks_itself { "itself" } else { "the view around it" });
+    let mut cx = super::super::layout_retention_tests::text_system_context_with_ink_in_font_bounds(0);
+    cx.update(|cx| {
+        cx.set_view_retention(true);
+        cx.set_list_row_replay(true);
+    });
+    let renders = Rc::new(Cell::new(0));
+    let list_state = crate::ListState::new(20, crate::ListAlignment::Top, px(0.)).measure_all();
+    let watched = cx.new(|_| Watched { renders: renders.clone(), untracks_itself });
+    let beside = cx.new(|_| Beside);
+    let window = cx.add_window({
+        let (watched, beside, list_state) = (watched.clone(), beside.clone(), list_state.clone());
+        move |_, cx| {
+            let untracks = (!untracks_itself).then(|| watched.clone());
+            let around = |inner: crate::AnyView, untracks, cx: &mut Context<WatchedBeside>| {
+                crate::AnyView::from(cx.new(|_| Around { inner, untracks }))
+            };
+            let content = match place {
+                WatchedIn::Root => watched.into(),
+                WatchedIn::OneView => around(watched.into(), untracks, cx),
+                WatchedIn::TwoViews => {
+                    let inner = around(watched.into(), untracks, cx);
+                    around(inner, None, cx)
+                }
+                WatchedIn::ListRow => cx
+                    .new(|_| AroundList { list_state, inner: watched, untracks: !untracks_itself })
+                    .into(),
+            };
+            WatchedBeside { content, beside }
+        }
+    });
+    draw_any(&mut cx, window);
+    draw_any(&mut cx, window);
+    let frames = |cx: &mut TestAppContext| {
+        cx.update_window(window.into(), |_, window, _| {
+            let work = window.frame_work_stats();
+            window.reset_frame_work_stats(false);
+            work
+        })
+        .unwrap()
+    };
+    let mut moved = 0;
+    for round in 0..3 {
+        for _ in 0..=round {
+            let before = renders.get();
+            if place == WatchedIn::ListRow {
+                list_state.scroll_by(px(4.));
+                draw_any(&mut cx, window);
+                moved += frames(&mut cx).list_rows_replayed;
+            }
+            beside.update(&mut cx, |_, cx| cx.notify());
+            cx.run_until_parked();
+            assert_eq!(renders.get(), before, "{what}: it was drawn again");
+        }
+        frames(&mut cx);
+        let before = renders.get();
+        watched.update(&mut cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        assert_eq!(renders.get(), before + 1, "{what}: it was built when notified");
+        assert_eq!(frames(&mut cx).frames, 1, "{what}: the window drew for it");
+    }
+    if place == WatchedIn::ListRow {
+        assert!(moved > 0, "its row was drawn again moved");
+    }
+}
+
+/// A view that is untracked and no longer on screen has the window draw
+/// nothing when it is notified.
+#[test]
+fn an_untracked_view_off_screen_is_not_tracked() {
+    let mut cx = TestAppContext::single();
+    cx.update(|cx| cx.set_view_retention(true));
+    let renders = Rc::new(Cell::new(0));
+    let watched = cx.new(|_| Watched { renders: renders.clone(), untracks_itself: true });
+    let window = cx.add_window({
+        let watched = watched.clone();
+        move |_, cx| WatchedBeside { content: watched.into(), beside: cx.new(|_| Beside) }
+    });
+    draw_any(&mut cx, window);
+    window
+        .update(&mut cx, |root, _, cx| {
+            root.content = cx.new(|_| Beside).into();
+            cx.notify();
+        })
+        .unwrap();
+    cx.run_until_parked();
+    let before = renders.get();
+    cx.update_window(window.into(), |_, window, _| window.reset_frame_work_stats(false)).unwrap();
+    watched.update(&mut cx, |_, cx| cx.notify());
+    cx.run_until_parked();
+    let frames = cx.update_window(window.into(), |_, window, _| window.frame_work_stats().frames).unwrap();
+    assert_eq!((renders.get(), frames), (before, 0));
+}
+
 fn draw_any<V: 'static>(cx: &mut TestAppContext, window: WindowHandle<V>) -> crate::FrameWorkStats {
     cx.update_window(window.into(), |_, window, cx| {
         window.reset_frame_work_stats(false);
