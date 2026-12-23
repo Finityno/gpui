@@ -351,6 +351,17 @@ impl Window {
         Some(previous)
     }
 
+    /// Draws the view of last frame's record `previous`, laid out to be drawn
+    /// again whole where it was, around the views nested in it that have to
+    /// be built after all.
+    pub(super) fn splice_kept_view(&mut self, previous: usize, cx: &mut App) -> Option<ViewPrepaint> {
+        if !self.view_retention.splices_enabled {
+            return None;
+        }
+        let splice = self.splice_gaps(previous, cx)?;
+        self.splice_prepaint(splice, cx)
+    }
+
     /// Draws a cached view that is to be built for `reason` again around the
     /// views nested in it, as [`Self::splice_layout`] and
     /// [`Self::splice_prepaint`] do for a view laid out by its content. A
@@ -772,15 +783,7 @@ impl Window {
                 dependencies,
                 hovers,
             } => {
-                // Where its root has to be offset to land where it was, from
-                // where the layout it kept puts it.
-                let scale_factor = window.scale_factor();
-                let laid_out = root
-                    .zip(window.layout_engine.as_mut())
-                    .map(|(root, engine)| engine.layout_bounds(root, scale_factor));
-                let offset = laid_out.map_or(Point::default(), |laid_out| {
-                    bounds.origin - laid_out.origin.map(Into::into)
-                });
+                let offset = window.gap_offset(root, bounds);
                 let record = window.with_absolute_element_offset(offset, |window| {
                     let recording = window.begin_record_prepaint(&id, source, cx);
                     window.view_retention.hovers.extend(hovers);
@@ -791,6 +794,83 @@ impl Window {
             }
         });
         Some((entity, prepaint?))
+    }
+
+    /// The first of last frame's `records`, about to be copied inside the
+    /// spliced view `around`, that is a view to build after all: versioned
+    /// state it or a view nested in it read changed since the gaps were
+    /// found. One that cannot be built on its own is copied as it was, and
+    /// the window drawn once more.
+    fn late_gap(&mut self, around: usize, records: Range<usize>) -> Option<usize> {
+        let mut index = records.start;
+        while index < records.end {
+            let all = &self.rendered_frame.retained_views.records;
+            let record = &all[index];
+            let nested = record.nested;
+            if self.read_state_changed(&record.dependencies) {
+                if Self::buildable_on_its_own(record, &all[around]) {
+                    return Some(index);
+                }
+                self.draw_once_more();
+            }
+            index += nested + 1;
+        }
+        None
+    }
+
+    /// Has the next frame drawn, on which what read state that changed in
+    /// this one is found changed.
+    fn draw_once_more(&self) {
+        self.on_next_frame(|window, _| {
+            window.invalidator.set_dirty(true, #[cfg(feature = "profiler")] || window.window_profiler.now());
+        });
+    }
+
+    /// Builds the view of last frame's record `gap`, found by
+    /// [`Self::late_gap`], where it was.
+    fn prepaint_late_gap(&mut self, gap: usize, cx: &mut App) -> (EntityId, ViewPrepaint) {
+        let records = &self.rendered_frame.retained_views.records;
+        let record = &records[gap];
+        let id = record.id.clone();
+        let entity = view_entity(&id).expect("a gap is a view");
+        let bounds = record.context.bounds;
+        let root = record.layout.as_ref().map(|layout| layout.root);
+        let any_view = record.source.any_view.clone().expect("a gap can be built on its own");
+        let source = ViewSource {
+            any_view: Some(any_view.clone()),
+            cached: record.source.cached,
+        };
+        // Claimed with what the splice copies; the view lays them out again.
+        if let Some(engine) = self.layout_engine.as_mut() {
+            for record in &records[gap..=gap + record.nested] {
+                for keys in record.prepaint_layout_keys() {
+                    engine.release_kept(keys);
+                }
+            }
+        }
+        self.set_view_id(entity);
+        let prepaint = self.in_gap(gap, cx, |window, cx| {
+            let offset = window.gap_offset(root, bounds);
+            window.with_absolute_element_offset(offset, |window| {
+                let mut render = |window: &mut Window, cx: &mut App| any_view.render_any(window, cx);
+                window.build_late(
+                    gap, entity, ViewName::default(), bounds, &id, source, true, &mut render, cx,
+                )
+            })
+        });
+        (entity, prepaint)
+    }
+
+    /// Where a gap whose layout is rooted at `root` has to be offset to land
+    /// where it was, at `bounds`, from where the layout it kept puts it.
+    fn gap_offset(&mut self, root: Option<LayoutId>, bounds: Bounds<Pixels>) -> Point<Pixels> {
+        let scale_factor = self.scale_factor();
+        let laid_out = root
+            .zip(self.layout_engine.as_mut())
+            .map(|(root, engine)| engine.layout_bounds(root, scale_factor));
+        laid_out.map_or(Point::default(), |laid_out| {
+            bounds.origin - laid_out.origin.map(Into::into)
+        })
     }
 
     /// Prepaints the view that [`Window::splice_layout`] laid out: last
@@ -927,7 +1007,19 @@ impl Window {
         let mut prepainted = Vec::with_capacity(gaps.len());
         let mut cursor = prepaint_range.start.clone();
         let mut next_record = previous + 1;
-        for ((position, &gap), prepared) in gaps.iter().enumerate().zip(prepared_gaps) {
+        let mut planned = gaps.iter().copied().zip(prepared_gaps).peekable();
+        loop {
+            let copied_until = planned.peek().map_or(last + 1, |(gap, _)| *gap);
+            // The gaps were found before any was prepainted. What a list
+            // among them measured since then changed what a view after it
+            // read, which is one more gap.
+            let (gap, prepared) = match self.late_gap(previous, next_record..copied_until) {
+                Some(gap) => (gap, None),
+                None => match planned.next() {
+                    Some((gap, prepared)) => (gap, Some(prepared)),
+                    None => break,
+                },
+            };
             let (gap_range, gap_nested) = {
                 let gap_record = &self.rendered_frame.retained_views.records[gap];
                 (gap_record.prepaint_range.clone(), gap_record.nested)
@@ -940,7 +1032,7 @@ impl Window {
             self.copy_records(
                 next_record..gap,
                 (&cursor, &stretch_start),
-                (index, position),
+                (index, prepainted.len()),
                 &mut copied,
                 cx,
             );
@@ -963,7 +1055,11 @@ impl Window {
                     node
                 }
             };
-            let Some((entity, prepaint)) = self.prepaint_gap(gap, prepared, cx) else {
+            let drawn = match prepared {
+                Some(prepared) => self.prepaint_gap(gap, prepared, cx),
+                None => Some(self.prepaint_late_gap(gap, cx)),
+            };
+            let Some((entity, prepaint)) = drawn else {
                 return self.abandon_splice_prepaint(&mut dispatch);
             };
             prepainted.push(PrepaintedGap {
@@ -983,7 +1079,7 @@ impl Window {
         self.copy_records(
             next_record..last + 1,
             (&cursor, &stretch_start),
-            (index, gaps.len()),
+            (index, prepainted.len()),
             &mut copied,
             cx,
         );
@@ -991,6 +1087,11 @@ impl Window {
             .dispatch_tree
             .close_copied_to(&mut dispatch.open, None);
         let end = self.prepaint_index();
+        // What the view itself read cannot be read again without building it,
+        // and its gaps are prepainted already.
+        if self.read_state_changed(&self.next_frame.retained_views.records[index].own_dependencies) {
+            self.draw_once_more();
+        }
 
         self.take_hover_reads();
         self.view_retention.view_stack.pop();
