@@ -135,7 +135,8 @@ struct StateInner {
     /// per-item readers answer from and `version` does not cover: items can
     /// be measured without the total height changing.
     item_version: crate::window::view_retention::dependencies::StateVersion,
-    /// Bumped when the wheel or a scrollbar scrolls the list, which the list
+    /// Bumped when the list is scrolled, by the wheel, a scrollbar or a call,
+    /// or told to follow its end or how to align, all of which the list
     /// element carries out as it prepaints: the view drawing the list depends
     /// on this rather than on `version`, which that prepaint bumps whenever it
     /// measures or moves anything, and which would build the view on the
@@ -799,13 +800,22 @@ impl ListState {
 
     /// Runs `change`, marking the list's state changed only if what can be
     /// read of it did: a view scrolling to where the list already is on
-    /// every render must not have every view that reads it built again.
+    /// every render must not have every view that reads it built again. A
+    /// change of where the list is scrolled to also has the view drawing the
+    /// list built again, as the wheel does, whether or not its caller
+    /// notifies that view.
     fn changing<R>(&self, change: impl FnOnce() -> R) -> R {
         let before = self.0.borrow().observed();
         let result = change();
         let mut state = self.0.borrow_mut();
-        let changed = state.observed() != before;
-        state.version.bump_if(changed);
+        let after = state.observed();
+        state.version.bump_if(after != before);
+        state.scrolls.bump_if(
+            after.scroll_top != before.scroll_top
+                || after.pending_scroll != before.pending_scroll
+                || after.follow_state != before.follow_state
+                || after.alignment != before.alignment,
+        );
         state.note_at_end();
         result
     }
@@ -1623,14 +1633,9 @@ impl ListState {
     /// built again for it without being notified, and with row replay on
     /// draws its rows again moved.
     pub fn set_offset_from_scrollbar(&self, point: Point<Pixels>) {
-        let scrolled_before = self.0.borrow().observed().scroll_top;
         self.changing(|| {
             self.0.borrow_mut().set_offset_from_scrollbar(point);
         });
-        let state = self.0.borrow();
-        state
-            .scrolls
-            .bump_if(state.observed().scroll_top != scrolled_before);
     }
 
     /// Returns the maximum scroll offset according to the items we have measured.

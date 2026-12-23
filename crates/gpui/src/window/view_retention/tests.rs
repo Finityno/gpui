@@ -11,7 +11,7 @@
 
 use super::{DrawDependency, ViewRebuildReason, describe_frame, first_difference};
 use crate::{
-    AnyElement, App, Context, Entity, Global, Hsla, IntoElement, ListAlignment,
+    AnyElement, App, Context, Entity, FollowMode, Global, Hsla, IntoElement, ListAlignment,
     ListOffset, ListState, Modifiers, Pixels, Render, SharedString, StyleRefinement, TestAppContext,
     Window, WindowHandle, deferred, div, hsla, list, point, prelude::*, px, size,
 };
@@ -2098,6 +2098,81 @@ fn a_wheel_scroll_builds_the_views_reading_the_list() {
     frame(&mut cx);
     frame(&mut cx);
     assert_eq!(seen.get(), top, "the reader shows where the list is scrolled to");
+}
+
+/// The next frame shows a list where a call scrolled it to, whatever asked
+/// for that frame: the view drawing the list is built again without having
+/// been notified. The frames after it draw the view from the last one again.
+#[test]
+fn a_list_scrolled_by_a_call_is_drawn_there_in_the_next_frame() {
+    struct ListHost {
+        list_state: ListState,
+        renders: Rc<Cell<usize>>,
+    }
+    impl Render for ListHost {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            self.renders.set(self.renders.get() + 1);
+            list(self.list_state.clone(), |ix, _, _| {
+                div()
+                    .h(px(20.))
+                    .child(SharedString::from(format!("row {ix}")))
+                    .into_any_element()
+            })
+            .h(px(60.))
+            .w(px(100.))
+        }
+    }
+    type Scroll = (&'static str, fn(&ListState));
+    let scrolls: [Scroll; 6] = [
+        ("scroll_to", |list| {
+            list.scroll_to(ListOffset {
+                item_ix: 7,
+                offset_in_item: px(5.),
+            })
+        }),
+        ("scroll_by", |list| list.scroll_by(px(30.))),
+        ("scroll_to_reveal_item", |list| list.scroll_to_reveal_item(15)),
+        ("scroll_to_end", |list| list.scroll_to_end()),
+        ("set_offset_from_scrollbar", |list| {
+            list.set_offset_from_scrollbar(point(px(0.), px(-90.)))
+        }),
+        ("set_follow_mode", |list| list.set_follow_mode(FollowMode::Tail)),
+    ];
+    let draw = |retained: bool| {
+        let mut cx = TestAppContext::single();
+        cx.update(|cx| cx.set_view_retention(retained));
+        let list_state = ListState::new(20, ListAlignment::Top, px(0.)).measure_all();
+        let renders = Rc::new(Cell::new(0));
+        let window = cx.add_window({
+            let (list_state, renders) = (list_state.clone(), renders.clone());
+            move |_, _| ListHost {
+                list_state,
+                renders,
+            }
+        });
+        let frame = |cx: &mut TestAppContext| {
+            cx.update_window(window.into(), |_, window, cx| {
+                window.draw(cx).clear(cx);
+                describe_frame(window)
+            })
+            .unwrap()
+        };
+        frame(&mut cx);
+        frame(&mut cx);
+        scrolls.map(|(name, scroll)| {
+            scroll(&list_state);
+            let before = renders.get();
+            let drawn = frame(&mut cx);
+            assert_eq!(renders.get(), before + 1, "{name}: the view was built");
+            let settled = frame(&mut cx);
+            assert_eq!(settled, drawn, "{name}: nothing was left for a second frame");
+            if retained {
+                assert_eq!(renders.get(), before + 1, "{name}: and built once");
+            }
+            (name, drawn)
+        })
+    };
+    assert_eq!(draw(true), draw(false));
 }
 
 /// With retention on, the wheel scrolling a list asks for a frame rather
